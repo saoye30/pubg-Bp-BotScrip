@@ -1,0 +1,128 @@
+"""离线声画提示测试：合成音频、框和模拟窗口，不连接游戏。"""
+from types import SimpleNamespace
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from core.observer import Cue, Observer, SAMPLES, classify_stereo, describe, person_sectors
+from logic.bot import PUBGSmartMarkerV9
+
+
+class CueTests(unittest.TestCase):
+    def setUp(self):
+        self.pcm = np.full((SAMPLES, 2), .04, dtype=np.float32)
+        self.scores = np.zeros(521, dtype=np.float32)
+
+    def test_silence_noise_and_low_scores_are_not_people(self):
+        self.scores[421] = .99
+        self.assertIsNone(classify_stereo(self.pcm*0, self.scores, 10))
+        self.scores[421] = .1
+        self.scores[0] = .95
+        self.assertIsNone(classify_stereo(self.pcm, self.scores, 10))
+        self.assertIsNone(classify_stereo(self.pcm[:, 0], self.scores, 10))
+
+    def test_stereo_sides_and_ambiguous_center(self):
+        self.scores[48] = .8
+        self.assertEqual(classify_stereo(self.pcm, self.scores, 10).side, '不明')
+        self.pcm[:, 1] *= .25
+        self.assertEqual(classify_stereo(self.pcm, self.scores, 10), Cue(10, '疑似脚步', '左'))
+        self.scores[422] = .92
+        self.assertEqual(classify_stereo(self.pcm[:, ::-1], self.scores, 10), Cue(10, '疑似枪声', '右'))
+
+    def test_scene_only_is_not_a_person(self):
+        cue = Cue(10, '疑似脚步', '左')
+        scene = Cue(10, '门', '左')
+        self.assertNotIn('人物', describe(10.1, cue, None, scene))
+        self.assertNotIn('同侧', describe(10.1, cue, (10, {'右'}), scene))
+        self.assertIn('同侧有门', describe(10.1, cue, (10, {'左'}), scene))
+        self.assertNotIn('同侧', describe(10.1, cue, (9, {'左'}), scene))
+        self.assertNotIn('人物', describe(12, cue, (10, {'左'}), scene))
+        self.assertNotIn('脚步', describe(12, cue, (10, {'左'}), scene))
+
+    def test_self_minimap_and_nonperson_filtered(self):
+        boxes = [[25, 30, 50, 97, .9, 0], [86, 75, 99, 88, .9, 0],
+                 [5, 30, 14, 54, .97, 1], [3, 42, 18, 50, .3, 0]]
+        self.assertEqual(person_sectors(boxes, 100, 100), set())
+        boxes += [[4, 14, 17, 39, .8, 0], [75, 10, 89, 44, .87, 0]]
+        self.assertEqual(person_sectors(boxes, 100, 100), {'左', '右'})
+
+
+class ObserverTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('win32process.GetWindowThreadProcessId', return_value=(0, 789)))
+        self.proc = self.enterContext(patch('psutil.Process'))
+        self.proc.return_value.name.return_value = 'TslGame.exe'
+        self.focus = self.enterContext(patch('win32gui.GetForegroundWindow', return_value=123))
+        self.enterContext(patch('builtins.print'))
+        self.frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def test_refuse_wrong_process(self):
+        self.proc.return_value.name.return_value = 'Other.exe'
+        with self.assertRaises(ValueError):
+            Observer(123, False)
+
+    def test_disabled_paused_and_unfocused_never_open_audio(self):
+        bot = PUBGSmartMarkerV9.__new__(PUBGSmartMarkerV9)
+        bot._input_lock = threading.RLock()
+        bot.running, bot.pubg_hwnd = True, 123
+        bot._ground_keys = None
+        bot.observer, bot.observe_error, bot._use_cuda = None, '', False
+        with patch('logic.bot.Observer') as factory:
+            bot.observe_enabled = False
+            bot._observe_frame(self.frame)
+            bot.observe_enabled, bot.is_paused = True, True
+            bot._observe_frame(self.frame)
+            bot.is_paused = False
+            self.focus.return_value = 321
+            bot._observe_frame(self.frame)
+            factory.assert_not_called()
+            self.focus.return_value = 123
+            bot._observe_frame(self.frame)
+            factory.return_value.start.assert_called_once()
+            bot.toggle_pause()
+            factory.return_value.cancel.assert_called_once()
+            bot.request_stop()
+            self.assertFalse(bot.running)
+
+    def test_stream_failure_has_no_fallback(self):
+        obs = Observer(123, False)
+        with patch('core.observer.SoundDetector'), patch('core.observer.game_audio', side_effect=OSError) as stream:
+            obs._guard('音频', obs._audio)
+        stream.assert_called_once_with(789)
+        self.assertIn('音频提示不可用', obs.status())
+        obs.close()
+
+    def test_latest_frame_only_and_no_stale_status(self):
+        obs = Observer(123, False)
+        with patch('core.observer.time.monotonic', side_effect=[10, 10.1, 10.3]):
+            for i in range(3):
+                obs.submit(self.frame+i)
+        self.assertTrue(np.all(obs.frame[1] == 2))
+        obs.cancel()
+        self.assertEqual(obs.status(), '观察已停止')
+        obs.close()
+        self.assertIsNone(obs.frame)
+
+    def test_two_visual_frames_required(self):
+        obs = Observer(123, False)
+        boxes = Mock()
+        boxes.data.tolist.return_value = [[5, 20, 15, 48, .9, 0]]
+        result = [SimpleNamespace(boxes=boxes)]
+        def predict(*args, **kwargs):
+            if model.predict.call_count == 1:
+                obs.last_frame = -100
+                obs.submit(self.frame)
+            else:
+                self.assertEqual(obs.visual[1], set())
+                obs.cancel()
+            return result
+        with patch('ultralytics.YOLO') as create:
+            model = create.return_value
+            model.names = {0: 'person'}
+            model.predict.side_effect = predict
+            obs.submit(self.frame)
+            obs._vision()
+        self.assertEqual(obs.visual[1], {'左'})
+        obs.close()

@@ -1,0 +1,222 @@
+"""单排功能离线测试；不接触真实游戏窗口、键盘或鼠标。"""
+import threading
+import unittest
+from unittest.mock import Mock, call, patch
+
+import numpy as np
+import win32con
+
+from core.inventory import Inventory, Item, parse_inventory, read_inventory
+from core.screen_ocr import _restore_positions
+from logic.bot import PUBGSmartMarkerV9
+from logic.solo import SoloPlay
+
+
+class InventoryTests(unittest.TestCase):
+    def test_require_title_and_exact_gun_name(self):
+        rows = [('M416', 100, 145, 50, 20)]
+        self.assertIsNone(parse_inventory([], rows))
+        inv = parse_inventory([('附近', 80, 60, 48, 24)],
+                              [('M416弹匣', 120, 194, 130, 20), ('AKM', 510, 270, 50, 20)])
+        self.assertIsNone(inv.next_item())
+        self.assertIsNone(inv.equipped)
+
+    def test_gun_with_ammo_then_matching_ammo(self):
+        rows = [('附', 90, 60, 19, 20), ('近', 111, 60, 19, 20),
+                ('M416', 110, 150, 50, 20), ('AKM', 110, 210, 50, 20),
+                ('7.62毫米', 110, 310, 87, 20), ('9mm', 110, 375, 60, 20)]
+        self.assertEqual(parse_inventory(rows, []).next_item().name, 'AKM')
+        inv = parse_inventory(rows, [('AKM', 1320, 320, 52, 20)])
+        self.assertEqual(inv.equipped, ('2', 'AKM'))
+        self.assertEqual(inv.next_item(), Item('7.62', 154, 320))
+
+    def test_conflicting_slot_or_wrong_ammo(self):
+        rows = [('VICINITY', 50, 60, 120, 20), ('SCAR-L', 1320, 135, 80, 20),
+                ('9mm', 100, 200, 64, 20)]
+        self.assertIsNone(parse_inventory([], rows).next_item())
+        self.assertIsNone(parse_inventory([('AKM', 1320, 135, 62, 20)], rows).equipped)
+
+    def test_crop_and_rescale_to_game_coordinates(self):
+        words = [('附近', 200, 100, 80, 40), ('5.56mm', 220, 310, 160, 40),
+                 ('M416', 1640, 200, 100, 40)]
+        with patch('core.inventory.read_words', return_value=(words, [])):
+            inv = read_inventory(np.zeros((1080, 1920, 3), dtype=np.uint8))
+        self.assertEqual(inv.equipped, ('1', 'M416'))
+        self.assertEqual(inv.next_item(), Item('5.56', 150, 165))
+
+    def test_deskew_position_recovery(self):
+        frame = np.zeros((1080, 1920), dtype=np.uint8)
+        _, x, y, w, h = _restore_positions([('M416', 137, 185, 60, 20)], 2, frame)[0]
+        self.assertAlmostEqual(x+w/2, 179, delta=2)
+        self.assertAlmostEqual(y+h/2, 167, delta=2)
+
+
+class SoloTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = PUBGSmartMarkerV9.__new__(PUBGSmartMarkerV9)
+        self.bot._input_lock = threading.RLock()
+        self.bot.running, self.bot.is_paused, self.bot.pubg_hwnd = True, False, 91
+        self.bot._ground_keys = None
+        self.bot.check_interrupt = Mock(return_value=False)
+        self.bot.human_key_tap = Mock(return_value=(True, True))
+        self.bot.human_move_cursor = Mock()
+        self.bot.rotate_mouse_raw = Mock()
+        self.bot.observer = Mock()
+        self.bot.observer.stop = threading.Event()
+        self.bot.observer.cancel.side_effect = self.bot.observer.stop.set
+        self.bot.observer.stop.wait = Mock(return_value=False)
+        self.play = SoloPlay(self.bot, self.bot.observer)
+        self.play.weapon = ('1', 'M416')
+        self.focus = self.enterContext(patch('win32gui.GetForegroundWindow', return_value=91))
+        self.cursor = self.enterContext(patch('logic.solo.cursor_visible', return_value=False))
+        self.mouse = self.enterContext(patch('win32api.mouse_event'))
+        self.clock = self.enterContext(patch('logic.solo.time.monotonic', return_value=10.))
+        self.sleep = self.enterContext(patch('time.sleep'))
+        self.enterContext(patch('builtins.print'))
+        self.center = (455, 315, 545, 515, .91)
+        self.stop = Mock()
+
+    def tick(self, at, box=None, age=.02):
+        self.clock.return_value = at+age
+        return self.play.engage([box] if box else [], (800, 1000, 3), at, self.stop)
+
+    def test_two_frames_fire_then_cooldown(self):
+        self.assertTrue(self.tick(10, self.center))
+        self.mouse.assert_not_called()
+        self.tick(10.1, self.center)
+        self.tick(10.16, self.center)
+        self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
+                         [win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP])
+        self.tick(10.35, self.center)
+        self.assertEqual(self.mouse.call_count, 4)
+
+    def test_lost_stale_weak_or_self_never_fire(self):
+        for at, box in [(10, self.center), (10.1, None), (10.2, self.center),
+                        (10.3, (*self.center[:4], .57)), (10.4, self.center),
+                        (10.45, (325, 280, 505, 785, .99)), (10.6, self.center)]:
+            self.tick(at, box)
+        self.tick(10.65, self.center, age=.5)
+        self.tick(12, self.center)
+        self.mouse.assert_not_called()
+        self.bot.rotate_mouse_raw.assert_not_called()
+
+    def test_turn_requires_new_pair_and_target_switch_resets(self):
+        right = (655, 325, 745, 525, .91)
+        for at, box in [(10, self.center), (10.1, right), (10.2, right), (10.3, self.center)]:
+            self.tick(at, box)
+        self.bot.rotate_mouse_raw.assert_called_once()
+        self.assertGreater(self.bot.rotate_mouse_raw.call_args.args[0], 0)
+        self.mouse.assert_not_called()
+        self.tick(10.4, self.center)
+        self.assertEqual(self.mouse.call_count, 2)
+
+    def test_sound_alone_no_weapon_and_cursor_block(self):
+        self.bot.observer.cue = Mock(side='右')
+        self.tick(10)
+        self.tick(10.1)
+        self.play.weapon = None
+        self.tick(10.2, self.center)
+        self.tick(10.3, self.center)
+        self.play.weapon = ('1', 'M416')
+        self.cursor.return_value = True
+        self.tick(10.4, self.center)
+        self.tick(10.5, self.center)
+        self.mouse.assert_not_called()
+
+    def test_focus_loss_after_stop_moving(self):
+        self.tick(10, self.center)
+        self.stop.side_effect = lambda: setattr(self.focus, 'return_value', 99)
+        self.tick(10.1, self.center)
+        self.assertFalse(self.bot.running)
+        self.mouse.assert_not_called()
+
+    def test_pause_even_if_resumed_invalidates_old_frames(self):
+        self.tick(10, self.center)
+        self.bot.toggle_pause()
+        self.bot.toggle_pause()
+        self.tick(10.1, self.center)
+        self.mouse.assert_not_called()
+
+    def test_click_exception_still_releases_button(self):
+        self.tick(10, self.center)
+        self.sleep.side_effect = RuntimeError('interrupt')
+        with self.assertRaises(RuntimeError):
+            self.tick(10.1, self.center)
+        self.assertEqual(self.mouse.call_args.args[0], win32con.MOUSEEVENTF_LEFTUP)
+
+    def setup_inventory(self):
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[150:215, 120:180:2] = 220
+        info = {'screen_pos': (5, 6), 'border': (0, 0), 'real_client_size': (960, 540)}
+        self.bot.capture_game_screen = Mock(return_value=(frame, info))
+        self.cursor.side_effect = lambda: self.bot.human_key_tap.call_args_list.count(call('tab')) == 1
+        return frame, info
+
+    def test_pick_gun_then_ammo_at_updated_position_equip_and_reload(self):
+        self.setup_inventory()
+        equipped = ('2', 'AKM')
+        invs = [Inventory(None, (Item('AKM', 150, 160),)),
+                Inventory(equipped, (Item('7.62', 150, 200),)), Inventory(equipped, ())]
+        with patch('logic.solo.read_inventory', side_effect=invs):
+            self.play.loot()
+        self.assertEqual(self.play.weapon, equipped)
+        self.assertEqual(self.bot.human_move_cursor.call_args_list, [call(80, 86), call(80, 106)])
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('2'), call('r')])
+        self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
+                         [win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP]*2)
+        self.assertGreater(self.play.next_fire, self.clock.return_value)
+
+    def test_changed_row_no_right_click_or_false_weapon(self):
+        frame, info = self.setup_inventory()
+        self.bot.capture_game_screen.side_effect = [(frame, info), (np.zeros_like(frame), info)]
+        with patch('logic.solo.read_inventory', return_value=Inventory(None, (Item('AKM', 150, 160),))):
+            self.play.loot()
+        self.assertIsNone(self.play.weapon)
+        self.mouse.assert_not_called()
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_stop_during_ocr_no_more_inputs(self):
+        self.setup_inventory()
+        def stop(frame):
+            self.bot.request_stop()
+            return Inventory(('1', 'AKM'), ())
+        with patch('logic.solo.read_inventory', side_effect=stop):
+            self.play.loot()
+        self.assertIsNone(self.play.weapon)
+        self.bot.human_key_tap.assert_called_once_with('tab')
+        self.mouse.assert_not_called()
+
+    def test_solo_does_not_enable_audio_or_async_vision(self):
+        self.bot.solo_enabled, self.bot.observe_enabled, self.bot.observe_error = True, False, ''
+        self.bot._use_cuda, self.bot.observer = False, None
+        with patch('logic.bot.Observer') as create:
+            self.bot._observe_frame(None)
+        create.return_value.start.assert_called_once_with(audio=False, background_vision=False)
+        create.return_value.submit.assert_not_called()
+
+    def test_ground_loop_loot_two_frames_then_exit_on_results(self):
+        bot = self.bot
+        bot.image_dir = 'image'
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._observe_frame = Mock()
+        bot.observer.detect.return_value = [self.center]
+        bot.handle_endgame = Mock(side_effect=[False, False, False, True])
+        bot._load_img = Mock(return_value=None)
+        frame = np.zeros((800, 1000, 3), dtype=np.uint8)
+        def capture():
+            self.clock.return_value += .10
+            return frame, {}
+        bot.capture_game_screen = Mock(side_effect=capture)
+        def equip(play):
+            self.mouse.assert_not_called()
+            play.weapon = ('1', 'M416')
+        observer = bot.observer
+        with patch('logic.bot.cursor_visible', return_value=False), \
+                patch.object(SoloPlay, 'loot', autospec=True, side_effect=equip) as loot:
+            bot.start_auto_run()
+        loot.assert_called_once()
+        self.assertEqual(observer.detect.call_count, 2)
+        self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
+                         [win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP])
+        observer.close.assert_called_once()
+        self.assertIsNone(bot._ground_keys)

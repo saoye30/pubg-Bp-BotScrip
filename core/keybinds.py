@@ -29,6 +29,9 @@ ACTIONS = [
     ("confirm", "确认", "enter"),
     ("cancel", "取消 / 关闭界面", "esc"),
     ("remove_mark", "删除标点", "delete"),
+    ("primary", "主武器 1", "1"),
+    ("secondary", "主武器 2", "2"),
+    ("reload", "换弹", "r"),
 ]
 
 DEFAULTS = {name: default for name, _label, default in ACTIONS}

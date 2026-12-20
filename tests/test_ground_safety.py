@@ -63,7 +63,7 @@ class GroundSafetyTests(unittest.TestCase):
         self.focus.assert_not_called()
         self.assertFalse(self.bot.running)
 
-    def test_stop_during_capture_does_not_refocus_or_click_again(self):
+    def test_stop_during_capture_does_not_refocus_or_click(self):
         def capture():
             self.bot.request_stop()
             return None, None
@@ -73,7 +73,7 @@ class GroundSafetyTests(unittest.TestCase):
             self.bot.start_auto_run()
         self.assertFalse(self.bot.running)
         self.focus.assert_not_called()
-        self.assertEqual(self.mouse.call_count, 2)  # initial down/up only
+        self.mouse.assert_not_called()
         self.assertIsNone(self.bot._ground_keys)
 
     def test_interrupted_f_still_releases(self):

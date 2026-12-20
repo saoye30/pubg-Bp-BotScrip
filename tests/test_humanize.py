@@ -1,5 +1,4 @@
 """真人化输入的离线回归测试：不触发任何真实输入。"""
-import math
 import random
 import unittest
 from unittest.mock import patch

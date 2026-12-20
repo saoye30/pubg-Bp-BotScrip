@@ -8,3 +8,8 @@ pywin32==311
 ultralytics==8.4.66
 torch
 torchvision
+# 声画提示（Windows）
+capture-system-or-process-audio==1.4.2
+ai-edge-litert==2.5.0
+backports.strenum==1.2.8
+psutil>=5.9

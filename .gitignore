@@ -29,3 +29,7 @@ dist/
 
 # 本机键位设置（控制台保存后生成）
 keybinds.json
+
+# 本机对局伤害记录
+damage_history.json
+.damage-*.tmp

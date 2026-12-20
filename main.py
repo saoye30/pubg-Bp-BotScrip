@@ -16,6 +16,10 @@ import traceback
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from logic.bot import PUBGSmartMarkerV9
 
 # DPI 感知：避免高分屏下卡片、按钮与截图坐标缩放不一致。
 try:
@@ -94,6 +98,12 @@ class DashboardApp:
         self.gpu_var = tk.StringVar(value="推理设备 · 检测中")
         self.window_var = tk.StringVar(value="游戏窗口 · 未连接")
         self.runtime_var = tk.StringVar(value="00:00:00")
+        self.observe_var = tk.BooleanVar(value=False)
+        self.solo_var = tk.BooleanVar(value=False)
+        self.cue_var = tk.StringVar(value='')
+        self._last_cue_log = 0.0
+        self.damage_var = tk.StringVar(value="—  /  —  /  —  /  —  /  —")
+        self.damage_hint = tk.StringVar(value="每 5 局至少 1 局有伤害 · ? 未识别")
 
         self._build_ui()
         self._set_status("准备中", "正在加载控制器与视觉资源", self.BLUE)
@@ -198,7 +208,20 @@ class DashboardApp:
         logs.grid(row=2, column=0, sticky="nsew")
         logs.grid_rowconfigure(1, weight=1)
         logs.grid_columnconfigure(0, weight=1)
-        self._label(logs, "运行日志", 10, self.MUTED, "bold").grid(row=0, column=0, sticky="w", padx=18, pady=(13, 8))
+        heading = tk.Frame(logs, bg=self.PANEL)
+        heading.grid(row=0, column=0, sticky="ew", padx=(14, 78), pady=8)
+        self._label(heading, "运行日志", 10, self.MUTED, "bold").pack(side="left")
+        self.observe_btn = tk.Checkbutton(heading, text="声画提示", variable=self.observe_var,
+                                          font=self._font(9), bg=self.PANEL, fg=self.TEXT,
+                                          activebackground=self.PANEL, selectcolor=self.PANEL_3,
+                                          activeforeground=self.TEXT, command=self._refresh_cue)
+        self.observe_btn.pack(side="left", padx=8)
+        self.solo_btn = tk.Checkbutton(heading, text="单排自动拾枪/开火", variable=self.solo_var,
+                                       font=self._font(9), bg=self.PANEL, fg=self.TEXT,
+                                       activebackground=self.PANEL, selectcolor=self.PANEL_3,
+                                       activeforeground=self.TEXT)
+        self.solo_btn.pack(side="left", padx=(0, 6))
+        self._label(heading, textvariable=self.cue_var, size=9, color=self.CYAN).pack(side="left")
         self.clear_btn = self._button(logs, "清空", self.clear_logs)
         self.clear_btn.configure(pady=2, padx=10, font=self._font(9))
         self.clear_btn.grid(row=0, column=0, sticky="e", padx=12, pady=7)
@@ -219,11 +242,12 @@ class DashboardApp:
 
         tip = self._frame(right, self.PANEL_2)
         tip.grid(row=5, column=0, sticky="ew", pady=(10, 0))
-        self._label(tip, "使用提示", 10, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(15, 8))
-        for text in ("• 首次启动会预热 YOLO 模型", "• 靶场测试请先进入游戏", "• HOME 可随时暂停机器人",
-                     "• 键位在「键位设置」中可随时改"):
-            self._label(tip, text, 9, self.MUTED).pack(anchor="w", padx=16, pady=3)
-        tk.Frame(tip, bg=self.PANEL_2, height=8).pack()
+        self._label(tip, "本组伤害 · 按对局顺序", 10, self.TEXT, "bold").pack(anchor="w", padx=14, pady=(10, 3))
+        self._label(tip, textvariable=self.damage_var, size=10, color=self.CYAN, weight="bold").pack(anchor="w", padx=14)
+        self._label(tip, textvariable=self.damage_hint, size=9, color=self.MUTED).pack(anchor="w", padx=14, pady=3)
+        self.review_btn = self._button(tip, "复核结算 · 4 秒后读取", self.review_damage)
+        self.review_btn.configure(pady=5)
+        self.review_btn.pack(fill="x", padx=14, pady=(2, 8))
 
         self._set_buttons(False)
 
@@ -242,9 +266,9 @@ class DashboardApp:
     def _stat_card(self, parent, row, title, value_var, icon, color):
         card = self._frame(parent, self.PANEL)
         card.grid(row=row, column=0, sticky="ew", pady=4)
-        tk.Label(card, text=icon, fg=color, bg=self.PANEL, font=self._font(19, "bold")).pack(side="left", padx=(14, 11), pady=12)
+        tk.Label(card, text=icon, fg=color, bg=self.PANEL, font=self._font(19, "bold")).pack(side="left", padx=(14, 11), pady=6)
         body = tk.Frame(card, bg=self.PANEL)
-        body.pack(side="left", fill="x", expand=True, pady=10)
+        body.pack(side="left", fill="x", expand=True, pady=5)
         self._label(body, title, 8, self.MUTED, "bold").pack(anchor="w")
         self._label(body, size=10, weight="bold", textvariable=value_var, wraplength=205,
                     justify="left").pack(anchor="w", pady=(2, 0))
@@ -284,7 +308,7 @@ class DashboardApp:
 
         grid = tk.Frame(win, bg=self.PANEL, highlightthickness=1, highlightbackground=self.LINE)
         grid.pack(fill="both", expand=True, padx=22, pady=10)
-        per_col = 8
+        per_col = (len(keybinds.ACTIONS) + 1) // 2
         for i, (name, label, default) in enumerate(keybinds.ACTIONS):
             col = (i // per_col) * 2
             row = i % per_col
@@ -350,14 +374,14 @@ class DashboardApp:
             var = self._keybinds_vars.get(name)
             raw[name] = var.get() if var is not None else ''
         try:
-            clean = keybinds.save(raw)
+            if self.controller is None:
+                clean = keybinds.save(raw)
+            else:
+                clean = self.controller.apply_keybinds(raw, persist=True)
         except Exception as exc:
             if hasattr(self, '_keybinds_status'):
                 self._keybinds_status.configure(text=f"保存失败：{exc}", fg=self.RED)
             return False
-        if self.controller is not None:
-            with contextlib.suppress(Exception):
-                self.controller.apply_keybinds(clean)
         for name, key in clean.items():
             if name in self._keybinds_vars:
                 self._keybinds_vars[name].set(key)
@@ -380,7 +404,7 @@ class DashboardApp:
         palette.update({"#09121f": "#f4f8fe", "#b9cbe6": "#314662", "#06101d": "#ffffff"}
                        if self.dark else {"#f4f8fe": "#09121f", "#314662": "#b9cbe6"})
         def recolor(w):
-            for key in ("background", "foreground", "highlightbackground", "activebackground", "insertbackground"):
+            for key in ("background", "foreground", "highlightbackground", "activebackground", "insertbackground", "selectcolor", "activeforeground"):
                 if key in w.keys() and w.cget(key) in palette:
                     w.configure(**{key: palette[w.cget(key)]})
             for child in w.winfo_children():
@@ -401,8 +425,25 @@ class DashboardApp:
 
     def _set_buttons(self, enabled: bool):
         state = "normal" if enabled else "disabled"
-        self.auto_btn.configure(state=state)
+        blocked = self.controller is not None and self.controller.damage_gate.state.blocked
+        self.observe_btn.configure(state=state)
+        self.solo_btn.configure(state=state)
+        self.auto_btn.configure(state="disabled" if blocked else state)
+        self.review_btn.configure(state=state)
         self.test_btn.configure(state=state)
+
+    def _refresh_damage(self):
+        if self.controller is None:
+            return False
+        state = self.controller.damage_gate.state
+        self.damage_var.set(state.summary)
+        if state.blocked:
+            self.damage_hint.set("已锁定 · 手动打出伤害后复核结算")
+        elif any(state.rounds):
+            self.damage_hint.set("本组已达标 · ? 未识别 · … 进行中")
+        else:
+            self.damage_hint.set("每 5 局至少 1 局有伤害 · ? 未识别")
+        return state.blocked
 
     def _start_initialize(self):
         self._append_log("正在初始化视觉控制器…")
@@ -436,6 +477,10 @@ class DashboardApp:
         if self.closing:
             return
         self._set_buttons(True)
+        if self._refresh_damage():
+            self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
+            self._append_log("上组 5 局未确认伤害，自动匹配已锁定。")
+            return
         self._set_status("已就绪", "选择一个运行模式开始", self.GREEN)
         self._append_log("控制器已就绪，可以开始运行。")
 
@@ -460,7 +505,31 @@ class DashboardApp:
         if not self.closing:
             self.root.after(80, self._drain_logs)
 
+    def _refresh_cue(self):
+        text = ''
+        if self.observe_var.get():
+            bot = self.controller
+            observer = getattr(bot, 'observer', None)
+            if not self.started_at or bot is None:
+                text = '地面阶段读取游戏声音 · 仅作提示'
+            elif self.stopping or not bot.running or bot.is_paused:
+                text = '观察已停止'
+            elif not bot.observe_enabled:
+                text = '本任务不采集声音'
+            elif bot.observe_error:
+                text = bot.observe_error
+            elif observer is not None:
+                text = observer.status()
+                if '同侧' in text and time.monotonic() - self._last_cue_log >= 3:
+                    self._last_cue_log = time.monotonic()
+                    self._append_log(f'声画提示：{text}')
+            else:
+                text = '等待地面阶段'
+        self.cue_var.set(text)
+
     def _refresh_runtime(self):
+        self._refresh_cue()
+        self._refresh_damage()
         if self.started_at:
             seconds = max(0, int(time.time() - self.started_at))
             self.runtime_var.set(time.strftime("%H:%M:%S", time.gmtime(seconds)))
@@ -487,7 +556,12 @@ class DashboardApp:
             from core import keybinds
             self.controller.apply_keybinds(keybinds.load())
         except Exception as exc:
-            self.log_queue.put(f"⚠️ 键位加载失败，沿用当前键位：{exc}")
+            self._append_log(f"键位应用失败，已取消启动：{exc}")
+            self._set_status("启动失败", "请检查按键释放状态和键位设置", self.RED)
+            return
+        self.controller.observe_enabled = self.observe_var.get() and title in ("全自动挂机", "靶场测试")
+        self.controller.solo_enabled = self.solo_var.get() and title in ("全自动挂机", "靶场测试")
+        self.controller.observe_error = ''
         self.controller.running = True
         self.controller.is_paused = False
         self.started_at = time.time()
@@ -534,6 +608,9 @@ class DashboardApp:
         self.worker = threading.Thread(target=run_target, daemon=True)
         self.worker.start()
 
+    def review_damage(self):
+        self._launch_worker("复核结算", self.controller.review_damage)
+
     def start_auto(self):
         self._launch_worker("全自动挂机", self.controller.run)
 
@@ -574,8 +651,11 @@ class DashboardApp:
         self.stop_btn.configure(state="disabled")
         self._set_buttons(bool(self.controller))
         if not self.closing:
+            blocked = self._refresh_damage()
             if failed:
                 self._set_status("任务失败", "请查看下方日志", self.RED)
+            elif blocked:
+                self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
             else:
                 self._set_status("已停止", "可以再次选择运行模式", self.MUTED)
             self.mode_label.configure(text="尚未选择运行模式")

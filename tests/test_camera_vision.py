@@ -81,7 +81,7 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(self.bot.handle_endgame(self.frame, {}, moving=True))
         self.bot._endgame_pool.submit.assert_not_called()
         self.bot._endgame_scan.set_result('back')
-        with patch('logic.bot.pyautogui.click') as click:
+        with patch.object(self.bot, '_human_click') as click:
             self.assertFalse(self.bot.handle_endgame(self.frame, {}, moving=True))
             click.assert_not_called()
         self.bot.find_image.assert_called_once()

@@ -9,7 +9,6 @@ from PIL import ImageGrab
 import win32gui
 import win32con
 import win32api
-import pyautogui
 import pydirectinput
 from config import Config
 from core.camera import camera_steps, play_motion
@@ -129,7 +128,7 @@ class WindowMixin:
             }
             return game_img, window_info
 
-        except Exception as e:
+        except Exception:
             # 即使发生意外，也安全地返回 None，绝不让程序崩溃
             return None, None
 
@@ -465,9 +464,20 @@ class ActionMixin:
     def human_pause(self, median, sigma=0.3, low=0.0, high=None):
         time.sleep(humanize.lognormal_delay(median, sigma, low, high))
 
+    def _wait_while_running(self, seconds):
+        """分段等待，停止后不再执行后续动作；暂停期间不消耗等待时间。"""
+        while self.running and (self.is_paused or seconds > 0):
+            if self.is_paused:
+                time.sleep(0.1)
+                continue
+            step = min(0.1, seconds)
+            time.sleep(step)
+            seconds -= step
+        return self.running
+
     def force_restart_pubg(self):
-        import os
-        import time
+        if not self._wait_while_running(0):
+            return False
         print("\n" + "!" * 60)
         print("🚨 [看门狗警报] 游戏陷入死锁或掉线！启动【物理拔管重连】协议！")
         print("!" * 60)
@@ -477,7 +487,8 @@ class ActionMixin:
         os.system("taskkill /F /IM TslGame.exe /T >nul 2>&1")
 
         print("   🧹 内存清理完毕，等待残留句柄释放...")
-        time.sleep(8)
+        if not self._wait_while_running(8):
+            return False
 
         # 2. 重新拉起
         print("   🚀 正在通过 Steam 协议重新拉起绝地求生...")
@@ -491,7 +502,8 @@ class ActionMixin:
 
         # 循环 75 次，每次休息 2 秒，最多 150 秒
         for i in range(75):
-            time.sleep(2)
+            if not self._wait_while_running(2):
+                return False
 
             # 尝试把游戏拉到前台，如果成功说明窗口已经创建出来了
             if self.bring_pubg_to_front():
@@ -515,26 +527,26 @@ class ActionMixin:
         if not is_game_ready:
             print("\n   ⚠️ 150秒到达极限，强制结束等待，交由主循环接管！")
 
-        # 4. 夺回焦点与清理
-        print("   🔄 尝试重新接管游戏窗口焦点...")
-        self.bring_pubg_to_front()
+        # 4. 只有确认游戏已在前台时才允许清理弹窗。
+        if not self._wait_while_running(0) or not self.bring_pubg_to_front():
+            return False
 
         # 清理赛季弹窗：清退节奏随机
         for _ in range(random.randint(3, 5)):
+            if not self._wait_while_running(0) or win32gui.GetForegroundWindow() != self.pubg_hwnd:
+                return False
             self.human_key_tap('esc')
-            time.sleep(humanize.lognormal_delay(0.9, 0.2, 0.6, 1.4))
+            if not self._wait_while_running(humanize.lognormal_delay(0.9, 0.2, 0.6, 1.4)):
+                return False
 
         print("   ✅ 重连抢救流程执行完毕，交还控制权给主循环！")
+        return True
+
     def handle_password_input(self, game_img, window_info):
         """
         处理房间/匹配密码输入逻辑
         :return: 如果成功触发了密码输入返回 True，否则返回 False
         """
-        import pydirectinput
-        import win32api
-        import win32con
-        import time
-
         # 1. 寻找密码框标志
         found_pw, conf_pw, pos_pw = self.find_image(game_img, 'password')
 
@@ -649,8 +661,7 @@ class ActionMixin:
         return False
 
     def stop_all_movement(self):
-        for key in ('w', 'a', 's', 'd', 'shift', 'ctrl'):
-            pydirectinput.keyUp(self.bind_key(key))
+        self._release_ground_keys()
 
     def pickup_all_items_in_tab(self, window_info):
         print("   🔍 锁定'附近物品'第一格，准备执行原地狂点(利用UI自动顶替)...")

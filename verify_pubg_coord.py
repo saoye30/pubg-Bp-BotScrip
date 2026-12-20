@@ -1,6 +1,4 @@
 import win32gui
-import win32con
-import win32api
 import pyautogui
 import time
 

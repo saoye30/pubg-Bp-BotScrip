@@ -32,7 +32,7 @@ import cv2
 import math
 import random
 import glob
-import keyboard
+import threading
 import pyautogui
 import pydirectinput
 import win32api
@@ -42,6 +42,8 @@ import torch
 from ultralytics import YOLO
 
 from config import Config
+from core import humanize, keybinds
+from core.aim import HumanAim
 from core.mixins import WindowMixin, VisionMixin, MathMixin, ActionMixin
 
 
@@ -63,6 +65,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.target_points = Config.TARGET_POINTS.copy()
         self.thresholds = Config.THRESHOLDS.copy()
         self.secondary_password = getattr(Config, 'SECONDARY_PASSWORD', "131932")
+        # 键位绑定（逻辑动作 → 实际键名），来自 keybinds.json，可在控制台修改
+        self.keybinds = keybinds.load()
 
         # 🌟 方案一：懒加载，先把模型置为空，此时不读硬盘！
         self.yolo_model = None
@@ -111,9 +115,26 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.has_marked_this_match = False
         self.initial_target_coords = None
 
-        keyboard.add_hotkey('home', self.toggle_pause)
+        # 用 GetAsyncKeyState 轮询热键，不装全局键盘钩子（低层钩子本身容易被安全软件盯上）
+        self._hotkey_stop = threading.Event()
+        self._last_home_down = False
+        self._hotkey_thread = threading.Thread(target=self._poll_hotkeys, daemon=True,
+                                               name='hotkey-poll')
+        self._hotkey_thread.start()
         print("💡 快捷键已启动：【HOME】暂停/开始，【END】强制退出")
         print("=" * 60)
+
+    def _poll_hotkeys(self):
+        """轻量轮询 HOME 键，检测按下沿；不注册任何系统钩子。"""
+        while not getattr(self, '_hotkey_stop', None) or not self._hotkey_stop.is_set():
+            try:
+                down = self._key_down(win32con.VK_HOME)
+                if down and not self._last_home_down:
+                    self.toggle_pause()
+                self._last_home_down = down
+            except Exception:
+                pass
+            time.sleep(0.04)
 
     def init_yolo(self):
         """🌟 专属的点火函数：只有在用户输入了 1 或 2 之后，才执行这一步"""
@@ -214,11 +235,19 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if not held:
                     continue
                 try:
-                    if pydirectinput.keyUp(key, _pause=False) is False:
+                    if pydirectinput.keyUp(self.bind_key(key), _pause=False) is False:
                         raise RuntimeError('系统未确认松键')
                     self._ground_keys[key] = False
                 except Exception as exc:
                     print(f'松开 {key} 失败：{exc}')
+
+    def apply_keybinds(self, bindings):
+        """应用新的键位表：先按旧键位松开所有按住的键，再切换。"""
+        clean = keybinds.validate(bindings, allow_missing=False)
+        with self._input_lock:
+            self._release_ground_keys()
+            self.keybinds = dict(clean)
+        return dict(clean)
 
     def request_stop(self):
         with self._input_lock:
@@ -252,24 +281,61 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             if state and not self._ground_input_allowed():
                 return
             action = pydirectinput.keyDown if state else pydirectinput.keyUp
-            if action(key) is False:
+            # key 是逻辑名（'w' / 'shift' ... 也兼容直接写实际键名），发送时按当前键位表解析
+            if action(self.bind_key(key)) is False:
                 self.request_stop()
                 raise RuntimeError(f'按键状态变更失败：{key}')
             self._ground_keys[key] = state
 
     def _ground_press(self, key):
         if self._ground_input_allowed():
-            pydirectinput.press(key)
+            self.human_key_tap(key)
+
+    def _ground_press_twice(self, key):
+        """连按两次：两次之间的间隔随机，避免等距敲击。"""
+        for i in range(2):
+            if not self._ground_input_allowed():
+                return
+            self.human_key_tap(key)
+            if i == 0:
+                time.sleep(humanize.lognormal_delay(0.13, 0.35, 0.07, 0.26))
 
     def _ground_interact(self):
+        """交互键（默认 F）：走与其它按键一致的 SendInput 路径和随机按住时长。"""
         if not self._ground_input_allowed():
             return False
-        win32api.keybd_event(0x46, 0, 0, 0)
-        try:
-            time.sleep(0.05)
-        finally:
-            win32api.keybd_event(0x46, 0, win32con.KEYEVENTF_KEYUP, 0)
+        self.human_key_tap('f')
         return True
+
+    def _human_react(self, lo=0.14, med=0.22, hi=0.36):
+        """看到可交互提示后的反应延迟。"""
+        time.sleep(humanize.react_time(lo, med, hi))
+
+    def _human_click(self, x, y, **kwargs):
+        """真人化点击：高斯落点抖动 + 曲线移动 + 随机按住时长。"""
+        x, y = humanize.jitter_point(x, y)
+        self.human_click(x, y, **kwargs)
+
+    def _human_key(self, key):
+        """地图/交互类单键按一下（带随机按住时长）。"""
+        return self.human_key_tap(key)
+
+    def _human_key_hold(self, key, duration=None):
+        return self.human_key_hold(key, duration)
+
+    def _aim_controller(self, name, **params):
+        """按名字缓存 HumanAim 控制器，供各状态机共享。"""
+        aims = getattr(self, '_aims', None)
+        if aims is None:
+            aims = self._aims = {}
+        ctrl = aims.get(name)
+        if ctrl is None:
+            ctrl = aims[name] = HumanAim(**params)
+        return ctrl
+
+    @staticmethod
+    def _key_down(vk):
+        return bool(win32api.GetAsyncKeyState(vk) & 0x8000)
 
     def check_power_safe(self):
             curr_time = time.time()
@@ -299,7 +365,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         # 1. 优先执行底层硬件供电安全检测
         if not self.check_power_safe():
             return True  # 发现断电，立刻向全系统广播中断信号！
-        if keyboard.is_pressed('end'):
+        if self._key_down(win32con.VK_END):
             self.running = False
             return True
         return not self.running
@@ -313,31 +379,33 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             real_w, real_h = window_info['real_client_size']
             real_click_x = int(pos_pwd[0] * (real_w / 1920.0))
             real_click_y = int(pos_pwd[1] * (real_h / 1080.0))
-            win32api.SetCursorPos((win_x + bor_x + real_click_x, win_y + bor_y + real_click_y))
-            time.sleep(0.2);
-            pyautogui.click();
-            time.sleep(0.5)
+            self._human_react()
+            self._human_click(win_x + bor_x + real_click_x, win_y + bor_y + real_click_y)
+            time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.3, 0.85))
             password = self.secondary_password
-            for char in password:
-                pydirectinput.keyDown(char);
-                time.sleep(0.04);
-                pydirectinput.keyUp(char);
-                time.sleep(0.25)
-            time.sleep(0.5)
+            for i, char in enumerate(password):
+                pydirectinput.keyDown(char, _pause=False)
+                try:
+                    time.sleep(humanize.hold_time(0.045, 0.075, 0.14))
+                finally:
+                    pydirectinput.keyUp(char, _pause=False)
+                if i < len(password) - 1:
+                    pause = 0.28 if random.random() < 0.08 else 0.0
+                    time.sleep(humanize.lognormal_delay(0.22, 0.32, 0.12, 0.42) + pause)
+            time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.3, 0.85))
             latest_img, _ = self.capture_game_screen()
             if latest_img is not None:
                 found_conf, conf_val, pos_conf = self.find_image(latest_img, 'confirm')
                 if found_conf:
                     real_conf_x = int(pos_conf[0] * (real_w / 1920.0))
                     real_conf_y = int(pos_conf[1] * (real_h / 1080.0))
-                    win32api.SetCursorPos((win_x + bor_x + real_conf_x, win_y + bor_y + real_conf_y))
-                    time.sleep(0.1);
-                    pyautogui.click();
-                    time.sleep(0.3);
-                    pyautogui.click()
+                    self._human_react()
+                    self._human_click(win_x + bor_x + real_conf_x, win_y + bor_y + real_conf_y)
+                    time.sleep(humanize.lognormal_delay(0.3, 0.3, 0.18, 0.55))
+                    self._human_click(win_x + bor_x + real_conf_x, win_y + bor_y + real_conf_y)
                 else:
-                    pydirectinput.press('enter')
-            time.sleep(3.0)
+                    self._human_key('enter')
+            time.sleep(humanize.lognormal_delay(3.0, 0.12, 2.4, 3.8))
             return True
         return False
 
@@ -385,31 +453,28 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 else:
                     real_click_x = int(pos[0] * (real_w / 1920.0))
                 real_click_y = int((pos[1] + int(h * 0.4)) * (real_h / 1080.0))
-                win32api.SetCursorPos((win_x + bor_x + real_click_x, win_y + bor_y + real_click_y))
-                time.sleep(0.1);
-                pyautogui.click();
-                time.sleep(0.5);
-                pyautogui.click();
-                time.sleep(1.5)
+                self._human_react()
+                self._human_click(win_x + bor_x + real_click_x, win_y + bor_y + real_click_y)
+                time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.3, 0.85))
+                self._human_click(win_x + bor_x + real_click_x, win_y + bor_y + real_click_y)
+                time.sleep(humanize.lognormal_delay(1.5, 0.2, 1.1, 2.0))
                 return True
         return False
 
     def reset_tactical_target(self, window_info):
         if not self.initial_target_coords: return False
         self.stop_all_movement()
-        pydirectinput.press('m');
-        time.sleep(1.5)
-        pydirectinput.press('delete');
-        time.sleep(0.5)
+        self._human_key('m')
+        time.sleep(humanize.lognormal_delay(1.5, 0.2, 1.1, 2.0))
+        self._human_key('delete')
+        time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.3, 0.8))
         game_img, new_window_info = self.capture_game_screen()
-        if game_img is None: pydirectinput.press('m'); return False
+        if game_img is None: self._human_key('m'); return False
         screen_x, screen_y = self.convert_to_screen(self.initial_target_coords, new_window_info)
         if screen_x is not None and screen_y is not None:
-            pyautogui.moveTo(screen_x, screen_y);
-            time.sleep(0.2);
-            pyautogui.rightClick()
-        pydirectinput.press('m');
-        time.sleep(1.0)
+            self._human_click(screen_x, screen_y, button='right')
+        self._human_key('m')
+        time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.7, 1.4))
         self.compass_align(window_info)
         return True
 
@@ -420,21 +485,18 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         best_target, best_coords, min_dist = self.find_best_target(flight_path)
         screen_x, screen_y = self.convert_to_screen(best_coords, window_info)
         if screen_x is not None and screen_y is not None:
-            pyautogui.moveTo(screen_x, screen_y);
-            time.sleep(0.1);
-            pyautogui.rightClick()
+            time.sleep(humanize.react_time(0.1, 0.16, 0.26))
+            self._human_click(screen_x, screen_y, button='right')
             print(f"   🎯 已直接标记精确坐标点: {best_target['name']}")
             self.initial_target_coords = best_coords
             self.current_target_id = best_target['id']
             if min_dist > 100.0:
                 print(f"\n⛔ 警告: 目标点 {best_target['name']} 理论最短距离为 {min_dist:.1f}px")
                 print("⛔ 距离超过战术底线 (100px)！航线过偏，准备主动秒退本局...")
-                pydirectinput.keyDown('m');
-                time.sleep(0.1);
-                pydirectinput.keyUp('m');
-                time.sleep(1.0)
-                pydirectinput.press('esc');
-                time.sleep(1.0)
+                self._human_key_hold('m', humanize.hold_time(0.08, 0.12, 0.2))
+                time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.75, 1.35))
+                self._human_key('esc')
+                time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.75, 1.35))
                 clicked_leave = False
                 game_img, new_window_info = self.capture_game_screen()
                 if game_img is not None:
@@ -445,19 +507,16 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         real_w, real_h = new_window_info['real_client_size']
                         rx = int(pos[0] * (real_w / 1920.0));
                         ry = int(pos[1] * (real_h / 1080.0))
-                        win32api.SetCursorPos((win_x + bor_x + rx, win_y + bor_y + ry))
-                        time.sleep(0.1);
-                        pyautogui.click();
+                        self._human_react()
+                        self._human_click(win_x + bor_x + rx, win_y + bor_y + ry)
                         clicked_leave = True
                 if not clicked_leave:
                     virtual_cx = 150;
                     virtual_cy = 500
                     click_x, click_y = self.virtual_to_real_screen(virtual_cx, virtual_cy, window_info)
                     if click_x and click_y:
-                        win32api.SetCursorPos((click_x, click_y));
-                        time.sleep(0.1);
-                        pyautogui.click()
-                time.sleep(1.0)
+                        self._human_click(click_x, click_y)
+                time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.75, 1.35))
                 self.is_waiting_for_jump = False
                 self.has_marked_this_match = False
                 return False
@@ -475,7 +534,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         base_trigger = theoretical_min_dist + 50.0
         real_time_trigger = min(max(base_trigger, 80.0), 150.0)
 
-        time.sleep(2)
+        time.sleep(humanize.lognormal_delay(2.0, 0.15, 1.6, 2.5))
         last_endgame_check = time.time()
         last_log_print_time = 0
         jump_timeout_start = None
@@ -489,27 +548,17 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             cw, ch = current_win_info['game_size']
             cx = current_win_info['screen_pos'][0] + current_win_info['border'][0] + int(cw / 2)
             cy = current_win_info['screen_pos'][1] + current_win_info['border'][1] + int(ch / 2)
-            win32api.SetCursorPos((cx, cy))
-            time.sleep(0.1)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            time.sleep(0.05)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            time.sleep(0.3)
+            self._human_click(cx, cy)
+            time.sleep(humanize.lognormal_delay(0.3, 0.25, 0.2, 0.5))
 
-            pydirectinput.keyDown('m');
-            time.sleep(0.25);
-            pydirectinput.keyUp('m');
-            time.sleep(0.5)
-            pydirectinput.keyDown('f');
-            time.sleep(0.2);
-            pydirectinput.keyUp('f');
-            time.sleep(0.5)
-            pydirectinput.keyDown('v');
-            time.sleep(0.1);
-            pydirectinput.keyUp('v')
+            self._human_key_hold('m', humanize.hold_time(0.1, 0.18, 0.3))
+            time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
+            self._human_key_hold('f', humanize.hold_time(0.1, 0.16, 0.28))
+            time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
+            self._human_key_hold('v', humanize.hold_time(0.06, 0.1, 0.18))
 
             self.is_waiting_for_jump = False
-            time.sleep(0.5)
+            time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
             self.execute_ai_bot_behavior(current_win_info, jump_distance=j_dist)
             return True
 
@@ -527,17 +576,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
             found_nao, nao_conf, _ = self.find_image(game_img, 'naozhong')
             if not found_nao:
-                pydirectinput.keyDown('m');
-                time.sleep(0.1);
-                pydirectinput.keyUp('m');
-                time.sleep(1.0)
+                self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))
+                time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.75, 1.35))
 
             found_count4, _, _ = self.find_image(game_img, 'count4')
             if found_count4:
                 jump_timeout_start = None
                 has_boarded_plane = False
                 last_user_pos = None
-                time.sleep(0.5)
+                time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
                 continue
 
             mx, my = new_window_info['map_offset']
@@ -660,18 +707,16 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         if min_recorded_dist <= 150.0:
                             return execute_safe_jump(new_window_info, min_recorded_dist)
                         else:
-                            pydirectinput.press('m');
+                            self._human_key('m')
                             self.is_waiting_for_jump = False;
                             self.has_marked_this_match = True
                             return False
                 else:
                     fly_past_counter = 0
-            time.sleep(0.05)
+            time.sleep(humanize.lognormal_delay(0.05, 0.3, 0.025, 0.085))
 
         self.is_waiting_for_jump = False
-        pydirectinput.keyDown('m');
-        time.sleep(0.1);
-        pydirectinput.keyUp('m')
+        self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))
         return False
 
     def execute_ai_bot_behavior(self, window_info, jump_distance=0.0):
@@ -681,83 +726,110 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         print("\n" + "=" * 60)
         print("🤖 [AI大本营] 实战空降 -> 桥接视觉本能突击 (已优化防拉扯)")
         print("=" * 60)
-        time.sleep(1)
-       # self.compass_align(window_info)
+        time.sleep(humanize.lognormal_delay(1.0, 0.3, 0.55, 1.8))
+        # self.compass_align(window_info)
         # ==========================================================
-        # 🚀 专属空降极速校准引擎 (暴力锁头版)
-        # 天上不需要YOLO看图，不怕画面模糊，直接拉满灵敏度瞬间甩过去！
+        # 🧭 类人空降校准：先反应、再分几次限速修正，接近后放慢并留死区
+        #    （不再每帧按 diff × 15 的暴力乘数锁头，也不要求 3px 极限对正）
         # ==========================================================
-        print("   🧭 启动【极速空降校准】，暴力锁头...")
-        pydirectinput.press('n')
+        print("   🧭 启动【空降校准】，分步把镜头带过去...")
+        self._human_key('n')
         align_start = time.time()
-        while time.time() - align_start < 2.0:  # 最多只给它 2 秒的校准时间
+        sky_aim = HumanAim(gain=0.7, deadzone=8.0, max_step=210.0,
+                           latency=(0.16, 0.30), tick=(0.11, 0.22), noise=1.6)
+        sky_sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=85.0,
+                             latency=(0.22, 0.42), tick=(0.24, 0.46), noise=2.5)
+        aligned = 0
+        while time.time() - align_start < 4.5:  # 像人一样多看两眼，最多 4.5 秒
+            if self.check_interrupt():
+                return False
             c_img, _ = self.capture_game_screen()
-            if c_img is None: time.sleep(0.02); continue
+            if c_img is None:
+                time.sleep(humanize.lognormal_delay(0.03, 0.3, 0.015, 0.06))
+                continue
             tx = self.find_target_on_compass(c_img)
+            now = time.monotonic()
             if tx is not None:
                 diff_x = tx - center_x
-                # 🎯 容差放宽到 3 像素，只要大方向对准了立刻起步，不再强求完美的 0 像素！
-                if abs(diff_x) <= 3:
-                    print("   🎯 极速校准完毕，完美对正！")
-                    break
-
-                # 🚀 暴力乘数！比地面转头快 3 到 5 倍！一秒钟内直接甩到目标！
-                # 如果甩得太猛过了头，把 15.0 调小(如10.0)；如果还嫌慢，调大(如20.0)
-                self.rotate_mouse_raw(int(diff_x * 15.0), 0)
-            else:
-                self.rotate_mouse_raw(120, 0)  # 没看到黄点，快速大风车寻找
-
-            time.sleep(0.02)  # 极短延迟，超高频刷新
-        # ==========================================================
-            # ==========================================================
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            time.sleep(0.05)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-
-            # 算出从开始跳伞到现在花了多少时间
-            time_spent = time.time() - align_start
-            if time_spent < 0.5:
-                print(f"   ⏳ 校准太快(仅{time_spent:.1f}s)，等待出舱动画结束...")
-                time.sleep(0.5 - time_spent)
-            # 👇 1. 空中直接按 N 开启小地图
-            print("   🗺️ 按 N 开启小地图，启动空中实时雷达测距...")
-
-            time.sleep(0.5)
-            pydirectinput.keyDown('w')
-            fly_start = time.time()
-
-            # 👇 2. 实时雷达平飞循环 (取代了原来的固定时间 w_time)
-            while time.time() - fly_start < 60:  # 设个60秒最大超时保护
-                if self.is_paused: time.sleep(0.1); fly_start += 0.1; continue
-                if self.check_interrupt(): return
-                d_img, current_window_info = self.capture_game_screen()
-                if self.handle_endgame(d_img, current_window_info, moving=True): self.stop_all_movement(); return
-
-                # 空中校准逻辑 (原封不动)
-                tx = self.find_target_on_compass(d_img)
-                if tx is not None:
-                    diff_x = tx - center_x
-                    if abs(diff_x) > 4:
-                        self.rotate_mouse_raw(int(diff_x * 10.0), 0)
+                delta = sky_aim.update(diff_x, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+                if abs(diff_x) <= 8:
+                    aligned += 1
+                    if aligned >= 2 and time.time() - align_start > 0.45:
+                        print("   🎯 校准到位，准备开伞...")
+                        break
                 else:
-                    self.rotate_mouse_raw(80, 0)
+                    aligned = 0
+            else:
+                aligned = 0
+                delta = sky_sweep.update(90, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+            time.sleep(humanize.lognormal_delay(0.04, 0.3, 0.02, 0.075))
 
-                # 👇 3. 核心：读取小地图测距，距离 <= 40px 立刻跳出平飞循环！
-                dist = self.get_radar_distance(d_img)
-                if dist is not None:
-                    if dist <= 80.0:
-                        print(f"\n   🦅 雷达距离 {dist:.1f}px <= 40px！到达目标上空，立即执行垂直俯冲！")
-                        break  # 打破平飞循环，进入下方的视角向下+俯冲阶段！
-                    else:
-                        print(f"   ✈️ 空中平飞中... 当前雷达距离: {dist:.1f}px", end='\r')
+        # 开伞点击：按真人轨迹移动后随机按住
+        cx_screen = window_info['screen_pos'][0] + window_info['border'][0] + int(cw / 2)
+        cy_screen = window_info['screen_pos'][1] + window_info['border'][1] + int(ch / 2)
+        self._human_click(cx_screen, cy_screen)
 
-                time.sleep(0.04)
+        # 算出从开始校准到现在花了多少时间
+        time_spent = time.time() - align_start
+        if time_spent < 0.5:
+            print(f"   ⏳ 校准太快(仅{time_spent:.1f}s)，等待出舱动画结束...")
+            time.sleep(0.5 - time_spent)
+        # 👇 1. 空中直接按 N 开启小地图
+        print("   🗺️ 按 N 开启小地图，启动空中实时雷达测距...")
 
-            # 把视角拉到最底（衔接后面的 shift+w 俯冲）
-            self.rotate_mouse_raw(0, 3750, duration=0.45)
-        pydirectinput.keyDown('shift')
+        time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
+        pydirectinput.keyDown(self.bind_key('w'), _pause=False)
+        fly_start = time.time()
+
+        fly_aim = HumanAim(gain=0.6, deadzone=10.0, max_step=140.0,
+                           latency=(0.14, 0.26), tick=(0.12, 0.24), noise=1.5)
+        fly_sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=70.0,
+                             latency=(0.22, 0.40), tick=(0.26, 0.50), noise=2.5)
+
+        # 👇 2. 实时雷达平飞循环
+        while time.time() - fly_start < 60:  # 设个60秒最大超时保护
+            if self.is_paused: time.sleep(0.1); fly_start += 0.1; continue
+            if self.check_interrupt(): return
+            d_img, current_window_info = self.capture_game_screen()
+            if self.handle_endgame(d_img, current_window_info, moving=True): self.stop_all_movement(); return
+
+            # 空中航向：限速 + 死区 + 随机节奏，不再每帧硬甩
+            tx = self.find_target_on_compass(d_img)
+            now = time.monotonic()
+            if tx is not None:
+                delta = fly_aim.update(tx - center_x, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+            else:
+                delta = fly_sweep.update(80, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+
+            # 👇 3. 核心：读取小地图测距，距离 <= 80px 跳出平飞循环
+            dist = self.get_radar_distance(d_img)
+            if dist is not None:
+                if dist <= 80.0:
+                    print(f"\n   🦅 雷达距离 {dist:.1f}px <= 80px！到达目标上空，立即执行垂直俯冲！")
+                    break  # 打破平飞循环，进入下方的视角向下+俯冲阶段！
+                else:
+                    print(f"   ✈️ 空中平飞中... 当前雷达距离: {dist:.1f}px", end='\r')
+
+            time.sleep(humanize.lognormal_delay(0.04, 0.3, 0.02, 0.075))
+
+        # 把视角拉到最底（衔接后面的 shift+w 俯冲）
+        self.rotate_mouse_raw(0, int(3750 * random.uniform(0.95, 1.05)),
+                              duration=random.uniform(0.40, 0.54))
+        pydirectinput.keyDown(self.bind_key('shift'), _pause=False)
         dive_start = time.time()
-        is_d_pressed = False  # 🚀 新增：记录 D 键的状态，防重复按键
+        is_d_pressed = False  # 记录 D 键的状态，防重复按键
+        dive_aim = HumanAim(gain=0.55, deadzone=8.0, max_step=110.0,
+                            latency=(0.14, 0.28), tick=(0.12, 0.24), noise=1.5)
+        dive_sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=65.0,
+                              latency=(0.22, 0.42), tick=(0.26, 0.50), noise=2.5)
 
         gray_template = cv2.cvtColor(self.flying_ui_template, cv2.COLOR_BGR2GRAY)
         _, thresh_template = cv2.threshold(gray_template, 200, 255, cv2.THRESH_BINARY)
@@ -767,15 +839,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         while time.time() - dive_start < 30:
             if self.is_paused: time.sleep(0.1); dive_start += 0.1; continue
             if self.check_interrupt():
-                if is_d_pressed: pydirectinput.keyUp('d')
+                if is_d_pressed: pydirectinput.keyUp(self.bind_key('d'), _pause=False)
                 return
             d_img, current_window_info = self.capture_game_screen()
             if d_img is None:
-                time.sleep(0.05)
+                time.sleep(humanize.lognormal_delay(0.05, 0.3, 0.025, 0.085))
                 continue
 
             if self.handle_endgame(d_img, current_window_info, moving=True):
-                if is_d_pressed: pydirectinput.keyUp('d')
+                if is_d_pressed: pydirectinput.keyUp(self.bind_key('d'), _pause=False)
                 self.stop_all_movement();
                 return
 
@@ -806,31 +878,34 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             # 🎯 核心所在：打破30秒死循环，提前松伞！
 
             tx = self.find_target_on_compass(d_img)
+            now = time.monotonic()
             if tx is not None:
-                diff_x = tx - center_x
-                if abs(diff_x) > 4:
-                    self.rotate_mouse_raw(int(diff_x * 10.0), 0)
+                delta = dive_aim.update(tx - center_x, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
             else:
-                # 🌟 修复俯冲时的抢鼠标拉扯
-                self.rotate_mouse_raw(80, 0)
+                delta = dive_sweep.update(80, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
             dist = self.get_radar_distance(d_img)
             if dist is not None and dist <= 20.0:
                 if not is_d_pressed:
-                    pydirectinput.keyDown('d')
+                    pydirectinput.keyDown(self.bind_key('d'), _pause=False)
                     is_d_pressed = True
                     print(f"   🌪️ 极近距离 ({dist:.1f}px)！切入 W+D 螺旋下坠姿态！")
             else:
                 if is_d_pressed:
-                    pydirectinput.keyUp('d')
+                    pydirectinput.keyUp(self.bind_key('d'), _pause=False)
                     is_d_pressed = False
-        pydirectinput.keyUp('shift')
-        pydirectinput.keyUp('w')
+        pydirectinput.keyUp(self.bind_key('shift'), _pause=False)
+        pydirectinput.keyUp(self.bind_key('w'), _pause=False)
         if is_d_pressed:
-            pydirectinput.keyUp('d')
-        time.sleep(1.5)
-        self.rotate_mouse_raw(0, -1680, duration=0.48)
-        time.sleep(0.5)
-        pydirectinput.press('v')
+            pydirectinput.keyUp(self.bind_key('d'), _pause=False)
+        time.sleep(humanize.lognormal_delay(1.5, 0.2, 1.1, 2.0))
+        self.rotate_mouse_raw(0, int(-1680 * random.uniform(0.95, 1.05)),
+                              duration=random.uniform(0.42, 0.56))
+        time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
+        self._human_key('v')
 
         # 🌟 修复落地卡死 bug，交还控制权给主循环
         return True
@@ -868,10 +943,30 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             self._release_ground_keys()
             is_sprinting = False
 
+        # ---- 类人镜头控制器（按用途分参数，各自维护节奏/死区/残余误差） ----
+        compass_aim = HumanAim(gain=0.6, deadzone=9.0, max_step=190.0,
+                               latency=(0.15, 0.28), tick=(0.11, 0.22), noise=1.5)
+        compass_sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=75.0,
+                                 latency=(0.24, 0.46), tick=(0.28, 0.55), noise=2.5)
+        visual_aim = HumanAim(gain=0.55, deadzone=7.0, max_step=120.0,
+                              latency=(0.15, 0.28), tick=(0.11, 0.22), noise=1.2)
+        glide_aim = HumanAim(gain=0.4, deadzone=6.0, max_step=42.0,
+                             latency=(0.16, 0.30), tick=(0.12, 0.24), noise=0.8)
+        door_aim = HumanAim(gain=0.6, deadzone=8.0, max_step=150.0,
+                            latency=(0.15, 0.28), tick=(0.11, 0.22), noise=1.3)
+        sweep_aim = HumanAim(gain=1.0, deadzone=0.0, max_step=60.0,
+                             latency=(0.24, 0.46), tick=(0.28, 0.55), noise=2.5)
+
         def smooth_glide_mouse(diff_x):
-            if abs(diff_x) >= 20:
-                # 门框微调不加浮动，且累计位移不超过 80。
-                self.rotate_mouse_raw(max(-80, min(80, int(diff_x * 0.4))), sway=False)
+            # 门框微调：限速 + 死区 + 随机节拍，不再每帧立刻按比例修正
+            delta = glide_aim.update(diff_x, time.monotonic())
+            if delta:
+                self.rotate_mouse_raw(delta, 0, sway=False)
+
+        def steer(aim, error):
+            delta = aim.update(error, time.monotonic())
+            if delta:
+                self.rotate_mouse_raw(delta, 0)
 
         bot_state = "COMPASS_RUSH"
         entered_target_zone = False
@@ -916,14 +1011,14 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 return
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
             try:
-                time.sleep(0.05)
+                time.sleep(humanize.click_hold(0.04, 0.06, 0.12))
             finally:
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
             while self.running:
                 if self.is_paused:
                     stop_all()
-                    time.sleep(1.0)
+                    time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.7, 1.4))
                     continue
 
                 if self.check_interrupt():
@@ -933,7 +1028,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if not self._ground_input_allowed():
                     continue
                 if bot_state == 'VERIFY_DOOR':
-                    time.sleep(0.1)
+                    time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.06, 0.18))
                 game_img, current_window_info = self.capture_game_screen()
                 if not self._ground_input_allowed():
                     continue
@@ -967,8 +1062,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 print(f"\n🚨 [偏航预警] 距离持续增加 ({dist_history[0]:.1f} -> {dist:.1f}px)！目标已在背后！")
                                 stop_all()
                                 print("   🔄 强制向后转身找点，把真实黄点拉回视野...")
-                                self.rotate_mouse_raw(3000, duration=0.30)
-                                time.sleep(0.5) 
+                                self.rotate_mouse_raw(int(3000 * random.uniform(0.93, 1.07)),
+                                                      duration=random.uniform(0.30, 0.44))
+                                time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.85))
                                 self.compass_align(current_window_info)
 
                                 time.sleep(1.0)
@@ -1077,22 +1173,16 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         diff_x = tx_compass - center_x
                         global_progress_time = time.time()
 
-                        abs_diff = abs(diff_x)
-
-                        if abs_diff > 80:
-                            turn_multiplier = 7.5
-                        elif abs_diff > 40:
-                            turn_multiplier = 4.5  
-                        elif abs_diff > 20:
-                            turn_multiplier = 1.5 
+                        # 类人转向：按误差大小进入不同速度档，但每档都受反应延迟、
+                        # 每拍最大位移和死区约束，不再每帧用乘法系数一把甩过去
+                        near_zone = dist is not None and dist <= 25.0
+                        if near_zone:
+                            compass_aim.gain = 0.38
+                            compass_aim.max_step = 55.0
                         else:
-                            turn_multiplier = 0.5 
-
-                        if dist is not None and dist <= 25.0 and abs_diff <= 40:
-                            turn_multiplier = min(turn_multiplier, 1)
-
-                        if abs_diff > 3:
-                            self.rotate_mouse_raw(int(diff_x * turn_multiplier), 0)
+                            compass_aim.gain = 0.6
+                            compass_aim.max_step = 190.0
+                        steer(compass_aim, diff_x)
 
                         if dist is not None and dist <= 30.0:
                             if is_sprinting:
@@ -1108,11 +1198,12 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                     set_key('w', True)
                             curr_t = time.time()
                             last_scrape = getattr(self, 'last_scrape_time', 0)
-                            if curr_t - last_scrape > 3.0: 
-                                self._ground_press('space') 
+                            # 平A/侧移的间隔随机化，不再每 3.0s 整点触发
+                            if curr_t - last_scrape > humanize.lognormal_delay(3.0, 0.3, 1.8, 4.6):
+                                self._ground_press('space')
                                 scrape_key = random.choice(['a', 'd'])
                                 set_key(scrape_key, True)
-                                time.sleep(0.3)
+                                time.sleep(humanize.lognormal_delay(0.3, 0.35, 0.16, 0.55))
                                 set_key(scrape_key, False)
                                 self.last_scrape_time = time.time()
                         else:
@@ -1120,15 +1211,16 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 set_key('w', True)
                                 set_key('shift', True)
                                 is_sprinting = True
-                                last_w_refresh = time.time()
-                            elif time.time() - last_w_refresh > 3.0:
+                                last_w_refresh = time.time() + humanize.lognormal_delay(3.0, 0.3, 1.8, 4.8)
+                            elif time.time() > last_w_refresh:
+                                # 松键重按：松开的空档也随机
                                 set_key('shift', False)
                                 set_key('w', False)
-                                time.sleep(0.02)
+                                time.sleep(humanize.lognormal_delay(0.03, 0.35, 0.012, 0.07))
                                 set_key('w', True)
                                 set_key('shift', True)
-                                last_w_refresh = time.time()
-                                
+                                last_w_refresh = time.time() + humanize.lognormal_delay(3.0, 0.3, 1.8, 4.8)
+
                             curr_t = time.time()
                             crab_end = getattr(self, 'crab_walk_end', 0)
                             next_crab = getattr(self, 'next_crab_time', curr_t + 2.0)
@@ -1141,12 +1233,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 if curr_t > next_crab:
                                     k = random.choice(['a', 'd'])
                                     set_key(k, True)
-                                    self.crab_walk_end = curr_t + random.uniform(1.0, 2.5)
-                                    self.next_crab_time = curr_t + random.uniform(4.0, 8.0)
+                                    self.crab_walk_end = curr_t + humanize.lognormal_delay(1.6, 0.35, 0.7, 3.0)
+                                    self.next_crab_time = curr_t + humanize.lognormal_delay(6.0, 0.35, 2.8, 11.0)
 
-                            if int(time.time()) % 8 == 0:
+                            # 原先进攻按整秒 % 8 触发空格，这里改为随机间隔计时器
+                            next_space = getattr(self, 'next_idle_space_time', curr_t + 6.0)
+                            if curr_t > next_space:
                                 self._ground_press('space')
-                                time.sleep(0.1)
+                                self.next_idle_space_time = curr_t + humanize.lognormal_delay(8.0, 0.4, 3.5, 15.0)
+                                time.sleep(humanize.lognormal_delay(0.1, 0.35, 0.05, 0.2))
                     else:
                         time_since_last_seen = time.time() - last_valid_tx_time
 
@@ -1157,8 +1252,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 is_sprinting = True
                         else:
                             stop_all()
-                            sweep_speed = 30 if (dist is not None and dist <= 25.0) else 120
-                            self.rotate_mouse_raw(sweep_speed, 0)
+                            # 找不到黄点：按人的速度小步扫视，而不是固定速度大风车
+                            sweep_aim.max_step = 40.0 if (dist is not None and dist <= 25.0) else 85.0
+                            steer(compass_sweep, 70)
 
                 elif bot_state == "RUNNING":
                     if valid_door_box:
@@ -1205,7 +1301,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 if not is_sprinting or keys_pressed['ctrl']:
                                     set_key('ctrl', False)
                                     set_key('w', False)  
-                                    time.sleep(0.02)
+                                    time.sleep(humanize.lognormal_delay(0.03, 0.35, 0.012, 0.07))
                                     set_key('shift', True)
                                     set_key('w', True)
                                     is_sprinting = True
@@ -1224,7 +1320,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             print(f"\n🛑 厕所偏离(偏差:{diff_x:.1f})！刹车纯视觉对正！")
                             stop_all()
                             last_action_log = "VISUAL_ADJUST"
-                        self.rotate_mouse_raw(int(diff_x * 0.6), 0)
+                        steer(visual_aim, diff_x)
                     else:
                         toilet_ratio = toilet_box['h'] / h
 
@@ -1241,7 +1337,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 set_key('shift', False)
                                 set_key('ctrl', False)
                                 set_key('w', False)  
-                                time.sleep(0.02)
+                                time.sleep(humanize.lognormal_delay(0.03, 0.35, 0.012, 0.07))
                                 set_key('w', True)
                                 is_sprinting = False
                             else:
@@ -1256,7 +1352,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             if is_sprinting or not keys_pressed['ctrl']:
                                 set_key('shift', False)
                                 set_key('w', False)  
-                                time.sleep(0.02)
+                                time.sleep(humanize.lognormal_delay(0.03, 0.35, 0.012, 0.07))
                                 set_key('ctrl', True)
                                 set_key('w', True)
                                 is_sprinting = False
@@ -1271,7 +1367,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             if is_sprinting or not keys_pressed['ctrl']:
                                 set_key('shift', False)
                                 set_key('w', False) 
-                                time.sleep(0.02)
+                                time.sleep(humanize.lognormal_delay(0.03, 0.35, 0.012, 0.07))
                                 set_key('ctrl', True)
                                 set_key('w', True)
                                 is_sprinting = False
@@ -1282,15 +1378,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 print("   🛑 贴脸缓冲(一档)！防撞死漏门模式...")
                                 last_action_log = "GEAR_1"
                         
-                        self.rotate_mouse_raw(int(diff_x * 1.0), 0)
+                        steer(visual_aim, diff_x)
                         global_progress_time = time.time()
 
                     if toilet_box['h'] > h * 0.60:
-                        if time.time() - global_last_door_time > 1.5:
+                        if time.time() - global_last_door_time > humanize.lognormal_delay(1.5, 0.3, 0.9, 2.4):
                             print("\n🧱 厕所糊脸且无大门！战术后退定距绕桩...")
                             stop_all()
                             set_key('s', True)
-                            time.sleep(1.5)
+                            time.sleep(humanize.lognormal_delay(1.5, 0.25, 1.0, 2.2))
                             set_key('s', False)
                             bot_state = "CIRCLING"
                             circle_start = time.time()
@@ -1342,12 +1438,18 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 print("\n👀 [防漏门] 绕桩停顿校准时瞥见大门！紧急打断校准！")
                                 break
 
+                            now = time.monotonic()
                             if t_cx is not None:
-                                self.rotate_mouse_raw(int((t_cx - center_x) * 0.6), 0)
-                                if abs(t_cx - center_x) < 30: break
+                                delta = visual_aim.update(t_cx - center_x, now)
+                                if delta:
+                                    self.rotate_mouse_raw(delta, 0)
+                                if abs(t_cx - center_x) < 30:
+                                    break
                             else:
-                                self.rotate_mouse_raw(60, 0)
-                            time.sleep(0.04)
+                                delta = sweep_aim.update(60, now)
+                                if delta:
+                                    self.rotate_mouse_raw(delta, 0)
+                            time.sleep(humanize.lognormal_delay(0.04, 0.3, 0.02, 0.08))
                         last_circle_pause_time = time.time()
                     else:
                         # ==========================================
@@ -1370,7 +1472,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             set_key('shift', False)
                             is_sprinting = False
                         if toilet_box:
-                            self.rotate_mouse_raw(int((toilet_box['x'] - center_x) * 0.6), 0)
+                            steer(visual_aim, toilet_box['x'] - center_x)
                             box_ratio = toilet_box['h'] / h
 
                             if box_ratio < 0.40:
@@ -1450,8 +1552,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 print(
                                     f"\n   🛑 大门严重偏离(偏差:{diff_door:.1f} > 阈值{dynamic_brake_limit})！急刹车专心转正！")
                                 last_action_log = "DOOR_ADJUST"
-                            stop_all()  # 💡 致命一步：松开所有按键，踩死刹车！
-                            self.rotate_mouse_raw(int(diff_door * 0.8), 0)  # 快速大角度把头甩正
+                            stop_all()  # 松开所有按键，踩死刹车！
+                            steer(door_aim, diff_door)  # 分拍把头带回正，不再一帧甩满
                             global_progress_time = time.time()
                             continue
 
@@ -1565,22 +1667,23 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if found_f:
                         verify_count += 1
                         if verify_count >= 2:
+                            # 看到可交互提示后先停顿一段像人一样的反应时间，再按 F
+                            self._human_react()
                             if found_door:
                                 print(f"   🎯 核验为【大门】！(F:{score_f:.2f}, 门:{found_door}) 按 F 交互，准备突入！")
                                 if not self._ground_interact():
                                     continue
-                                time.sleep(0.4)
+                                time.sleep(humanize.lognormal_delay(0.4, 0.25, 0.25, 0.7))
                                 bot_state = "ITEM_PICKUP"
                             else:
                                 print(f"   📦 核验为【物资】！(F:{score_f:.2f}, 无门) 直接按 F 拾取！")
                                 if not self._ground_interact():
                                     continue
-                                time.sleep(0.2)  
+                                time.sleep(humanize.lognormal_delay(0.2, 0.3, 0.12, 0.36))
                                 bot_state = "COMPASS_RUSH"
                     else:
                         print(f"   ⚠️ F 提示闪断或误报 (F置信度:{score_f:.2f})，退回罗盘奔袭...")
-                        self._ground_press('s')
-                        self._ground_press('s')
+                        self._ground_press_twice('s')
                         stop_all()
                         bot_state = "COMPASS_RUSH"
 
@@ -1604,38 +1707,43 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     stop_all()
 
                     set_key('a', True)
-                    time.sleep(0.6)
+                    time.sleep(humanize.lognormal_delay(0.6, 0.3, 0.35, 1.0))
                     set_key('a', False)
                     self._ground_press('c')
                     set_key('s', True)
-                    time.sleep(0.5)
+                    time.sleep(humanize.lognormal_delay(0.5, 0.3, 0.3, 0.85))
                     set_key('s', False)
                     self._ground_press('m')
-                    time.sleep(0.2)
+                    time.sleep(humanize.lognormal_delay(0.2, 0.3, 0.12, 0.38))
                     self._ground_press('tab')
-                    time.sleep(1.0)
+                    time.sleep(humanize.lognormal_delay(1.0, 0.25, 0.65, 1.5))
 
                     if self._ground_input_allowed() and hasattr(self, 'pickup_all_items_in_tab'):
                         self.pickup_all_items_in_tab(current_window_info)
 
                     self._ground_press('tab')
-                    time.sleep(0.5)
+                    time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
 
                     last_afk_move_time = time.time()
                     bot_state = "AFK"
 
                 elif bot_state == "AFK":
                     global_progress_time = time.time()
-                    if time.time() - last_afk_move_time > random.uniform(15.0, 25.0):
+                    next_afk = getattr(self, 'next_afk_action_time', 0.0)
+                    if next_afk == 0.0:
+                        next_afk = last_afk_move_time + humanize.lognormal_delay(20.0, 0.3, 11.0, 35.0)
+                        self.next_afk_action_time = next_afk
+                    if time.time() > next_afk:
                         if random.random() > 0.7:
-                            self.rotate_mouse_raw(random.choice([-20, 20]), 0)
+                            self.rotate_mouse_raw(random.choice([-1, 1]) * random.randint(8, 32), 0)
                         else:
                             k = random.choice(['a', 'd'])
                             set_key(k, True)
-                            time.sleep(0.02)
+                            time.sleep(humanize.lognormal_delay(0.05, 0.4, 0.015, 0.14))
                             set_key(k, False)
                         last_afk_move_time = time.time()
-                    time.sleep(1)
+                        self.next_afk_action_time = last_afk_move_time + humanize.lognormal_delay(20.0, 0.3, 11.0, 35.0)
+                    time.sleep(humanize.lognormal_delay(1.0, 0.3, 0.4, 1.8))
 
             # 循环退出后只做清理，不再切换前台、点击或重新校准。
         except Exception as e:
@@ -1674,7 +1782,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         try:
             while self.running:
                 if self.is_paused: time.sleep(1); continue
-                if keyboard.is_pressed('end'): break
+                if self._key_down(win32con.VK_END): break
 
                 # 🌟 2. 核心大看门狗巡逻：超过 5 分钟无进展就无情重启
                 if time.time() - watchdog_timer > 120:
@@ -1738,24 +1846,22 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                     real_click_x = int(pos_start[0] * (real_w / 1920.0))
                     real_click_y = int(pos_start[1] * (real_h / 1080.0))
-                    win32api.SetCursorPos((win_x + bor_x + real_click_x, win_y + bor_y + real_click_y))
-                    time.sleep(0.1);
-                    pyautogui.click();
-                    time.sleep(0.5);
-                    pyautogui.click();
-                    time.sleep(5)
+                    # 双击匹配：第二次落在按钮内略有偏移的位置，间隔随机
+                    self._human_react()
+                    self._human_click(win_x + bor_x + real_click_x, win_y + bor_y + real_click_y)
+                    time.sleep(humanize.lognormal_delay(0.22, 0.35, 0.11, 0.45))
+                    self._human_click(win_x + bor_x + real_click_x, win_y + bor_y + real_click_y)
+                    time.sleep(humanize.lognormal_delay(5.0, 0.1, 4.3, 5.8))
 
                 elif f_load:
                     print(f"[{now}] ⏳ 画面加载中...", end="\r", flush=True)
-                    time.sleep(3)
+                    time.sleep(humanize.lognormal_delay(3.0, 0.12, 2.5, 3.6))
 
                 elif not self.has_marked_this_match:
                     if not f_naozhong:
                         print(f"[{now}] 🗺️ 正在试探：按 M 键打开地图... (等待 naozhong.png)    ", end="\r", flush=True)
-                        pydirectinput.keyDown('m');
-                        time.sleep(0.1);
-                        pydirectinput.keyUp('m');
-                        time.sleep(1.5)
+                        self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))
+                        time.sleep(humanize.lognormal_delay(1.5, 0.2, 1.1, 2.0))
                         continue
 
                     mx, my = window_info['map_offset']
@@ -1773,13 +1879,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                               flush=True)
                         if self.mid_game_counter >= 4:
                             print(f"\n\n[{now}] ⚠️ 连续多次确认无果，判定游戏已在【中途阶段】！放弃识别返回大厅...")
-                            pydirectinput.keyDown('m');
-                            time.sleep(0.1);
-                            pydirectinput.keyUp('m');
-                            time.sleep(5.0)
+                            self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))
+                            time.sleep(humanize.lognormal_delay(5.0, 0.1, 4.3, 5.8))
                             self.mid_game_counter = 0
                         else:
-                            time.sleep(2.0)
+                            time.sleep(humanize.lognormal_delay(2.0, 0.15, 1.6, 2.5))
                         continue
                     else:
                         self.mid_game_counter = 0
@@ -1798,10 +1902,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             watchdog_timer = time.time()
                     else:
                         print(f"[{now}] ⏳ 倒计时识别中 (得分:{c_count4:.2f})，航线加载中，关闭地图等待刷新...")
-                        pydirectinput.keyDown('m');
-                        time.sleep(0.1);
-                        pydirectinput.keyUp('m');
-                        time.sleep(3.0)
+                        self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))
+                        time.sleep(humanize.lognormal_delay(3.0, 0.15, 2.4, 3.8))
 
         except KeyboardInterrupt:
             pass

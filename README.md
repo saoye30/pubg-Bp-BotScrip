@@ -34,6 +34,12 @@ pip uninstall torch torchvision torchaudio
 pip install torch torchvision torchaudio --index-url [https://download.pytorch.org/whl/cu124](https://download.pytorch.org/whl/cu124)
 
 最后config.py文件设置路径
+## 🎮 键位设置
+
+控制台顶部的「键位设置」按钮可以修改所有游戏键位：前进/后退/左移/右移、冲刺、静步、跳跃、蹲下、交互(F)、地图(M)、小地图(N)、视角(V)、背包(Tab)、确认、取消、删除标点。
+保存后立即生效并写入项目根目录的 `keybinds.json`，下次启动自动读取；「恢复默认」可一键填回默认键位。
+键名使用 `w / a / s / d / shift / ctrl / space / tab / esc / enter / delete / f1~f12 / up / down / left / right` 这类写法，不区分大小写，且不允许两个动作绑同一个键。
+
 ## ⚙️ 核心参数配置（运行前必看 ⚠️）
 
 在首次运行脚本前，请务必先打开项目中的 `config.py` 文件，根据你本地的实际情况修改以下核心配置（参考代码中的 `class Config`）：

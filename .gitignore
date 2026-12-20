@@ -26,3 +26,6 @@ dist/
 .backup/
 .yolo/
 .uv-gpu-cache/
+
+# 本机键位设置（控制台保存后生成）
+keybinds.json

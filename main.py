@@ -85,6 +85,8 @@ class DashboardApp:
         self.worker: threading.Thread | None = None
         self.started_at = 0.0
         self.closing = False
+        self._keybinds_window = None
+        self._keybinds_vars = {}
 
         self.status_var = tk.StringVar(value="准备中")
         self.status_detail_var = tk.StringVar(value="正在加载控制器与视觉资源")
@@ -180,9 +182,11 @@ class DashboardApp:
         controls.grid_columnconfigure(0, weight=1)
         self.mode_label = self._label(controls, "尚未选择运行模式", 10, self.MUTED, "bold")
         self.mode_label.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
-        self._label(controls, "快捷键：HOME 暂停 / END 停止", 9, self.MUTED).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
+        self._label(controls, "HOME 暂停 / END 停止 · 键位可在「键位设置」中改", 9, self.MUTED).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
         actions = tk.Frame(controls, bg=self.PANEL)
         actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=14, pady=12)
+        self.keys_btn = self._button(actions, "键位设置", self.open_keybinds, width=9)
+        self.keys_btn.pack(side="left", padx=4)
         self.pause_btn = self._button(actions, "暂停", self.toggle_pause, width=9)
         self.pause_btn.pack(side="left", padx=4)
         self.stop_btn = self._button(actions, "停止", self.stop_run, danger=True, width=9)
@@ -216,7 +220,8 @@ class DashboardApp:
         tip = self._frame(right, self.PANEL_2)
         tip.grid(row=5, column=0, sticky="ew", pady=(10, 0))
         self._label(tip, "使用提示", 10, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(15, 8))
-        for text in ("• 首次启动会预热 YOLO 模型", "• 靶场测试请先进入游戏", "• HOME 可随时暂停机器人"):
+        for text in ("• 首次启动会预热 YOLO 模型", "• 靶场测试请先进入游戏", "• HOME 可随时暂停机器人",
+                     "• 键位在「键位设置」中可随时改"):
             self._label(tip, text, 9, self.MUTED).pack(anchor="w", padx=16, pady=3)
         tk.Frame(tip, bg=self.PANEL_2, height=8).pack()
 
@@ -243,6 +248,123 @@ class DashboardApp:
         self._label(body, title, 8, self.MUTED, "bold").pack(anchor="w")
         self._label(body, size=10, weight="bold", textvariable=value_var, wraplength=205,
                     justify="left").pack(anchor="w", pady=(2, 0))
+
+    # ------------------------------------------------------------------
+    # 键位设置窗口
+    # ------------------------------------------------------------------
+    def _keybinds_current(self):
+        from core import keybinds
+        if self.controller is not None and getattr(self.controller, 'keybinds', None):
+            return dict(self.controller.keybinds)
+        return keybinds.load()
+
+    def open_keybinds(self):
+        from core import keybinds
+        if self._keybinds_window is not None and self._keybinds_window.winfo_exists():
+            self._keybinds_window.lift()
+            self._keybinds_window.focus_force()
+            return
+        current = self._keybinds_current()
+        win = tk.Toplevel(self.root)
+        self._keybinds_window = win
+        self._keybinds_vars = {}
+        win.title("键位设置 · PUBG BP Bot")
+        win.configure(bg=self.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", self._close_keybinds)
+
+        header = tk.Frame(win, bg=self.BG)
+        header.pack(fill="x", padx=22, pady=(18, 4))
+        tk.Label(header, text="游戏键位设置", fg=self.TEXT, bg=self.BG,
+                 font=self._font(15, "bold")).pack(anchor="w")
+        tk.Label(header, text="按你在游戏里的实际键位填写；逻辑动作 → 实体键。保存后立即生效并写入 keybinds.json。",
+                 fg=self.MUTED, bg=self.BG, font=self._font(9),
+                 wraplength=560, justify="left").pack(anchor="w", pady=(3, 0))
+
+        grid = tk.Frame(win, bg=self.PANEL, highlightthickness=1, highlightbackground=self.LINE)
+        grid.pack(fill="both", expand=True, padx=22, pady=10)
+        per_col = 8
+        for i, (name, label, default) in enumerate(keybinds.ACTIONS):
+            col = (i // per_col) * 2
+            row = i % per_col
+            tk.Label(grid, text=label, fg=self.TEXT, bg=self.PANEL,
+                     font=self._font(9)).grid(row=row, column=col, sticky="w", padx=(16, 6), pady=6)
+            var = tk.StringVar(value=current.get(name, default))
+            self._keybinds_vars[name] = var
+            entry = tk.Entry(grid, textvariable=var, width=10, fg=self.CYAN, bg=self.PANEL_3,
+                             insertbackground=self.CYAN, relief="flat", justify="center",
+                             font=("Consolas", 10, "bold"), highlightthickness=1,
+                             highlightbackground=self.LINE, highlightcolor=self.BLUE)
+            entry.grid(row=row, column=col + 1, sticky="w", padx=(0, 10), ipady=3)
+            entry.bind("<Return>", lambda _e: self.save_keybinds())
+
+        self._keybinds_hint = tk.Label(
+            win, fg=self.MUTED, bg=self.BG, font=self._font(8), justify="left", wraplength=560,
+            text="可填键名：w a s d shift ctrl space tab esc enter delete f1~f12 up down left right 等；不区分大小写。")
+        self._keybinds_hint.pack(anchor="w", padx=24, pady=(0, 2))
+        self._keybinds_status = tk.Label(win, text="", fg=self.MUTED, bg=self.BG, font=self._font(9, "bold"))
+        self._keybinds_status.pack(anchor="w", padx=24, pady=(0, 6))
+
+        footer = tk.Frame(win, bg=self.BG)
+        footer.pack(fill="x", padx=22, pady=(4, 18))
+        tk.Button(footer, text="恢复默认", command=self._reset_keybinds_entries, fg=self.TEXT,
+                  bg=self.PANEL_3, activebackground=self.LINE, activeforeground="#ffffff",
+                  relief="flat", bd=0, padx=14, pady=9, cursor="hand2",
+                  font=self._font(10, "bold")).pack(side="left")
+        self._keybinds_close_btn = tk.Button(
+            footer, text="关闭", command=self._close_keybinds, fg=self.TEXT, bg=self.PANEL_3,
+            activebackground=self.LINE, activeforeground="#ffffff", relief="flat", bd=0,
+            padx=14, pady=9, cursor="hand2", font=self._font(10, "bold"))
+        self._keybinds_close_btn.pack(side="right")
+        self._keybinds_save_btn = tk.Button(
+            footer, text="保存并应用", command=self.save_keybinds, fg="#06101d", bg=self.BLUE,
+            activebackground=self.CYAN, relief="flat", bd=0, padx=16, pady=9, cursor="hand2",
+            font=self._font(10, "bold"))
+        self._keybinds_save_btn.pack(side="right", padx=(0, 8))
+
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - win.winfo_height()) // 2)
+        win.geometry(f"+{x}+{y}")
+
+    def _close_keybinds(self):
+        if self._keybinds_window is not None and self._keybinds_window.winfo_exists():
+            self._keybinds_window.destroy()
+        self._keybinds_window = None
+        self._keybinds_vars = {}
+
+    def _reset_keybinds_entries(self):
+        from core import keybinds
+        for name, _label, default in keybinds.ACTIONS:
+            var = self._keybinds_vars.get(name)
+            if var is not None:
+                var.set(default)
+        if hasattr(self, '_keybinds_status'):
+            self._keybinds_status.configure(text="已填回默认键位，点击「保存并应用」后生效。", fg=self.AMBER)
+
+    def save_keybinds(self):
+        from core import keybinds
+        raw = {}
+        for name, _label, _default in keybinds.ACTIONS:
+            var = self._keybinds_vars.get(name)
+            raw[name] = var.get() if var is not None else ''
+        try:
+            clean = keybinds.save(raw)
+        except Exception as exc:
+            if hasattr(self, '_keybinds_status'):
+                self._keybinds_status.configure(text=f"保存失败：{exc}", fg=self.RED)
+            return False
+        if self.controller is not None:
+            with contextlib.suppress(Exception):
+                self.controller.apply_keybinds(clean)
+        for name, key in clean.items():
+            if name in self._keybinds_vars:
+                self._keybinds_vars[name].set(key)
+        if hasattr(self, '_keybinds_status'):
+            self._keybinds_status.configure(text=f"已保存并应用 → {keybinds.path()}", fg=self.GREEN)
+        self._append_log("键位设置已保存并立即生效。")
+        return True
 
     def clear_logs(self):
         self.log_text.configure(state="normal")
@@ -361,6 +483,11 @@ class DashboardApp:
         self.stopping = False
         self.waiting = False
         self.runtime_var.set("00:00:00")
+        try:
+            from core import keybinds
+            self.controller.apply_keybinds(keybinds.load())
+        except Exception as exc:
+            self.log_queue.put(f"⚠️ 键位加载失败，沿用当前键位：{exc}")
         self.controller.running = True
         self.controller.is_paused = False
         self.started_at = time.time()
@@ -373,21 +500,30 @@ class DashboardApp:
 
         def run_target():
             failed = False
-            import keyboard
-            hook = None
-            def end():
-                self.controller.request_stop()
+            import win32con
+            # 用键状态轮询代替全局键盘钩子；每秒扫几次，足够及时响应 END
+            watch = threading.Event()
+
+            def watch_end():
+                while not watch.is_set():
+                    try:
+                        if ctypes.windll.user32.GetAsyncKeyState(win32con.VK_END) & 0x8000:
+                            self.controller.request_stop()
+                            return
+                    except Exception:
+                        return
+                    time.sleep(0.05)
+
+            watcher = threading.Thread(target=watch_end, daemon=True)
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                    hook = keyboard.add_hotkey("end", end)
+                    watcher.start()
                     target()
             except Exception:
                 failed = True
                 out.write(traceback.format_exc())
             finally:
-                if hook:
-                    with contextlib.suppress(Exception):
-                        keyboard.remove_hotkey(hook)
+                watch.set()
                 self.controller.request_stop()
                 if title == "全自动挂机":
                     with contextlib.suppress(Exception):
@@ -406,10 +542,10 @@ class DashboardApp:
             if not self.controller.bring_pubg_to_front():
                 raise RuntimeError("找不到 PUBG 窗口，请先启动游戏。")
             self.log_queue.put("已切回游戏，请按 F8 激活靶场测试。")
-            import keyboard
             self.waiting = True
             while self.controller.running:
-                if not self.controller.is_paused and keyboard.is_pressed("f8"):
+                if (not self.controller.is_paused
+                        and ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000):  # VK_F8
                     self.waiting = False
                     if self.controller.bring_pubg_to_front() and self.controller.running:
                         self.controller.start_auto_run()
@@ -460,8 +596,7 @@ class DashboardApp:
             return
         if self.controller:
             with contextlib.suppress(Exception):
-                import keyboard
-                keyboard.unhook_all()
+                self.controller._hotkey_stop.set()
             self.controller._endgame_pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 

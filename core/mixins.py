@@ -2,6 +2,7 @@
 import os
 import time
 import math
+import random
 import cv2
 import numpy as np
 from PIL import ImageGrab
@@ -12,6 +13,8 @@ import pyautogui
 import pydirectinput
 from config import Config
 from core.camera import camera_steps, play_motion
+from core.aim import HumanAim
+from core import humanize, keybinds
 
 
 class WindowMixin:
@@ -44,22 +47,31 @@ class WindowMixin:
             if current_fg == hwnd:
                 return True
 
-            # 3. 🌟 核心黑魔法：模拟按下 Alt 键，欺骗 Windows 开放焦点权限
-            # (弃用 pyautogui，改用更底层、防屏蔽的 win32api)
-            win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
-            win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
-            time.sleep(0.05)
-
-            # 4. 判断窗口状态：如果被最小化了，必须先恢复，否则置顶会崩溃
+            # 3. 用 AttachThreadInput 共享前台线程的输入队列后再置顶，
+            #    不再伪造全局 Alt 按键（合成键更容易被输入层标记/统计）
             placement = win32gui.GetWindowPlacement(hwnd)
             if placement[1] == win32con.SW_SHOWMINIMIZED:
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(0.2)
 
-            # 5. 现在可以安全、合法地强行置顶了！
-            win32gui.SetForegroundWindow(hwnd)
-            time.sleep(0.1)
-            return True
+            fg_thread = 0
+            cur_thread = 0
+            try:
+                import win32process
+                cur_thread = win32api.GetCurrentThreadId()
+                fg_thread = win32process.GetWindowThreadProcessId(current_fg)[0] if current_fg else 0
+                if fg_thread and fg_thread != cur_thread:
+                    win32process.AttachThreadInput(cur_thread, fg_thread, True)
+                win32gui.BringWindowToTop(hwnd)
+                win32gui.SetForegroundWindow(hwnd)
+            finally:
+                if fg_thread and fg_thread != cur_thread:
+                    try:
+                        win32process.AttachThreadInput(cur_thread, fg_thread, False)
+                    except Exception:
+                        pass
+            time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.05, 0.2))
+            return win32gui.GetForegroundWindow() == hwnd
 
         except Exception as e:
             print(f"\n⚠️ 常规置顶被系统拦截，启动备用强拉方案: {e}")
@@ -396,6 +408,63 @@ class MathMixin:
 class ActionMixin:
     """处理键鼠执行与原子动作的组件"""
 
+    # ------------------------------------------------------------------
+    # 键位绑定 + 真人化输入原语：按住时长 / 鼠标轨迹 / 点击节奏（始终生效）
+    # ------------------------------------------------------------------
+    def bind_key(self, key):
+        """按当前键位表解析实际键名；未配置时原样返回。"""
+        return keybinds.resolve(key, getattr(self, 'keybinds', None))
+
+    def human_key_tap(self, key):
+        """按下→人体时长保持→松开。"""
+        key = self.bind_key(key)
+        ok_down = pydirectinput.keyDown(key, _pause=False)
+        try:
+            time.sleep(humanize.hold_time())
+        finally:
+            ok_up = pydirectinput.keyUp(key, _pause=False)
+        return ok_down, ok_up
+
+    def human_key_hold(self, key, duration=None):
+        """按住一个键一段随机时长，用于地图/冲刺等需要持续按住的按键。"""
+        key = self.bind_key(key)
+        hold = duration if duration is not None else humanize.hold_time(0.06, 0.1, 0.2)
+        ok_down = pydirectinput.keyDown(key, _pause=False)
+        try:
+            time.sleep(hold)
+        finally:
+            ok_up = pydirectinput.keyUp(key, _pause=False)
+        return ok_down, ok_up
+
+    def human_move_cursor(self, x, y):
+        """沿贝塞尔曲线把光标送到 (x, y)，带过冲与回正。"""
+        try:
+            x0, y0 = win32gui.GetCursorPos()
+        except Exception:
+            x0, y0 = x, y
+        path = humanize.cursor_path(x0, y0, int(x), int(y))
+        humanize.play_cursor_path(path, lambda px, py: win32api.SetCursorPos((px, py)))
+
+    def human_click(self, x=None, y=None, *, clicks=1, button='left', move=True,
+                    interval=None):
+        """移动（可选）→ 随机按住 → 松开；支持双击与连点。"""
+        if move and x is not None and y is not None:
+            self.human_move_cursor(x, y)
+        down = win32con.MOUSEEVENTF_LEFTDOWN if button == 'left' else win32con.MOUSEEVENTF_RIGHTDOWN
+        up = win32con.MOUSEEVENTF_LEFTUP if button == 'left' else win32con.MOUSEEVENTF_RIGHTUP
+        for i in range(clicks):
+            if i:
+                gap = interval if interval is not None else humanize.lognormal_delay(0.16, 0.3, 0.08, 0.4)
+                time.sleep(gap)
+            win32api.mouse_event(down, 0, 0, 0, 0)
+            try:
+                time.sleep(humanize.click_hold())
+            finally:
+                win32api.mouse_event(up, 0, 0, 0, 0)
+
+    def human_pause(self, median, sigma=0.3, low=0.0, high=None):
+        time.sleep(humanize.lognormal_delay(median, sigma, low, high))
+
     def force_restart_pubg(self):
         import os
         import time
@@ -403,14 +472,9 @@ class ActionMixin:
         print("🚨 [看门狗警报] 游戏陷入死锁或掉线！启动【物理拔管重连】协议！")
         print("!" * 60)
 
-        # 1. 灭霸级强杀
-        print("   🔪 正在强杀游戏本体与所有反作弊引擎...")
-        kill_list = [
-            "TslGame.exe", "ExecPubg.exe", "TslGame_BE.exe",
-            "BEService.exe", "zksvc.exe", "ucldr_battlegrounds_gl.exe", "wellbia.exe"
-        ]
-        for proc in kill_list:
-            os.system(f"taskkill /F /IM {proc} /T >nul 2>&1")
+        # 只结束游戏本体；绝不碰反作弊进程/服务，强杀它们本身比脚本更扎眼
+        print("   🔪 正在结束无响应的游戏本体 TslGame.exe ...")
+        os.system("taskkill /F /IM TslGame.exe /T >nul 2>&1")
 
         print("   🧹 内存清理完毕，等待残留句柄释放...")
         time.sleep(8)
@@ -455,11 +519,10 @@ class ActionMixin:
         print("   🔄 尝试重新接管游戏窗口焦点...")
         self.bring_pubg_to_front()
 
-        # 狂按 ESC 清理赛季弹窗
-        import pydirectinput
-        for _ in range(5):
-            pydirectinput.press('esc')
-            time.sleep(1.0)
+        # 清理赛季弹窗：清退节奏随机
+        for _ in range(random.randint(3, 5)):
+            self.human_key_tap('esc')
+            time.sleep(humanize.lognormal_delay(0.9, 0.2, 0.6, 1.4))
 
         print("   ✅ 重连抢救流程执行完毕，交还控制权给主循环！")
     def handle_password_input(self, game_img, window_info):
@@ -482,18 +545,24 @@ class ActionMixin:
             screen_x, screen_y = self.virtual_to_real_screen(pos_pw[0], pos_pw[1], window_info)
             if screen_x is None: return False
 
-            # 【动作 1】：把鼠标移过去并点击，以获取输入框的焦点
-            win32api.SetCursorPos((screen_x, screen_y))
-            time.sleep(0.1)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            time.sleep(0.05)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            time.sleep(0.4)  # 等待光标闪烁
+            # 【动作 1】：把鼠标沿曲线移过去并点击，以获取输入框的焦点
+            self.human_click(screen_x, screen_y)
+            time.sleep(humanize.lognormal_delay(0.36, 0.25, 0.2, 0.6))  # 等待光标闪烁
 
-            # 【动作 2】：模拟键盘输入密码
-            print("⌨️ 正在输入密码: 131932")
-            pydirectinput.write('131932', interval=0.05)
-            time.sleep(0.5)
+            # 【动作 2】：模拟真人键盘输入密码（逐字随机按住时长 + 随机间隔 + 偶发停顿）
+            password = getattr(self, 'secondary_password', '') or getattr(Config, 'SECONDARY_PASSWORD', '') or '131932'
+            print(f"⌨️ 正在输入密码: {password}")
+            for i, char in enumerate(password):
+                pydirectinput.keyDown(char, _pause=False)
+                try:
+                    time.sleep(humanize.hold_time(0.045, 0.075, 0.14))
+                finally:
+                    pydirectinput.keyUp(char, _pause=False)
+                if i < len(password) - 1:
+                    # 偶尔在字符之间多想一下（8% 概率多停 0.2~0.45 秒）
+                    pause = 0.25 if random.random() < 0.08 else 0.0
+                    time.sleep(humanize.lognormal_delay(0.11, 0.3, 0.06, 0.24) + pause)
+            time.sleep(humanize.lognormal_delay(0.45, 0.25, 0.25, 0.8))
 
             # 【动作 3】：重新截图，寻找“确认”按钮
             new_img, _ = self.capture_game_screen()
@@ -508,19 +577,16 @@ class ActionMixin:
                     print(f"✅ 找到确认按钮 (置信度:{conf_cf:.2f})，执行点击提交！")
                     cx, cy = self.virtual_to_real_screen(pos_cf[0], pos_cf[1], window_info)
 
-                    win32api.SetCursorPos((cx, cy))
-                    time.sleep(0.1)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                    time.sleep(0.05)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(humanize.react_time())
+                    self.human_click(cx, cy)
 
                     # 💡 强制等待3秒，让游戏加载并关闭弹窗，防止死循环
                     print("⏳ 等待密码验证与弹窗关闭...")
-                    time.sleep(3.0)
+                    time.sleep(humanize.lognormal_delay(3.0, 0.12, 2.4, 3.8))
                     return True
                 else:
                     print("⚠️ 屏幕上未发现【确认】按钮！等待下一次循环重试...")
-                    time.sleep(1.0)
+                    time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.7, 1.5))
                     return True
         return False
 
@@ -535,40 +601,56 @@ class ActionMixin:
         steps = camera_steps(dx, dy, step_ms=Config.CAMERA_STEP_MS,
                              scale=Config.CAMERA_DURATION_SCALE, duration=duration,
                              sway=Config.CAMERA_SWAY if sway else 0,
-                             phase=time.perf_counter() * 2.4)
+                             phase=time.perf_counter() * 2.4,
+                             human=True, rng=random)
         return play_motion(steps, send, cancelled)
 
     def anti_afk_jiggle(self):
-        """🌟 强制唤醒机制：发送极其微小的相对位移，打破引擎的输入死锁"""
-        # 瞬间向右再向左微动 1 个像素，肉眼几乎看不见，但足以唤醒引擎
-        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, 1, 0, 0, 0)
-        time.sleep(0.01)
-        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, -1, 0, 0, 0)
+        """不对称的微小相对位移，打破引擎的输入死锁（幅度/方向/停留时长随机）"""
+        amp = random.choice((1, 1, 2))
+        sign = random.choice((-1, 1))
+        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, sign * amp, 0, 0, 0)
+        time.sleep(humanize.lognormal_delay(0.014, 0.35, 0.006, 0.03))
+        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, -sign * amp, 0, 0, 0)
 
     def compass_align(self, window_info):
+        """类人罗盘对准：反应延迟 + 限速分次修正 + 死区，不再每帧乘系数硬甩。"""
         cw = window_info['game_size'][0]
         center_x = cw // 2
         print("🧭 [动作] 罗盘定向校准中...")
-        for _ in range(100):
+        aim = HumanAim(gain=0.55, deadzone=14.0, max_step=120.0,
+                       latency=(0.14, 0.28), tick=(0.11, 0.22))
+        sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=70.0,
+                         latency=(0.2, 0.38), tick=(0.22, 0.42), noise=2.0)
+        aligned = 0
+        for _ in range(90):
             if self.check_interrupt(): return False
             img, _ = self.capture_game_screen()
-            target_cx = self.find_target_on_compass(img)
+            target_cx = self.find_target_on_compass(img) if img is not None else None
+            now = time.monotonic()
             if target_cx is None:
-                self.rotate_mouse_raw(80, 0)
+                delta = sweep.update(80, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+                aligned = 0
             else:
                 diff = target_cx - center_x
-                if abs(diff) <= 20: print("🎯 罗盘锁定完毕！"); return True
-                self.rotate_mouse_raw(int(diff * 0.4), 0)
-            time.sleep(0.04)
+                delta = aim.update(diff, now)
+                if delta:
+                    self.rotate_mouse_raw(delta, 0)
+                if abs(diff) <= 14:
+                    aligned += 1
+                    if aligned >= 2:
+                        print("🎯 罗盘锁定完毕！")
+                        return True
+                else:
+                    aligned = 0
+            time.sleep(humanize.lognormal_delay(0.04, 0.3, 0.02, 0.08))
         return False
 
     def stop_all_movement(self):
-        pydirectinput.keyUp('w');
-        pydirectinput.keyUp('a')
-        pydirectinput.keyUp('s');
-        pydirectinput.keyUp('d')
-        pydirectinput.keyUp('shift');
-        pydirectinput.keyUp('ctrl')
+        for key in ('w', 'a', 's', 'd', 'shift', 'ctrl'):
+            pydirectinput.keyUp(self.bind_key(key))
 
     def pickup_all_items_in_tab(self, window_info):
         print("   🔍 锁定'附近物品'第一格，准备执行原地狂点(利用UI自动顶替)...")
@@ -576,14 +658,13 @@ class ActionMixin:
         start_y_virtual = 1080 * 0.1509
         screen_x, screen_y = self.virtual_to_real_screen(start_x_virtual, start_y_virtual, window_info)
         if screen_x is not None and screen_y is not None:
-            win32api.SetCursorPos((screen_x, screen_y))
-            time.sleep(0.1)
+            self.human_move_cursor(screen_x, screen_y)
             click_count = 0
             for i in range(8):
                 if self.check_interrupt() or not self._ground_input_allowed(): return False
-                pyautogui.rightClick()
+                self.human_click(move=False, button='right')
                 click_count += 1
-                time.sleep(0.15)
+                time.sleep(humanize.lognormal_delay(0.15, 0.3, 0.09, 0.28))
             print(f"   🌪️ 犹如风卷残云！执行了 {click_count} 次连击，物资统统拿下！")
             return True
         return False

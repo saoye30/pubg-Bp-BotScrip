@@ -77,8 +77,9 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertIsNone(self.bot._ground_keys)
 
     def test_interrupted_f_still_releases(self):
+        # 按住 F 的过程中被中断，仍然必须把 F 松开（走 pydirectinput 的 SendInput 路径）
         with patch('logic.bot.time.sleep', side_effect=RuntimeError('cancel')):
             with self.assertRaises(RuntimeError):
                 self.bot._ground_interact()
-        self.assertEqual(self.event.call_count, 2)
-        self.assertNotEqual(self.event.call_args_list[1].args[2], 0)
+        self.down.assert_called_once_with('f', _pause=False)
+        self.up.assert_called_once_with('f', _pause=False)

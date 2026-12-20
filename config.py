@@ -12,11 +12,14 @@ class Config:
         "PUBG_BOT_MODEL_PATH",
         str(ROOT_DIR / "pubg_toilet_model-7" / "weights" / "best.pt"),
     )
+    KEYBINDS_PATH = os.getenv("PUBG_BOT_KEYBINDS", str(ROOT_DIR / "keybinds.json"))
 
     # --- 镜头与识别 ---
     CAMERA_STEP_MS = 6         # 分步间隔，单位毫秒
     CAMERA_DURATION_SCALE = 1.0  # 越大转向越缓；不影响俯冲、回正和掉头的固定时长
     CAMERA_SWAY = 4.0          # 大幅水平转向时的垂直弧度峰值（鼠标计数），0 关闭
+    # --- 真人化输入 ---
+    # 按键按住时长、点击节奏、鼠标轨迹、镜头时长始终随机化，不提供切回固定节奏的开关。
     ENDGAME_INTERVAL = 0.8     # 移动时后台扫描结算按钮的最短间隔（秒）
     INTERACT_FULL_SCAN = 0.7   # F 提示中心区域未命中时的全屏补查间隔（秒），0 每帧全屏
     YOLO_IMGSZ = 640

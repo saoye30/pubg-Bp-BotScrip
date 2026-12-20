@@ -23,6 +23,15 @@ class CueTests(unittest.TestCase):
         self.assertIsNone(classify_stereo(self.pcm, self.scores, 10))
         self.assertIsNone(classify_stereo(self.pcm[:, 0], self.scores, 10))
 
+    def test_only_footsteps_and_gunfire_trigger_audio_cues(self):
+        expected = {48: '疑似脚步', 421: '疑似枪声', 422: '疑似枪声', 423: '疑似枪声'}
+        for index in range(len(self.scores)):
+            with self.subTest(index=index):
+                self.scores.fill(0)
+                self.scores[index] = .95
+                cue = classify_stereo(self.pcm, self.scores, 10)
+                self.assertEqual(cue.name if cue else None, expected.get(index))
+
     def test_stereo_sides_and_ambiguous_center(self):
         self.scores[48] = .8
         self.assertEqual(classify_stereo(self.pcm, self.scores, 10).side, '不明')

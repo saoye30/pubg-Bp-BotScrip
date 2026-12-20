@@ -64,11 +64,17 @@ class SoloPlay:
     def _inventory(self):
         # 最多点击三次；每次点击后重新识别，不能据旧坐标连点。
         for step in range(4):
-            if not self._wait(.55 if not step else .32) or not cursor_visible():
+            if not self._wait(.55 if not step else .32):
+                return None
+            if not cursor_visible():
+                print('单排：未看到背包光标，请检查背包键位及界面。')
                 return None
             frame, info = self.bot.capture_game_screen()
             inv = read_inventory(frame)
-            if not inv or not self.active() or not cursor_visible():
+            if not self.active() or not cursor_visible():
+                return None
+            if not inv:
+                print('单排：未读到背包标题，请检查界面布局及 Windows 中文 OCR。')
                 return None
             item = inv.next_item()
             if not item or step == 3 or (step and not inv.equipped):

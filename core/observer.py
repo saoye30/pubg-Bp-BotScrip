@@ -9,6 +9,8 @@ import numpy as np
 MODELS = Path(__file__).resolve().parents[1] / 'models'
 SAMPLES = 15600  # YAMNet: 0.975 s at 16 kHz
 SIDES = ('左', '中', '右')
+YAMNET_FOOTSTEPS = 48  # Walk, footsteps
+YAMNET_GUNFIRE = (421, 422, 423)  # Gunshot/gunfire, Machine gun, Fusillade
 
 
 @dataclass(frozen=True)
@@ -25,8 +27,8 @@ def classify_stereo(pcm, scores, now):
     power = np.mean(pcm ** 2, axis=0)
     if max(power) < 1e-8:
         return None
-    steps = max(scores[46], scores[48])
-    shots = max(scores[421], scores[422], scores[424])
+    steps = scores[YAMNET_FOOTSTEPS]
+    shots = max(scores[i] for i in YAMNET_GUNFIRE)
     if max(steps, shots) < .25:
         return None
     db = 10 * np.log10((power[1]+1e-12)/(power[0]+1e-12))
@@ -210,7 +212,9 @@ class Observer:
         # 单排模式由地面线程同步推理，避免用上一次转视角之前的异步框。
         if self.model is None:
             self._load_model()
-        pred = self.model.predict(frame, classes=[0], conf=.5, verbose=False, imgsz=640,
+        # GPU 上保留远处小人物的细节，CPU 限制分辨率避免长期触发过期保护。
+        size = 1536 if self.cuda else 960
+        pred = self.model.predict(frame, classes=[0], conf=.5, verbose=False, imgsz=size,
                                   device=0 if self.cuda else 'cpu', half=self.cuda)[0]
         rows = pred.boxes.data.tolist()
         h, w = frame.shape[:2]

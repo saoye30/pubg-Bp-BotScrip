@@ -81,7 +81,6 @@ class DashboardApp:
 
         self.log_queue = queue.Queue(maxsize=600)
         self.events = queue.SimpleQueue()
-        self.waiting = False
         self.stopping = False
         self.dark = True
         self.logs_count = 0
@@ -98,8 +97,8 @@ class DashboardApp:
         self.gpu_var = tk.StringVar(value="推理设备 · 检测中")
         self.window_var = tk.StringVar(value="游戏窗口 · 未连接")
         self.runtime_var = tk.StringVar(value="00:00:00")
-        self.observe_var = tk.BooleanVar(value=False)
-        self.solo_var = tk.BooleanVar(value=False)
+        self.observe_var = tk.BooleanVar(value=True)
+        self.solo_var = tk.BooleanVar(value=True)
         self.cue_var = tk.StringVar(value='')
         self._last_cue_log = 0.0
         self.damage_var = tk.StringVar(value="—  /  —  /  —  /  —  /  —")
@@ -110,7 +109,9 @@ class DashboardApp:
         self.root.after(80, self._drain_logs)
         self.root.after(500, self._refresh_runtime)
         self.toggle_theme()
+        self._f8_down = False
         self._start_initialize()
+        self.root.after(40, self._poll_f8)
 
     def _font(self, size: int, weight: str = "normal"):
         return ("Microsoft YaHei UI", size, weight)
@@ -136,7 +137,7 @@ class DashboardApp:
     def _build_ui(self):
         # ---------- 顶部栏 ----------
         top = tk.Frame(self.root, bg=self.BG, height=72)
-        top.pack(fill="x", padx=26, pady=(20, 10))
+        top.pack(fill="x", padx=26, pady=(10, 8))
         top.pack_propagate(False)
 
         brand = tk.Frame(top, bg=self.BG)
@@ -176,37 +177,38 @@ class DashboardApp:
         hero = self._frame(left, self.PANEL_2)
         hero.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         hero.grid_columnconfigure(0, weight=1)
-        self._label(hero, "任务控制", 10, self.MUTED, "bold").grid(row=0, column=0, sticky="w", padx=20, pady=(17, 3))
-        self._label(hero, "选择本次任务", 18, self.TEXT, "bold").grid(row=1, column=0, sticky="w", padx=20)
-        self._label(hero, "全自动模式会启动游戏；靶场测试需先进入游戏并标记目标。", 9, self.MUTED).grid(row=2, column=0, sticky="w", padx=20, pady=(4, 15))
+        self._label(hero, "选择本次任务", 14, self.TEXT, "bold").grid(row=1, column=0, sticky="w", padx=20, pady=(8, 0))
+        self._label(hero, "靶场：F8 直接启动，再按停止。全自动挂机请点左侧启动。", 9, self.MUTED).grid(row=2, column=0, sticky="w", padx=20, pady=(1, 7))
 
         modes = tk.Frame(hero, bg=self.PANEL_2)
-        modes.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 18))
+        modes.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 10))
         modes.grid_columnconfigure(0, weight=1, uniform="mode")
         modes.grid_columnconfigure(1, weight=1, uniform="mode")
         self.auto_btn = self._mode_card(modes, 0, "01", "全自动挂机", "自动拉起游戏、匹配、跳伞和地面寻点", self.start_auto)
-        self.test_btn = self._mode_card(modes, 1, "02", "靶场测试", "进入游戏后测试视角、识别和开门动作", self.start_test)
+        self.test_btn = self._mode_card(modes, 1, "02", "靶场测试", "F8 启停，测试识别和开门", self.start_test)
 
         controls = self._frame(left, self.PANEL)
         controls.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         controls.grid_columnconfigure(0, weight=1)
         self.mode_label = self._label(controls, "尚未选择运行模式", 10, self.MUTED, "bold")
         self.mode_label.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
-        self._label(controls, "HOME 暂停 / END 停止 · 键位可在「键位设置」中改", 9, self.MUTED).grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
+        self._label(controls, "F8 启停靶场 · HOME 暂停/继续", 9, self.MUTED, wraplength=260, justify="left").grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
         actions = tk.Frame(controls, bg=self.PANEL)
-        actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=14, pady=12)
-        self.keys_btn = self._button(actions, "键位设置", self.open_keybinds, width=9)
+        actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=8, pady=8)
+        self.keys_btn = self._button(actions, "键位设置", self.open_keybinds)
         self.keys_btn.pack(side="left", padx=4)
-        self.pause_btn = self._button(actions, "暂停", self.toggle_pause, width=9)
+        self.pause_btn = self._button(actions, "暂停", self.toggle_pause)
         self.pause_btn.pack(side="left", padx=4)
-        self.stop_btn = self._button(actions, "停止", self.stop_run, danger=True, width=9)
+        self.stop_btn = self._button(actions, "停止 · F8", self.stop_run, danger=True)
         self.stop_btn.pack(side="left", padx=4)
+        for button in (self.keys_btn, self.pause_btn, self.stop_btn):
+            button.configure(padx=10, font=self._font(9, 'bold'))
         self.pause_btn.configure(state="disabled")
         self.stop_btn.configure(state="disabled")
 
         logs = self._frame(left, self.PANEL)
         logs.grid(row=2, column=0, sticky="nsew")
-        logs.grid_rowconfigure(1, weight=1)
+        logs.grid_rowconfigure(2, weight=1)
         logs.grid_columnconfigure(0, weight=1)
         heading = tk.Frame(logs, bg=self.PANEL)
         heading.grid(row=0, column=0, sticky="ew", padx=(14, 78), pady=8)
@@ -221,14 +223,15 @@ class DashboardApp:
                                        activebackground=self.PANEL, selectcolor=self.PANEL_3,
                                        activeforeground=self.TEXT)
         self.solo_btn.pack(side="left", padx=(0, 6))
-        self._label(heading, textvariable=self.cue_var, size=9, color=self.CYAN).pack(side="left")
+        self.cue_label = self._label(logs, textvariable=self.cue_var, size=9, color=self.CYAN,
+                                     wraplength=500, justify="left")
         self.clear_btn = self._button(logs, "清空", self.clear_logs)
         self.clear_btn.configure(pady=2, padx=10, font=self._font(9))
         self.clear_btn.grid(row=0, column=0, sticky="e", padx=12, pady=7)
         self.log_text = tk.Text(logs, width=1, height=2, bg="#09121f", fg="#b9cbe6", insertbackground=self.CYAN,
                                 relief="flat", bd=0, wrap="word", font=("Consolas", 9),
-                                padx=14, pady=10, state="disabled")
-        self.log_text.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+                                padx=14, pady=5, state="disabled")
+        self.log_text.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
 
         # ---------- 右侧状态 ----------
         right = tk.Frame(body, bg=self.BG)
@@ -256,8 +259,8 @@ class DashboardApp:
         card.grid(row=0, column=column, sticky="ew", padx=5)
         card.grid_columnconfigure(1, weight=1)
         tk.Label(card, text=code, fg=self.CYAN, bg=self.PANEL, font=self._font(18, "bold")).grid(row=0, column=0, rowspan=2, padx=(10, 7), pady=14)
-        tk.Label(card, text=title, fg=self.TEXT, bg=self.PANEL, font=self._font(10, "bold")).grid(row=0, column=1, sticky="w", pady=(13, 2))
-        tk.Label(card, text=detail, fg=self.MUTED, bg=self.PANEL, font=self._font(8), wraplength=138, justify="left").grid(row=1, column=1, sticky="w", pady=(0, 13))
+        tk.Label(card, text=title, fg=self.TEXT, bg=self.PANEL, font=self._font(10, "bold")).grid(row=0, column=1, sticky="w", pady=(7, 2))
+        tk.Label(card, text=detail, fg=self.MUTED, bg=self.PANEL, font=self._font(8), wraplength=138, justify="left").grid(row=1, column=1, sticky="w", pady=(0, 7))
         btn = tk.Button(card, text="启动", command=command, fg="#06101d", bg=self.BLUE,
                         activebackground=self.CYAN, relief="flat", bd=0, font=self._font(9, "bold"), cursor="hand2")
         btn.grid(row=0, column=2, rowspan=2, padx=9, ipadx=7, ipady=4)
@@ -481,7 +484,7 @@ class DashboardApp:
             self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
             self._append_log("上组 5 局未确认伤害，自动匹配已锁定。")
             return
-        self._set_status("已就绪", "选择一个运行模式开始", self.GREEN)
+        self._set_status("已就绪", "按 F8 启动靶场，或选择运行模式", self.GREEN)
         self._append_log("控制器已就绪，可以开始运行。")
 
     def _append_log(self, text: str):
@@ -525,6 +528,10 @@ class DashboardApp:
                     self._append_log(f'声画提示：{text}')
             else:
                 text = '等待地面阶段'
+        if text and not self.cue_var.get():
+            self.cue_label.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
+        elif not text and self.cue_var.get():
+            self.cue_label.grid_remove()
         self.cue_var.set(text)
 
     def _refresh_runtime(self):
@@ -541,16 +548,15 @@ class DashboardApp:
             else:
                 paused = self.controller.is_paused
                 self.pause_btn.configure(text="继续" if paused else "暂停")
-                title = "已暂停" if paused else ("等待 F8" if self.waiting else "运行中")
+                title = "已暂停" if paused else "运行中"
                 self._set_status(title, self.mode_label.cget("text"), self.AMBER if paused else self.CYAN)
         if not self.closing:
             self.root.after(500, self._refresh_runtime)
 
     def _launch_worker(self, title, target):
-        if not self.controller or (self.worker and self.worker.is_alive()):
+        if self.closing or self.started_at or not self.controller or (self.worker and self.worker.is_alive()):
             return
         self.stopping = False
-        self.waiting = False
         self.runtime_var.set("00:00:00")
         try:
             from core import keybinds
@@ -614,20 +620,36 @@ class DashboardApp:
     def start_auto(self):
         self._launch_worker("全自动挂机", self.controller.run)
 
+    def _poll_f8(self):
+        # Tk 主线程处理按下沿：按住不重复触发，初始化和收尾期间不能启动新任务。
+        if self.closing:
+            return
+        self.root.after(40, self._poll_f8)
+        user32 = ctypes.windll.user32
+        down = bool(user32.GetAsyncKeyState(0x77) & 0x8000)
+        pressed, self._f8_down = down and not self._f8_down, down
+        if not pressed:
+            return
+        if self.started_at:
+            if not self.stopping:
+                self.stop_run()
+            return
+        if self.test_btn.cget('state') != 'normal' or self._keybinds_window is not None:
+            return
+        hwnd = user32.FindWindowW(None, "PUBG：绝地求生 ")
+        if hwnd and (user32.GetForegroundWindow() == hwnd or self.root.focus_displayof() is not None):
+            self.start_test()
+        else:
+            self._append_log('F8 未启动：请先切到训练场，再按 F8。')
+
     def start_test(self):
         def target():
+            if not self.controller.running:
+                return
             if not self.controller.bring_pubg_to_front():
                 raise RuntimeError("找不到 PUBG 窗口，请先启动游戏。")
-            self.log_queue.put("已切回游戏，请按 F8 激活靶场测试。")
-            self.waiting = True
-            while self.controller.running:
-                if (not self.controller.is_paused
-                        and ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000):  # VK_F8
-                    self.waiting = False
-                    if self.controller.bring_pubg_to_front() and self.controller.running:
-                        self.controller.start_auto_run()
-                    break
-                time.sleep(0.04)
+            if self.controller.running:
+                self.controller.start_auto_run(training=True)
         self._launch_worker("靶场测试", target)
 
     def toggle_pause(self):

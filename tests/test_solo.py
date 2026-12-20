@@ -220,3 +220,34 @@ class SoloTests(unittest.TestCase):
                          [win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP])
         observer.close.assert_called_once()
         self.assertIsNone(bot._ground_keys)
+
+    def test_training_slow_detection_uses_next_fresh_frame_to_move(self):
+        bot = self.bot
+        bot.image_dir = 'image'
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._observe_frame = Mock()
+        bot.yolo_model = Mock()
+        bot._detections = Mock(return_value=[])
+        bot._interaction_score = Mock(return_value=0.)
+        bot.find_target_on_compass = Mock(return_value=None)
+        bot._load_img = Mock(return_value=None)
+        bot.handle_endgame = Mock(side_effect=[False, False, False, True])
+        frame = np.zeros((800, 1000, 3), dtype=np.uint8)
+        bot.capture_game_screen = Mock(return_value=(frame, {}))
+        def slow_detect(*args):
+            self.clock.return_value += .4
+            return [self.center]
+        observer = bot.observer
+        observer.detect.side_effect = slow_detect
+        def equip(play):
+            play.weapon = ('1', 'M416')
+        with patch('logic.bot.cursor_visible', return_value=False), \
+                patch('logic.bot.pydirectinput.keyDown', return_value=True) as down, \
+                patch('logic.bot.pydirectinput.keyUp', return_value=True) as up, \
+                patch.object(SoloPlay, 'loot', autospec=True, side_effect=equip):
+            bot.start_auto_run(training=True)
+        observer.detect.assert_called_once()
+        bot._detections.assert_called_once()
+        self.assertEqual(down.call_args_list, [call('w'), call('shift')])
+        self.assertEqual(up.call_args_list, [call('w', _pause=False), call('shift', _pause=False)])
+        self.mouse.assert_not_called()

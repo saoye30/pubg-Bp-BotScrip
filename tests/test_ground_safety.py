@@ -1,7 +1,9 @@
 """Offline safety checks: no real keyboard, mouse, game window or hooks."""
 import threading
 import unittest
-from unittest.mock import patch, call
+from unittest.mock import Mock, patch, call
+
+import numpy as np
 
 from logic.bot import PUBGSmartMarkerV9
 
@@ -83,3 +85,91 @@ class GroundSafetyTests(unittest.TestCase):
                 self.bot._ground_interact()
         self.down.assert_called_once_with('f', _pause=False)
         self.up.assert_called_once_with('f', _pause=False)
+
+    def run_frames(self, times, *, training=True, boxes=(), compass=None, cursor=False):
+        bot = self.bot
+        bot.yolo_model = Mock()
+        bot._detections = Mock(return_value=boxes)
+        bot._interaction_score = Mock(return_value=0.)
+        bot._load_img = Mock(return_value=None)
+        bot.find_target_on_compass = Mock(side_effect=compass) if compass else Mock(return_value=None)
+        bot.get_radar_distance = Mock(return_value=None)
+        bot.rotate_mouse_raw = Mock()
+        bot.check_interrupt = Mock(return_value=False)
+        bot.handle_endgame = Mock(return_value=False)
+        bot._observe_frame = Mock()
+        bot.observer = getattr(bot, 'observer', None)
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        stamps = iter(times)
+        clock = self.enterContext(patch('logic.bot.time.monotonic', return_value=10.))
+        def capture():
+            at = next(stamps, None)
+            if at is None:
+                bot.request_stop()
+                return None, None
+            clock.return_value = 10. + at
+            return frame, {}
+        bot.capture_game_screen = capture
+        with patch('logic.bot.cursor_visible', return_value=cursor), patch('logic.bot.time.sleep'):
+            bot.start_auto_run(training=training)
+        self.mouse.assert_not_called()
+        self.assertIsNone(bot._ground_keys)
+
+    def test_training_no_marker_walks_then_stops_sweeping(self):
+        self.run_frames([0, .6, 1.3, 1.9, 2.5, 4, 15, 55])
+        self.assertEqual(self.down.call_args_list, [call('w'), call('shift')])
+        self.assertEqual(self.up.call_args_list, [call('w', _pause=False), call('shift', _pause=False)])
+        self.assertEqual([c.args[0] for c in self.bot.rotate_mouse_raw.call_args_list], [220, -440, 220])
+        self.assertEqual(self.bot._detections.call_count, 8)
+        self.bot.get_radar_distance.assert_not_called()
+
+    def test_training_door_visible_without_marker(self):
+        self.run_frames([0, .1], boxes=[(930, 415, 990, 595, .89, 1)])
+        self.bot.find_target_on_compass.assert_not_called()
+        self.down.assert_any_call('w')
+        self.down.assert_any_call('ctrl')
+
+    def test_training_toilet_visible_without_marker(self):
+        self.run_frames([0, .1], boxes=[(875, 415, 1045, 595, .9, 0)])
+        self.bot.find_target_on_compass.assert_not_called()
+        self.down.assert_any_call('w')
+
+    def test_training_marker_after_wait_restarts_navigation(self):
+        point = [None]*5 + [960]
+        with patch('logic.bot.HumanAim.update', return_value=0):
+            self.run_frames([0, 1.3, 1.9, 2.5, 4, 9], compass=point)
+        self.down.assert_any_call('shift')
+        self.assertEqual(self.down.call_args_list.count(call('w')), 2)
+
+    def test_training_open_menu_suppresses_movement(self):
+        self.run_frames([0, 1, 5], cursor=True)
+        self.down.assert_not_called()
+        self.bot.rotate_mouse_raw.assert_not_called()
+        self.bot._detections.assert_not_called()
+
+    def test_real_match_still_requires_nearby_marker(self):
+        self.run_frames([0, .1], training=False, boxes=[(930, 415, 990, 595, .89, 1)])
+        self.bot._detections.assert_not_called()
+        self.assertEqual(self.bot.get_radar_distance.call_count, 2)
+
+    def test_push_rechecked_and_uses_interact_key(self):
+        self.bot.keybinds = {'interact': 'g'}
+        with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'push']):
+            self.run_frames([0, .1])
+        self.down.assert_called_once_with('g', _pause=False)
+        self.up.assert_called_once_with('g', _pause=False)
+
+    def test_push_disappears_or_becomes_close_does_not_interact(self):
+        with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'close', 'push', None]):
+            self.run_frames([0, .1, .2, .3])
+        self.down.assert_not_called()
+
+    def test_door_takes_priority_over_looting_and_aim(self):
+        self.bot.solo_enabled = True
+        self.bot.observer = Mock()
+        self.bot.observer.stop.is_set.return_value = False
+        with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'push']), \
+                patch('logic.bot.SoloPlay.loot') as loot:
+            self.run_frames([0, .1])
+        self.down.assert_called_once_with('f', _pause=False)
+        loot.assert_not_called()

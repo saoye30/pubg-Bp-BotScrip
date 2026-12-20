@@ -27,22 +27,23 @@ class RunSafetyTests(unittest.TestCase):
         bot.check_interrupt = Mock(side_effect=lambda: not bot.running)
         self.enterContext(patch('builtins.print'))
         self.sleep = self.enterContext(patch('time.sleep'))
+        self.processes = self.enterContext(patch('core.mixins.psutil.process_iter', return_value=[]))
         self.kill = self.enterContext(patch('core.mixins.os.system'))
         self.launch = self.enterContext(patch('core.mixins.os.startfile'))
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
         self.up = self.enterContext(patch('logic.bot.pydirectinput.keyUp', return_value=True))
 
-    def test_stopped_before_restart_does_not_touch_game(self):
+    def test_stopped_before_launch_does_not_touch_game(self):
         self.bot.request_stop()
-        self.assertFalse(self.bot.force_restart_pubg())
+        self.assertFalse(self.bot._launch_or_wait_for_pubg())
         self.kill.assert_not_called()
         self.launch.assert_not_called()
         self.bot.bring_pubg_to_front.assert_not_called()
 
-    def test_stop_during_restart_delay_prevents_launch(self):
+    def test_stop_during_launch_delay_prevents_launch(self):
         self.sleep.side_effect = lambda _: self.bot.request_stop()
-        self.assertFalse(self.bot.force_restart_pubg())
+        self.assertFalse(self.bot._launch_or_wait_for_pubg())
         self.sleep.assert_called_once()
         self.assertLessEqual(self.sleep.call_args.args[0], 0.1)
         self.launch.assert_not_called()
@@ -51,7 +52,7 @@ class RunSafetyTests(unittest.TestCase):
 
     def test_stop_during_window_polling_does_not_refocus(self):
         self.bot.bring_pubg_to_front.side_effect = self.bot.request_stop
-        self.assertFalse(self.bot.force_restart_pubg())
+        self.assertFalse(self.bot._launch_or_wait_for_pubg())
         self.launch.assert_called_once()
         self.bot.bring_pubg_to_front.assert_called_once()
         self.bot.human_key_tap.assert_not_called()
@@ -61,8 +62,48 @@ class RunSafetyTests(unittest.TestCase):
         self.bot.capture_game_screen.return_value = (object(), {})
         self.bot.find_image = Mock(return_value=(True, 1, (1, 2)))
         self.bot.human_key_tap.side_effect = lambda _: self.bot.request_stop()
-        self.assertFalse(self.bot.force_restart_pubg())
+        self.assertFalse(self.bot._launch_or_wait_for_pubg())
         self.bot.human_key_tap.assert_called_once_with('esc')
+
+    def test_existing_process_waits_without_kill_launch_or_escape(self):
+        self.processes.return_value = [Mock(info={'name': 'TslGame.exe'})]
+        self.bot.bring_pubg_to_front.side_effect = [False, True]
+        self.assertTrue(self.bot._launch_or_wait_for_pubg())
+        self.kill.assert_not_called()
+        self.launch.assert_not_called()
+        self.bot.human_key_tap.assert_not_called()
+
+    def test_unconfirmed_startup_never_sends_keys(self):
+        self.bot.bring_pubg_to_front.return_value = True
+        self.assertFalse(self.bot._launch_or_wait_for_pubg())
+        self.launch.assert_called_once()
+        self.kill.assert_not_called()
+        self.bot.human_key_tap.assert_not_called()
+
+    def run_auto_offline(self, window_valid, times):
+        bot = self.bot
+        bot.toggle_desktop_icons = Mock()
+        bot._key_down = Mock(return_value=False)
+        bot.is_waiting_for_jump = False
+        bot._launch_or_wait_for_pubg = Mock()
+        with patch('logic.bot.win32gui.IsWindow', return_value=window_valid), \
+                patch('logic.bot.time.monotonic', side_effect=times):
+            bot._run_auto()
+        self.assertFalse(bot.running)
+        bot._launch_or_wait_for_pubg.assert_not_called()
+        self.kill.assert_not_called()
+        self.launch.assert_not_called()
+        bot.toggle_desktop_icons.assert_called_with(show=True)
+
+    def test_missing_window_retries_then_stops_only_script(self):
+        self.bot.bring_pubg_to_front.side_effect = [True, False, False, False]
+        self.run_auto_offline(False, [0])
+        self.assertEqual(self.bot.bring_pubg_to_front.call_count, 4)
+
+    def test_watchdog_allows_two_minutes_and_stops_only_script_after_five(self):
+        self.bot.bring_pubg_to_front.return_value = True
+        self.run_auto_offline(True, [0, 121, 301])
+        self.bot.capture_game_screen.assert_called_once()
 
     def test_release_failure_preserves_old_binding_for_retry(self):
         self.bot._ground_keys = {'w': True}

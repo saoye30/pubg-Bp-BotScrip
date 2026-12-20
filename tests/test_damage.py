@@ -88,7 +88,7 @@ class DamageTests(unittest.TestCase):
         bot._key_down = Mock(return_value=False)
         bot.toggle_desktop_icons = Mock()
         bot.bring_pubg_to_front = Mock(return_value=True)
-        bot.force_restart_pubg = Mock()
+        bot._launch_or_wait_for_pubg = Mock()
         bot.handle_password_input = Mock(return_value=False)
         bot._wait_while_running = Mock(return_value=True)
         self.frame = np.zeros((200, 400, 3), np.uint8)

@@ -5,6 +5,7 @@ import math
 import random
 import cv2
 import numpy as np
+import psutil
 from PIL import ImageGrab
 import win32gui
 import win32con
@@ -34,7 +35,7 @@ class WindowMixin:
             hwnd = win32gui.FindWindow("UnrealWindow", "PUBG：绝地求生 ")
 
         if not hwnd:
-            print("❌ 找不到游戏窗口，请确认游戏是否已启动！")
+            print("暂未找到 PUBG 窗口，可能正在加载或窗口已关闭。")
             return False
 
         # 记录当前游戏句柄
@@ -475,30 +476,19 @@ class ActionMixin:
             seconds -= step
         return self.running
 
-    def force_restart_pubg(self):
-        if not self._wait_while_running(0):
-            return False
-        print("\n" + "!" * 60)
-        print("🚨 [看门狗警报] 游戏陷入死锁或掉线！启动【物理拔管重连】协议！")
-        print("!" * 60)
-
-        # 只结束游戏本体；绝不碰反作弊进程/服务，强杀它们本身比脚本更扎眼
-        print("   🔪 正在结束无响应的游戏本体 TslGame.exe ...")
-        os.system("taskkill /F /IM TslGame.exe /T >nul 2>&1")
-
-        print("   🧹 内存清理完毕，等待残留句柄释放...")
+    def _launch_or_wait_for_pubg(self):
+        """仅用于初次启动。窗口暂不可用不等于游戏进程已退出。"""
         if not self._wait_while_running(8):
             return False
-
-        # 2. 重新拉起
-        print("   🚀 正在通过 Steam 协议重新拉起绝地求生...")
-        os.startfile("steam://rungameid/578080")
-
-        # =========================================================
-        # 🌟 3. 核心升级：动态视觉唤醒雷达 (最多等150秒，好了就提前出仓)
-        # =========================================================
-        print("   👁️ 开启【动态视觉雷达】侦测画面，告别死等...")
-        is_game_ready = False
+        running = any((proc.info['name'] or '').lower() == 'tslgame.exe'
+                      for proc in psutil.process_iter(['name']))
+        if not self._wait_while_running(0):
+            return False
+        if running:
+            print('检测到 PUBG 进程，等待现有窗口，不重复启动。')
+        else:
+            print('未检测到 PUBG 进程，通过 Steam 启动。')
+            os.startfile('steam://rungameid/578080')
 
         # 循环 75 次，每次休息 2 秒，最多 150 秒
         for i in range(75):
@@ -507,6 +497,9 @@ class ActionMixin:
 
             # 尝试把游戏拉到前台，如果成功说明窗口已经创建出来了
             if self.bring_pubg_to_front():
+                # 已有进程可能在对局中，不能发送清弹窗按键。
+                if running:
+                    return self.running
                 # 尝试抓取游戏画面
                 game_img, _ = self.capture_game_screen()
 
@@ -519,13 +512,13 @@ class ActionMixin:
 
                     if f_pw or f_start or f_load:
                         print(f"\n   🎯 破壳成功！在第 {i * 2 + 2} 秒侦测到游戏画面已就绪！提前打断休眠！")
-                        is_game_ready = True
                         break  # 🌟 核心：立刻跳出循环，不再等待！
 
             print(f"   ⏳ ... 游戏仍在加载中 (已等待 {i * 2 + 2}/150 秒) ...", end="\r")
 
-        if not is_game_ready:
-            print("\n   ⚠️ 150秒到达极限，强制结束等待，交由主循环接管！")
+        else:
+            print('150 秒内未确认游戏就绪，停止脚本，保留游戏进程。')
+            return False
 
         # 4. 只有确认游戏已在前台时才允许清理弹窗。
         if not self._wait_while_running(0) or not self.bring_pubg_to_front():
@@ -539,7 +532,7 @@ class ActionMixin:
             if not self._wait_while_running(humanize.lognormal_delay(0.9, 0.2, 0.6, 1.4)):
                 return False
 
-        print("   ✅ 重连抢救流程执行完毕，交还控制权给主循环！")
+        print("   ✅ 游戏启动完成。")
         return True
 
     def handle_password_input(self, game_img, window_info):

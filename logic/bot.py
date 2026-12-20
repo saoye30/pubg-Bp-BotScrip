@@ -2011,44 +2011,34 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         # 🛡️ 新增：启动安全锁，清空桌面防误点！
         print("🛡️ 启动防误触安全锁：正在清空桌面图标...")
         self.toggle_desktop_icons(show=False)
-        # 🚀 核心修改：如果一开始没找到游戏，不要退出！直接调用我们的强拉函数！
-        if not self.bring_pubg_to_front():
-            print("\n💤 检测到游戏未运行，正在执行全自动唤醒协议...")
-            self.force_restart_pubg()  # 直接用 Steam 协议把游戏拉起来！
-        self.mid_game_counter = 0
-        window_lost_count = 0
-
-        # 🌟 1. 初始化看门狗定时器
-        watchdog_timer = time.time()
-
         try:
+            if not self.bring_pubg_to_front() and not self._launch_or_wait_for_pubg():
+                return
+            self.mid_game_counter = 0
+            watchdog_timer = time.monotonic()
             while self.running:
-                if self.is_paused: time.sleep(1); continue
+                if self.is_paused:
+                    time.sleep(1)
+                    watchdog_timer = time.monotonic()
+                    continue
                 if self._key_down(win32con.VK_END): break
 
-                # 🌟 2. 核心大看门狗巡逻：超过 5 分钟无进展就无情重启
-                if time.time() - watchdog_timer > 120:
-                    print("\n🚨 [超时看门狗] 5分钟无进展(疑似卡死/黑屏/断网)，执行拔管重连！")
-                    self.force_restart_pubg()
-                    watchdog_timer = time.time()
-                    window_lost_count = 0  # 重启后重置窗口计数
+                if not self.pubg_hwnd or not win32gui.IsWindow(self.pubg_hwnd):
+                    for attempt in range(1, 4):
+                        print(f'游戏窗口失效，重新查找窗口 ({attempt}/3)...')
+                        if not self._wait_while_running(2):
+                            return
+                        if self.bring_pubg_to_front():
+                            watchdog_timer = time.monotonic()
+                            break
+                    else:
+                        print('未能重新连接 PUBG 窗口，停止脚本。未关闭或重启游戏。')
+                        return
                     continue
 
-                if not win32gui.IsWindow(self.pubg_hwnd):
-                    window_lost_count += 1
-                    print(f"⚠️ 警告：检测不到游戏窗口 ({window_lost_count}/3)...")
-                    time.sleep(2.0)
-                    if window_lost_count >= 3:
-                        # 🚀 3. 闪退拦截：不再关闭脚本，而是直接强拉游戏！
-                        print("\n💥 [闪退拦截] 确认游戏已经崩溃或被关闭！正在紧急重新拉起...")
-                        self.force_restart_pubg()
-
-                        # 🌟 重拉游戏后，必须重置这两个计数器
-                        window_lost_count = 0
-                        watchdog_timer = time.time()
-                    continue
-                else:
-                    window_lost_count = 0
+                if time.monotonic() - watchdog_timer > 300:
+                    print('主循环 5 分钟未识别到进展，停止脚本。未关闭或重启游戏。')
+                    return
 
                 if self.is_waiting_for_jump: time.sleep(1); continue
 
@@ -2080,7 +2070,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     self._match_requested = True
                     print(f"\n[{now}] 🖱️ 检测到【大厅界面】(得分:{c_start:.2f})，开始【双击】匹配")
                     # 🌟 4. 喂狗：看到开始按钮，说明游戏健康，重置看门狗寿命
-                    watchdog_timer = time.time()
+                    watchdog_timer = time.monotonic()
 
                     self.has_marked_this_match = False
                     self.is_waiting_for_jump = False
@@ -2139,16 +2129,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if is_real_flight_path:
                         self.damage_gate.begin()
                         print(f"\n[{now}] ✅ 识别到闹钟并成功提取到真实航线！确认已准备就绪！")
-                        # 🌟 5. 喂狗：成功上飞机，说明游戏健康，重置看门狗寿命
-                        watchdog_timer = time.time()
-
                         if self.smart_mark(flight_path, window_info) and self.running:
                             self.has_marked_this_match = True
                             print("\n🛬 跳伞落地完毕，主引擎正式启动地面突击！")
                             self.start_auto_run(window_info)
 
-                            # 🌟 6. 地面战斗结束（无论是死亡还是吃鸡）出来后，再次喂狗
-                            watchdog_timer = time.time()
+                        # 跳伞和地面阶段同步运行；中断返回也不应被算作主循环卡死。
+                        watchdog_timer = time.monotonic()
                     else:
                         print(f"[{now}] ⏳ 倒计时识别中 (得分:{c_count4:.2f})，航线加载中，关闭地图等待刷新...")
                         self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))

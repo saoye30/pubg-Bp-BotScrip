@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+"""跑圈流程回归（离线，不启动游戏）：用合成大地图驱动 CircleRunner.tick。"""
+import unittest
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from core.circle_runner import CircleRunner
+from core.strategy import StrategySettings
+
+
+def map_frame(center=(964, 540), radius=300, player=(1400, 900)):
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    cv2.circle(frame, center, radius, (235, 235, 235), 3)
+    cv2.circle(frame, player, 7, (0, 230, 230), -1)
+    return frame
+
+
+class CircleRunnerTests(unittest.TestCase):
+    def make_bot(self, frame):
+        bot = Mock()
+        bot.strategy = StrategySettings(circle_entry_mode='持续进圈', circle_target_mode='毒圈边')
+        bot.running = True
+        bot.check_interrupt.return_value = False
+        bot._wait_while_running.return_value = True
+        bot.find_image.return_value = (True, 0.99, (10, 10))
+        info = {'screen_pos': (0, 0), 'border': (0, 0), 'real_client_size': (1920, 1080),
+                'game_offset': (0, 0), 'map_offset': (424, 0)}
+        bot.capture_game_screen.return_value = (frame, info)
+        bot.virtual_to_real_screen.return_value = (1400, 900)
+        return bot
+
+    def test_player_outside_runs_and_marks_target(self):
+        frame = map_frame()
+        bot = self.make_bot(frame)
+        runner = CircleRunner(bot, interval=0, run_seconds=0)
+        with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=100.0):
+            self.assertFalse(runner.tick(100.0))   # 第一次只是确认圈外 1/2
+            self.assertTrue(runner.tick(100.0))    # 第二次确认后执行进圈
+        bot._human_click.assert_called_with(1400, 900, button='right')
+        bot._human_key_hold.assert_called_with('m', unittest.mock.ANY)
+        bot.compass_align.assert_called_once()
+        self.assertEqual(runner.outside, 0)
+
+    def test_player_inside_waits_without_actions(self):
+        frame = map_frame(player=(964, 540))
+        bot = self.make_bot(frame)
+        runner = CircleRunner(bot, interval=0, run_seconds=0)
+        with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=100.0):
+            self.assertFalse(runner.tick(100.0))
+        bot._human_click.assert_not_called()
+        bot.compass_align.assert_not_called()
+
+    def test_circle_loop_disabled_skips(self):
+        bot = self.make_bot(map_frame())
+        bot.strategy = StrategySettings(circle_loop=False)
+        runner = CircleRunner(bot, interval=0)
+        self.assertFalse(runner.tick(0.0))
+        bot.capture_game_screen.assert_not_called()
+
+    def test_missing_circle_closes_map_and_waits(self):
+        bot = self.make_bot(np.zeros((1080, 1920, 3), np.uint8))
+        runner = CircleRunner(bot, interval=0)
+        with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=1.0):
+            self.assertFalse(runner.tick(1.0))
+        bot.compass_align.assert_not_called()
+
+    def test_interval_guard(self):
+        bot = self.make_bot(map_frame())
+        runner = CircleRunner(bot, interval=2.0)
+        runner.tick(10.0)
+        bot.capture_game_screen.reset_mock()
+        self.assertFalse(runner.tick(11.0))
+        bot.capture_game_screen.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

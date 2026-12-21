@@ -61,6 +61,15 @@ class DamageTests(unittest.TestCase):
         self.play(0, 25, 25)
         self.assertEqual(self.gate.state.rounds, (33, None))
 
+    def test_total_matches_persists_across_batches_and_review(self):
+        for value in (0, 0, 0, 0, 0):
+            self.play(value)
+        self.assertEqual(self.gate.state.total_matches, 5)
+        self.assertTrue(self.gate.review(100))
+        self.assertEqual(DamageGate(self.path).state.total_matches, 5)
+        self.play(0)
+        self.assertEqual(DamageGate(self.path).state.total_matches, 6)
+
     def test_corrupt_history_is_not_silently_reset(self):
         self.path.write_text('{"rounds":[true],"active":false,"readings":[]}', encoding='utf-8')
         with self.assertRaises(ValueError):
@@ -117,6 +126,19 @@ class DamageTests(unittest.TestCase):
         bot._run_auto = Mock()
         bot.run()
         bot._run_auto.assert_not_called()
+
+    def test_scheduled_stop_finishes_round_then_stops_before_next_match(self):
+        for _ in range(4):
+            self.play(2)
+        self.gate.begin()
+        self.gate.observe(36)
+        bot = self.make_bot()
+        bot.stop_after_match = True
+        bot.request_stop = Mock()
+        self.assertFalse(bot._allow_match())
+        bot.request_stop.assert_called_once_with()
+        self.assertEqual(self.gate.state.rounds, (2, 2, 2, 2, 36))
+        self.assertFalse(self.gate.state.active)
 
     def test_two_result_frames_and_multiple_pages(self):
         bot = self.make_bot()

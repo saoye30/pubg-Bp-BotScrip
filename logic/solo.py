@@ -5,7 +5,7 @@ import cv2
 import win32con
 import win32gui
 
-from core.inventory import read_inventory
+from core.inventory import CALIBER, read_inventory
 
 
 def cursor_visible():
@@ -62,8 +62,9 @@ class SoloPlay:
             return True
 
     def _inventory(self):
-        # 最多点击三次；每次点击后重新识别，不能据旧坐标连点。
-        for step in range(4):
+        # 每次点击后重新识别。背包已满、物品行未变化时不重复点击。
+        previous_item = None
+        for step in range(6):
             if not self._wait(.55 if not step else .32):
                 return None
             if not cursor_visible():
@@ -77,7 +78,9 @@ class SoloPlay:
                 print('单排：未读到背包标题，请检查界面布局及 Windows 中文 OCR。')
                 return None
             item = inv.next_item()
-            if not item or step == 3 or (step and not inv.equipped):
+            if previous_item and previous_item.name in CALIBER and not inv.equipped:
+                return None
+            if not item or step == 5 or item == previous_item:
                 return inv.equipped
             fresh, current = self.bot.capture_game_screen()
             if not info or info != current or not _same_item(frame, fresh, item):
@@ -90,6 +93,7 @@ class SoloPlay:
                 if not self.active() or not cursor_visible():
                     return None
                 self.bot.human_click(move=False, button='right')
+            previous_item = item
             print(f'单排：尝试拾取 {item.name}')
         return None
 
@@ -105,7 +109,7 @@ class SoloPlay:
                 self._tap('tab')
             self.next_loot = time.monotonic() + 6
         if not equipped:
-            print('单排：未确认主武器，继续搜寻，不开火。')
+            print('单排：未确认主武器，不开火。')
             return
         if not self._wait(.4) or cursor_visible() or not self._tap(equipped[0]):
             return

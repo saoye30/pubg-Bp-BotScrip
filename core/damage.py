@@ -21,6 +21,7 @@ class DamageState:
     rounds: tuple = ()  # None 表示未知，0 表示确认零伤害
     active: bool = False
     readings: tuple = ()  # 同一局多个页面读数冲突则判为未知
+    total_matches: int = 0  # 累计已结束对局，用于控制台概览
 
     @property
     def blocked(self):
@@ -47,11 +48,13 @@ class DamageGate:
                 and isinstance(data.get('rounds'), list) and len(data['rounds']) <= GROUP_SIZE
                 and all(n is None or _valid(n) for n in data['rounds'])
                 and isinstance(data.get('readings'), list) and len(data['readings']) <= 2
+                and type(data.get('total_matches', 0)) is int and data.get('total_matches', 0) >= 0
                 and all(_valid(n) for n in data['readings'])
                 and (not data['active'] or len(data['rounds']) < GROUP_SIZE)
                 and (data['active'] or not data['readings'])):
             raise ValueError(f'伤害记录格式错误，已禁止自动匹配：{self.path}')
-        self.state = DamageState(tuple(data['rounds']), data['active'], tuple(data['readings']))
+        self.state = DamageState(tuple(data['rounds']), data['active'], tuple(data['readings']),
+                                 data.get('total_matches', 0))
 
     def _save(self, state):
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix='.damage-', suffix='.tmp')
@@ -68,7 +71,7 @@ class DamageGate:
             raise RuntimeError('本组无已确认伤害，禁止开始新局')
         if not self.state.active:
             rounds = self.state.rounds if len(self.state.rounds) < GROUP_SIZE else ()
-            self._save(DamageState(rounds, True))
+            self._save(DamageState(rounds, True, (), self.state.total_matches))
 
     def observe(self, damage):
         s = self.state
@@ -79,13 +82,13 @@ class DamageGate:
         s = self.state
         if s.active:
             value = s.readings[0] if len(s.readings) == 1 else None
-            self._save(DamageState((*s.rounds, value)))
+            self._save(DamageState((*s.rounds, value), total_matches=s.total_matches + 1))
             print(f'本组第 {len(self.state.rounds)} 局伤害：{value if value is not None else "未知"} | {self.state.summary}')
         return not self.state.blocked
 
     def review(self, damage):
         if self.state.blocked and _valid(damage) and damage > 0:
-            self._save(DamageState())
+            self._save(DamageState(total_matches=self.state.total_matches))
             return True
         return False
 

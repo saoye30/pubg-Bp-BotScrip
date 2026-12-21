@@ -39,6 +39,22 @@ class GroundSafetyTests(unittest.TestCase):
         self.press.assert_not_called()
         self.assertFalse(any(self.bot._ground_keys.values()))
 
+    def test_landing_map_toggle_pauses_click_until_map_closes(self):
+        self.bot._landing_pending = True
+        self.bot._landing_map_open = False
+        self.bot._landing_map_down = False
+        self.bot._next_landing_click = 0
+        self.bot.keybinds = {}
+        self.bot.bind_key = lambda key: key
+        self.bot._key_down = Mock(side_effect=[False, True, False, False])
+        with patch('logic.bot.ctypes.windll.user32.MapVirtualKeyW', return_value=1):
+            self.bot.check_landing_bag()
+        self.assertTrue(self.bot._landing_map_open)
+        self.bot.human_click = Mock()
+        self.bot._ground_input_allowed = Mock(return_value=True)
+        self.bot._landing_tick(100)
+        self.bot.human_click.assert_not_called()
+
     def test_focus_loss_cancels_interaction(self):
         self.bot._set_ground_key('shift', True)
         self.foreground.return_value = 102
@@ -147,10 +163,53 @@ class GroundSafetyTests(unittest.TestCase):
         self.bot.rotate_mouse_raw.assert_not_called()
         self.bot._detections.assert_not_called()
 
-    def test_real_match_still_requires_nearby_marker(self):
+    def test_real_match_door_without_marker(self):
         self.run_frames([0, .1], training=False, boxes=[(930, 415, 990, 595, .89, 1)])
-        self.bot._detections.assert_not_called()
+        self.bot.get_radar_distance.assert_not_called()
+        self.bot.find_target_on_compass.assert_not_called()
+        self.down.assert_any_call('w')
+
+    def test_real_match_visual_toilet_overrides_wrong_waypoint(self):
+        # 实际截图中归一化到 1920×1080 的厕所框，标点在右侧。
+        self.run_frames([0, .1, .2], training=False, boxes=[(872, 560, 1015, 695, .804, 0)],
+                        compass=[1340]*3)
+        self.bot.find_target_on_compass.assert_not_called()
+        self.bot.get_radar_distance.assert_not_called()
+        self.down.assert_any_call('w')
+        self.down.assert_any_call('shift')
+
+    def test_real_match_falls_back_to_marker(self):
+        self.run_frames([0, .1], training=False, compass=[960]*2)
         self.assertEqual(self.bot.get_radar_distance.call_count, 2)
+        self.down.assert_any_call('w')
+
+    def run_door(self, prompts, times):
+        self.bot.solo_enabled = True
+        self.bot.observe_enabled = False
+        self.bot.observer = Mock()
+        self.bot.observer.stop.is_set.return_value = False
+        with patch('logic.bot.DoorPrompt.read', side_effect=prompts), \
+                patch('logic.bot.SoloPlay.loot') as loot:
+            self.run_frames(times, training=False)
+        return loot
+
+    def test_enter_close_and_loot_once_even_without_weapon(self):
+        loot = self.run_door(['push', 'push', 'close', 'close', 'close', 'push'],
+                             [0, .1, .55, 1.5, 1.6, 1.9, 2, 2.1, 2.2])
+        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w'), call('f', _pause=False)])
+        self.up.assert_any_call('w', _pause=False)
+        loot.assert_called_once()
+        self.bot.find_target_on_compass.assert_not_called()
+
+    def test_already_facing_open_door_does_not_walk_out(self):
+        loot = self.run_door(['close', 'close', 'push'], [0, .1, .4, .6, .8, 1.1])
+        self.down.assert_called_once_with('f', _pause=False)
+        loot.assert_called_once()
+
+    def test_close_prompt_disappears_no_blind_key(self):
+        loot = self.run_door(['close', None], [0, .1])
+        self.down.assert_not_called()
+        loot.assert_not_called()
 
     def test_push_rechecked_and_uses_interact_key(self):
         self.bot.keybinds = {'interact': 'g'}

@@ -246,8 +246,7 @@ class VisionMixin:
             return False, 0.0, None
 
     def find_image_in_map(self, map_img, template_name, custom_thresh=None):
-        templates = {'user': self.user_template, 'feiji': self.feiji_template}
-        template = templates.get(template_name)
+        template = getattr(self, f'{template_name}_template', None)
         thresh = custom_thresh if custom_thresh else self.thresholds.get(template_name, 0.7)
         if map_img is None or template is None: return False, 0.0, None
         try:
@@ -346,12 +345,15 @@ class MathMixin:
             results.append({'target': target, 'coords': (map_x, map_y), 'distance': min_dist})
         results.sort(key=lambda x: x['distance'])
         best_choice = results[0]
-        jumpable_targets = [r for r in results if r['distance'] <= self.jump_distance_threshold]
-        if len(jumpable_targets) > 1:
-            for r in jumpable_targets:
-                if r['target']['name'] != "精确厕所_1":
-                    best_choice = r
-                    break
+        # BP 点位优先级只在可跳范围内生效，避免高优先级点触发远距离退出。
+        if 'priority' in best_choice['target']:
+            viable = [r for r in results if r['distance'] <= min(100., self.jump_distance_threshold)]
+            if viable:
+                best_choice = max(viable, key=lambda r: r['target']['priority'])
+        else:
+            jumpable_targets = [r for r in results if r['distance'] <= self.jump_distance_threshold]
+            if jumpable_targets:
+                best_choice = jumpable_targets[0]
         print(f"   ✅ 测距完毕，选择跳伞区域: {best_choice['target']['name']} (理论距离={best_choice['distance']:.1f}px)")
         return best_choice['target'], best_choice['coords'], best_choice['distance']
 

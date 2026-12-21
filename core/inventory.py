@@ -16,6 +16,8 @@ _FAMILIES = {
     '12': 'S686 S1897 S12K DBS',
 }
 CALIBER = {gun: ammo for ammo, names in _FAMILIES.items() for gun in names.split()}
+_SUPPLIES = {'医疗箱', '急救包', '绷带', '止痛药', '能量饮料', '肾上腺素',
+             'MEDKIT', 'FIRSTAIDKIT', 'BANDAGE', 'BANDAGES', 'PAINKILLER', 'ENERGYDRINK', 'ADRENALINESYRINGE'}
 _HEADERS = {'附近', '附近物品', '周围', '周边', '地面', '物品栏', '库存', 'VICINITY', 'GROUND', 'INVENTORY'}
 
 
@@ -34,10 +36,17 @@ class Inventory:
     def next_item(self):
         if self.equipped:
             ammo = CALIBER[self.equipped[1]]
-            return next((i for i in self.nearby if i.name == ammo), None)
-        names = {i.name for i in self.nearby}
-        return max((i for i in self.nearby if i.name in CALIBER),
-                   key=lambda i: CALIBER[i.name] in names, default=None)
+            choice = next((i for i in self.nearby if i.name == ammo), None)
+        else:
+            names = {i.name for i in self.nearby}
+            choice = max((i for i in self.nearby if i.name in CALIBER),
+                         key=lambda i: CALIBER[i.name] in names, default=None)
+        return choice or next((i for i in self.nearby if i.name in _SUPPLIES), None)
+
+
+def _supply(text):
+    name = re.sub(r'[X×]?\d{1,3}$', '', text)
+    return name if name in _SUPPLIES else None
 
 
 def _ammo(text):
@@ -61,7 +70,7 @@ def parse_inventory(zh, en):
             if x < 640 and y < 150 and text in _HEADERS:
                 seen_header = True
             elif 40 <= x < 365 and 120 <= y < 980:
-                name = text if text in CALIBER else _ammo(text)
+                name = text if text in CALIBER else _ammo(text) or _supply(text)
                 if name and not any(i.name == name and abs(i.y-y) < 12 for i in nearby):
                     nearby.append(Item(name, x, y))
             elif 1160 <= x < 1800 and 50 <= y < 520:

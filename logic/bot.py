@@ -43,9 +43,15 @@ from ultralytics import YOLO
 from config import Config
 from core import humanize, keybinds
 from core.aim import HumanAim
-from core.ground import DoorPrompt, LocalRoute
+from core.ground import DoorEntry, DoorPrompt, LocalRoute
 from core.damage import DamageGate, read_damage
 from core.observer import Observer
+from core.daily_supply import DailySupplyGate, DailySupplyRunner
+from core.circle_runner import CircleRunner
+from core.resource_walker import ResourceWalker
+from core.damage_mode import DamageRunner
+from core.prestart import PreStartSetup
+from core.strategy import StrategySettings
 from logic.solo import SoloPlay, cursor_visible
 from core.mixins import WindowMixin, VisionMixin, MathMixin, ActionMixin
 
@@ -73,10 +79,26 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.damage_gate = DamageGate(Config.ROOT_DIR / 'damage_history.json')
         self._tracking_damage = False
         self._match_requested = False
+        self.stop_after_match = False
+        self.landing_click = False
+        self.landing_interval = 1.0
+        self._landing_pending = False
+        self._landing_map_open = False
+        self._landing_map_down = False
         self.observe_enabled = False
         self.solo_enabled = False
         self.observer = None
         self.observe_error = ''
+        # 细节设置（模式/补给/补点/组队/进圈等）由控制台在启动前写入
+        self.strategy = StrategySettings()
+        self._daily_gate = DailySupplyGate()
+        self._daily_runner = DailySupplyRunner(self)
+        self._prestart = PreStartSetup(self)
+        self._circle_runner = CircleRunner(self)
+        self._resource_walker = ResourceWalker(self)
+        self._damage_runner = DamageRunner(self)
+        self._daily_done_this_match = False
+        self._prestart_done = False
 
         # 🌟 方案一：懒加载，先把模型置为空，此时不读硬盘！
         self.yolo_model = None
@@ -724,10 +746,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             # ==================================================
             # 1. 用 user 的照片去匹配
             user_found_raw, user_pos_raw, user_conf_raw, _ = self.find_user_on_map(map_img)
-            # 2. 用 target 的照片去匹配
-            found_t, conf_t, pos_t = self.find_image(map_img, 'target')
-            # 3. 用飞机的照片去匹配
-            found_feiji, conf_feiji, pos_feiji = self.find_image(map_img, 'feiji')
+            # 已有本局精确标点时，无须再对整张地图搜索一次黄点。
+            target_pos = self.best_jump_point_coords
+            if target_pos is None:
+                _, _, target_pos = self.find_image(map_img, 'target')
+            found_feiji, conf_feiji, pos_feiji = self.find_image_in_map(map_img, 'feiji')
 
             # ==================================================
             # 🖨️ 视觉雷达监控 (每 1 秒强制换行打印一次，绝不被覆盖)
@@ -737,7 +760,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
             if curr_sec > last_print_sec:
                 print(
-                    f"   📊 [视觉雷达] User得分:{user_conf_raw:.2f} | Target得分:{conf_t:.2f} | 飞机得分:{conf_feiji:.2f}")
+                    f"   📊 [视觉雷达] User得分:{user_conf_raw:.2f} | 标点:{target_pos} | 飞机得分:{conf_feiji:.2f}")
                 self.last_radar_print_sec = curr_sec
 
             # ==================================================
@@ -796,14 +819,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if time_since_last_seen > 5.0 or total_flight_time > 90.0:
                     return execute_safe_jump(new_window_info, 150.0)
 
-            target_x, target_y = None, None
-            if self.best_jump_point_coords:
-                target_x, target_y = self.best_jump_point_coords
-            else:
-                f_t, _, p_t = self.find_image(game_img, 'target')
-                if f_t: target_x = p_t[0] - mx; target_y = p_t[1] - my
-
-            if user_found and target_x is not None:
+            if user_found and target_pos is not None:
+                target_x, target_y = target_pos
                 dist = math.sqrt((user_pos[0] - target_x) ** 2 + (user_pos[1] - target_y) ** 2)
                 if dist > min_recorded_dist + 200:
                     pass
@@ -1054,6 +1071,34 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         print('未能在时限内确认落地，跳过地面任务。')
         return False
 
+    def check_landing_bag(self):
+        with self._input_lock:
+            if not self._landing_pending:
+                return
+            scan = pydirectinput.KEYBOARD_MAPPING.get(self.bind_key('tab'))
+            vk = ctypes.windll.user32.MapVirtualKeyW(scan, 1) if scan else 0
+            if not vk or self._key_down(vk):
+                self._landing_pending = False
+                return
+            scan = pydirectinput.KEYBOARD_MAPPING.get(self.bind_key('m'))
+            vk = ctypes.windll.user32.MapVirtualKeyW(scan, 1) if scan else 0
+            down = bool(vk and self._key_down(vk))
+            if down and not self._landing_map_down:
+                self._landing_map_open = not self._landing_map_open
+            self._landing_map_down = down
+
+    def _landing_tick(self, now):
+        """在地面主循环串行点击，不另开鼠标线程；背包一旦打开本局永久取消。"""
+        if not self._landing_pending or now < self._next_landing_click:
+            return
+        with self._input_lock:
+            self.check_landing_bag()
+            if (not self._landing_pending or self._landing_map_open or not self._ground_input_allowed() or cursor_visible()
+                    or self._key_down(win32con.VK_LBUTTON) or self._key_down(win32con.VK_RBUTTON)):
+                return
+            self.human_click(move=False)
+            self._next_landing_click = now + self.landing_interval
+
     def start_auto_run(self, window_info=None, *, training=False):
         import pydirectinput
         pydirectinput.FAILSAFE = False
@@ -1071,10 +1116,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         door_retry_at = 0.
         push_attempts = 0
         route = LocalRoute()
-
-        print("🔍 确认小地图状态...")
-
-        dist_history = []
 
         keys_pressed = {'w': False, 's': False, 'a': False, 'd': False, 'shift': False, 'ctrl': False, 'c': False}
 
@@ -1113,7 +1154,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 self.rotate_mouse_raw(delta, 0)
 
         bot_state = "COMPASS_RUSH"
-        entered_target_zone = training
+        entry = None
+        circle_right = False
 
         last_action_log = ""
         self.last_ai_print = time.time()
@@ -1147,7 +1189,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             if not getattr(self, 'solo_enabled', False):
                 print('靶场：未勾选「单排自动拾枪/开火」，不会自动开火。')
         else:
-            print('罗盘导航：小地图标点距离 ≤30px 时启用厕所和门识别。')
+            print('地面导航：优先接近画面中的厕所和门，未发现建筑时跟随标点。')
 
         with self._input_lock:
             self._ensure_keys_released()
@@ -1157,10 +1199,19 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 return
             solo = None
             single = getattr(self, 'solo_enabled', False)
+            circle_runner = None if training else getattr(self, '_circle_runner', None)
+            resource_walker = None if training else getattr(self, '_resource_walker', None)
+            damage_runner = None if training else getattr(self, '_damage_runner', None)
+            # 单排会立即开背包检查武器，不能在此之前插入无条件左键。
+            self._landing_pending = not (training or single) and getattr(self, 'landing_click', False)
+            self._landing_map_open = self._landing_map_down = False
+            if self._landing_pending:
+                self._next_landing_click = time.monotonic() + self.landing_interval
             while self.running:
                 if self.is_paused:
                     stop_all()
-                    if bot_state == 'VERIFY_DOOR':
+                    if entry or bot_state == 'VERIFY_DOOR':
+                        entry = None
                         bot_state = 'COMPASS_RUSH'
                         confirming_push = False
                     time.sleep(.1)
@@ -1179,6 +1230,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if not self._ground_input_allowed():
                     continue
                 if game_img is None:
+                    if entry or bot_state == 'VERIFY_DOOR':
+                        entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
                     if solo:
                         solo.previous = None
                     stop_all()
@@ -1191,7 +1244,50 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     stop_all()
                     break
 
-                if (training or single) and cursor_visible():
+                # 跑圈：只在非靶场、没有打开背包/菜单/鼠标时，按间隔检查一次安全区。
+                if circle_runner is not None and not cursor_visible():
+                    try:
+                        if circle_runner.tick(captured_at):
+                            stop_all()
+                            entry = None
+                            bot_state = 'COMPASS_RUSH'
+                            last_valid_tx_time = time.time()
+                            continue
+                    except Exception as exc:
+                        print(f'跑圈流程异常，已跳过本轮：{exc}')
+                        circle_runner.next_check = captured_at + circle_runner.interval
+
+                # 补点：地面阶段按间隔走下一个未执行的资源点（空包/强制补点）。
+                if resource_walker is not None and not cursor_visible():
+                    try:
+                        if resource_walker.tick(captured_at):
+                            stop_all()
+                            entry = None
+                            bot_state = 'COMPASS_RUSH'
+                            last_valid_tx_time = time.time()
+                            continue
+                    except Exception as exc:
+                        print(f'补点流程异常，已跳过本轮：{exc}')
+                        resource_walker.next_check = captured_at + resource_walker.interval
+
+                # 打伤害：开启后在安全空档按间隔扫描目标并点射。
+                if damage_runner is not None and not cursor_visible():
+                    try:
+                        if damage_runner.tick(captured_at, game_img):
+                            stop_all()
+                            entry = None
+                            bot_state = 'COMPASS_RUSH'
+                            last_valid_tx_time = time.time()
+                            continue
+                    except Exception as exc:
+                        print(f'打伤害流程异常，已跳过本轮：{exc}')
+                        damage_runner.next_scan = captured_at + damage_runner.scan_interval
+
+                if self._landing_pending and bot_state == 'ITEM_PICKUP':
+                    self._landing_pending = False
+                if (training or single or self._landing_pending or entry or bot_state in ('VERIFY_DOOR', 'ITEM_PICKUP')) and cursor_visible():
+                    if entry or bot_state == 'VERIFY_DOOR':
+                        entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
                     stop_all()
                     solo = None
                     if captured_at >= next_status:
@@ -1201,6 +1297,35 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     continue
                 # 推门提示优先于背包、目标对齐及物品冷却。只在连续两帧读到推门时操作。
                 prompt = None if bot_state in ('ITEM_PICKUP', 'AFK') else doors.read(game_img)
+                if entry is not None:
+                    action = entry.update(prompt, time.monotonic())
+                    if action == 'walk':
+                        set_key('w', True)
+                    else:
+                        stop_all()
+                    if action in ('cancel', 'retry'):
+                        entry = None
+                        bot_state = 'COMPASS_RUSH'
+                    elif action == 'turn':
+                        # 每段转身后重新截图，看到关门提示就不再转。
+                        self.rotate_mouse_raw(750, 0, duration=.23, sway=False)
+                    elif action == 'close':
+                        if self._ground_interact():
+                            print('连续确认「关闭门」，已按交互键，等待核验。')
+                    elif action in ('closed', 'loot'):
+                        print('已看到推门提示，准备搜物资。' if action == 'closed' else
+                              '未能确认关门，不再盲按交互键，检查附近物资。')
+                        entry = None
+                        bot_state = 'ITEM_PICKUP'
+                    time.sleep(.04)
+                    continue
+                if prompt == 'close' and bot_state != 'VERIFY_DOOR':
+                    stop_all()
+                    if solo:
+                        solo.previous = None
+                    approaching = bot_state in ('RUNNING', 'CIRCLING', 'APPROACH_DOOR')
+                    entry = DoorEntry(time.monotonic(), approaching=approaching)
+                    continue
                 if prompt != 'push' and bot_state != 'ITEM_PICKUP':
                     push_attempts = 0
                 if prompt == 'push' and bot_state != 'VERIFY_DOOR':
@@ -1221,6 +1346,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     verify_count = 1
                     continue
                 self._observe_frame(game_img)
+                if self._landing_pending and bot_state not in ('VERIFY_DOOR', 'ITEM_PICKUP', 'AFK'):
+                    self._landing_tick(captured_at)
                 if single:
                     observer = self.observer
                     if not observer or observer.stop.is_set():
@@ -1237,8 +1364,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         if not solo.weapon:
                             # 落地第一次检查为空，不屏蔽随后沿途遇到的物品提示。
                             solo.next_loot = 0.
-                            if bot_state == 'AFK':
-                                bot_state = 'COMPASS_RUSH'
                         continue
                     if bot_state in ('VERIFY_DOOR', 'ITEM_PICKUP'):
                         if solo:
@@ -1265,46 +1390,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 h, w = game_img.shape[:2]
                 center_x = w / 2
 
-                dist = None if training or bot_state in ('VERIFY_DOOR', 'ITEM_PICKUP', 'AFK') else self.get_radar_distance(game_img)
-
-                # ==========================================
-                # 🌟 电子围栏与动态偏航纠正 
-                # ==========================================
-                if dist is not None:
-                    if bot_state == "COMPASS_RUSH":
-                        dist_history.append(dist)
-                        if len(dist_history) > 5:
-                            dist_history.pop(0)
-
-                        if len(dist_history) == 5 and dist > 30.0:
-                            if (dist_history[-1] - dist_history[0]) > 2.0 and dist_history[-1] >= dist_history[-2]:
-                                print(f"\n🚨 [偏航预警] 距离持续增加 ({dist_history[0]:.1f} -> {dist:.1f}px)！目标已在背后！")
-                                stop_all()
-                                print("   🔄 强制向后转身找点，把真实黄点拉回视野...")
-                                self.rotate_mouse_raw(int(3000 * random.uniform(0.93, 1.07)),
-                                                      duration=random.uniform(0.30, 0.44))
-                                time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.85))
-                                self.compass_align(current_window_info)
-
-                                time.sleep(1.0)
-                                dist_history.clear()
-                                continue
-
-                    if dist <= 30.0:
-                        if not entered_target_zone:
-                            print("\n📍 已抵达目标 30px 核心区！正式激活【YOLO视觉】逻辑！")
-                            entered_target_zone = True
-                    elif dist > 30.0:
-                        if entered_target_zone and bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
-                            print(f"\n🚨 [电子围栏报警] 偏离标点过远 ({dist:.1f}px > 30px)！判定为追错目标或迷失！")
-                            print("🚨 强行关闭 YOLO 视觉，退回罗盘导航重新拉回目标点...")
-                            entered_target_zone = False
-                            stop_all()
-                            bot_state = "COMPASS_RUSH"
-                            dist_history.clear()
-                            continue
-
-                # ==========================================
                 # 全局智能 F 交互拦截器
                 # ==========================================
                 if bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
@@ -1333,7 +1418,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 # ==========================================
                 toilet_box, valid_door_box = None, None
 
-                if self.yolo_model is not None and entered_target_zone and bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
+                if self.yolo_model is not None and bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
                     toilet_boxes, door_boxes = [], []
                     boxes = list(self._detections(game_img))
                     if self.observer is not None:
@@ -1415,6 +1500,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         continue
 
                 if bot_state == "COMPASS_RUSH":
+                    # 只在没有视觉目标时用标点引导，距离不再否决建筑或触发强制掉头。
+                    dist = None if training else self.get_radar_distance(game_img)
                     tx_compass = self.find_target_on_compass(game_img)
                     if tx_compass is not None:
                         search_start = None
@@ -1489,6 +1576,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         last_action_log = ""
                         continue
                     if toilet_box:
+                        circle_right = toilet_box['x'] >= center_x
                         self.last_known_toilet_h = toilet_box['h']
                     if not toilet_box:
                         if time.time() - global_last_seen_time > 3.0:
@@ -1508,7 +1596,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                 print("\n⚠️ 突击视野彻底丢失超 1.5s！退回罗盘奔袭...")
                                 stop_all()
                                 bot_state = "COMPASS_RUSH"
-                                dist_history.clear()
                                 continue
                         else:
                             last_h = getattr(self, 'last_known_toilet_h', 0)
@@ -1663,18 +1750,14 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         # ==========================================
                         # 🚀 智能导航绕桩 (向心寻路引擎)
                         # ==========================================
-                        tx_compass = self.find_target_on_compass(game_img)
-                        if tx_compass is not None:
-                            self.last_valid_tx_compass = tx_compass
-                        target_tx = tx_compass if tx_compass is not None else getattr(self, 'last_valid_tx_compass', None)
-                        # 动态判断最短路径
-                        if target_tx is not None and target_tx > center_x:
+                        # 沿同一侧绕建筑找门，避免罗盘黄点跳动导致来回横移。
+                        if circle_right:
                             set_key('a', False)
-                            set_key('d', True)  # 门在右侧，向右走捷径
+                            set_key('d', True)
                             circle_dir_log = "[D向右]"
                         else:
                             set_key('d', False)
-                            set_key('a', True)  # 门在左侧(或偏后)，向左走捷径
+                            set_key('a', True)
                             circle_dir_log = "[A向左]"
                         if is_sprinting:
                             set_key('shift', False)
@@ -1880,7 +1963,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                                     continue
                                 push_attempts += 1
                                 time.sleep(humanize.lognormal_delay(0.4, 0.25, 0.25, 0.7))
-                                bot_state = "ITEM_PICKUP"
+                                entry = DoorEntry(time.monotonic(), pushed=True)
+                                bot_state = 'COMPASS_RUSH'
                             elif solo:
                                 if time.monotonic() >= solo.next_loot:
                                     solo.loot()
@@ -1898,61 +1982,25 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         bot_state = "COMPASS_RUSH"
 
                 elif bot_state == "ITEM_PICKUP":
-                    if doors.read(game_img) == 'push':
-                        print('推门提示仍在，等待后重新确认。')
-                        bot_state = 'COMPASS_RUSH'
-                        continue
-                    print("\n   🏃 推门提示消失，尝试进门。")
-                    set_key('w', True)
-                    rush_start = time.time()
-                    while time.time() - rush_start < 2.0:
-                        if not self.running:
-                            break
-                        if self.is_paused:
-                            set_key('w', False)
-                            time.sleep(0.1)
-                            rush_start += 0.1
-                            continue
-                        else:
-                            set_key('w', True)
-                        if self.check_interrupt(): break
-                        time.sleep(0.04)
-
-                    if not self._ground_input_allowed():
-                        continue
-                    print("\n   ✅ 突入完成！执行搜刮战术动作！")
                     stop_all()
-
-                    set_key('a', True)
-                    time.sleep(humanize.lognormal_delay(0.6, 0.3, 0.35, 1.0))
-                    set_key('a', False)
-                    self._ground_press('c')
-                    set_key('s', True)
-                    time.sleep(humanize.lognormal_delay(0.5, 0.3, 0.3, 0.85))
-                    set_key('s', False)
-                    if solo:
-                        solo.loot()
-                        if not solo.weapon:
-                            # 没枪不原地挂机，回到移动搜寻流程。
-                            bot_state = "COMPASS_RUSH"
-                            dist_history.clear()
-                        else:
-                            last_afk_move_time = time.time()
-                            bot_state = "AFK"
+                    if not self._ground_input_allowed() or cursor_visible():
                         continue
-                    self._ground_press('m')
-                    time.sleep(humanize.lognormal_delay(0.2, 0.3, 0.12, 0.38))
-                    self._ground_press('tab')
-                    time.sleep(humanize.lognormal_delay(1.0, 0.25, 0.65, 1.5))
-
-                    if self._ground_input_allowed() and hasattr(self, 'pickup_all_items_in_tab'):
-                        self.pickup_all_items_in_tab(current_window_info)
-
-                    self._ground_press('tab')
-                    time.sleep(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8))
-
+                    print('门口操作结束，检查附近物资。')
+                    if solo:
+                        # 进屋后重新检查附近列表，不受落地时的拾取冷却影响。
+                        solo.loot()
+                    else:
+                        self._ground_press('tab')
+                        if not self._wait_while_running(.85) or not self._ground_input_allowed():
+                            continue
+                        if cursor_visible():
+                            self.pickup_all_items_in_tab(current_window_info)
+                            if self._ground_input_allowed() and cursor_visible():
+                                self._ground_press('tab')
+                    # 没搜到枪也不重追黄点或把门再次打开。
                     last_afk_move_time = time.time()
-                    bot_state = "AFK"
+                    self.next_afk_action_time = 0.
+                    bot_state = 'AFK'
 
                 elif bot_state == "AFK":
                     next_afk = getattr(self, 'next_afk_action_time', 0.0)
@@ -1973,6 +2021,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
             # 循环退出后只做清理，不再切换前台、点击或重新校准。
         finally:
+            self._landing_pending = False
+            self._landing_map_open = self._landing_map_down = False
             self._cancel_observer()
             with self._input_lock:
                 stop_all()
@@ -1985,9 +2035,46 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     self._ground_keys = None
                     print('地面任务结束，移动键已释放。')
 
+    def _lobby_side_tasks(self, game_img, window_info, now):
+        """大厅里的附带流程：每日补给（到点且当天没领）→ 开局设置（模式/人称/队伍/地图）。
+
+        返回 True 表示可以继续点击开始匹配；False 表示本轮已处理完其余动作，
+        需要回到主循环重新截图（避免拿旧画面坐标继续点开始）。
+        """
+        strategy = getattr(self, 'strategy', None)
+        if strategy is None:
+            return True
+        # 1) 每日补给：每轮大厅只尝试一次；成功/失败都记下，避免循环卡死。
+        if not getattr(self, '_daily_done_this_match', False):
+            try:
+                outcome = self._daily_runner.maybe_claim()
+            except Exception as exc:
+                print(f'每日补给流程异常，已跳过：{exc}')
+                outcome = 'aborted'
+            if outcome not in ('skipped', 'aborted'):
+                print(f'每日补给：{outcome}')
+                self._daily_done_this_match = True
+                return False
+        # 2) 开局设置：每次回到大厅、点开始前执行一次。
+        if not getattr(self, '_prestart_done', False):
+            try:
+                done = self._prestart.run(window_info)
+            except Exception as exc:
+                print(f'开局设置异常，已跳过：{exc}')
+                done = False
+            if done:
+                self._prestart_done = True
+                return False
+        return True
+
     def _allow_match(self):
         # 只有回到大厅才结算一次，重复弹窗及重复识别大厅都不会多计。
-        if self.damage_gate.finish():
+        allowed = self.damage_gate.finish()
+        if getattr(self, 'stop_after_match', False):
+            print('定时停止：已回到大厅，不再开始下一局。')
+            self.request_stop()
+            return False
+        if allowed:
             return True
         print('本组 5 局均未确认正伤害。已停止匹配，请手动打出伤害后点击“复核结算”。')
         self.request_stop()
@@ -2050,15 +2137,24 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     self.is_waiting_for_jump = False
                     self.best_jump_point_coords = None
                     self.initial_target_coords = None
+                    self._daily_done_this_match = False
+                    self._prestart_done = False
+                    walker = getattr(self, '_resource_walker', None)
+                    if walker is not None:
+                        walker.reset()
+                    damage = getattr(self, '_damage_runner', None)
+                    if damage is not None:
+                        damage.reset()
                     continue
 
                 if hasattr(self, 'handle_password_input'):
                     if self.handle_password_input(game_img, window_info): continue
 
                 f_start, c_start, pos_start = self.find_image(game_img, 'start_btn')
-                f_load, _, _ = self.find_image(game_img, 'loading')
-                f_naozhong, _, _ = self.find_image(game_img, 'naozhong')
-                f_count4, c_count4, _ = self.find_image(game_img, 'count4')
+                f_load = not f_start and self.find_image(game_img, 'loading')[0]
+                f_count4, c_count4 = False, 0.
+                if not f_start and not (f_load and self._match_requested):
+                    f_count4, c_count4, _ = self.find_image(game_img, 'count4')
                 now = time.strftime("%H:%M:%S")
 
                 if not f_start and (f_count4 or (f_load and self._match_requested)):
@@ -2067,6 +2163,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if f_start:
                     if not self._allow_match():
                         break
+                    if not self._lobby_side_tasks(game_img, window_info, now):
+                        continue
                     self._match_requested = True
                     print(f"\n[{now}] 🖱️ 检测到【大厅界面】(得分:{c_start:.2f})，开始【双击】匹配")
                     # 🌟 4. 喂狗：看到开始按钮，说明游戏健康，重置看门狗寿命
@@ -2096,6 +2194,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     time.sleep(humanize.lognormal_delay(3.0, 0.12, 2.5, 3.6))
 
                 elif not self.has_marked_this_match:
+                    f_naozhong, _, _ = self.find_image(game_img, 'naozhong')
                     if not f_naozhong:
                         print(f"[{now}] 🗺️ 正在试探：按 M 键打开地图... (等待 naozhong.png)    ", end="\r", flush=True)
                         self._human_key_hold('m', humanize.hold_time(0.07, 0.11, 0.2))

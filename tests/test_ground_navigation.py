@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from core.ground import DoorPrompt, LocalRoute, detour_side
+from core.ground import DoorEntry, DoorPrompt, LocalRoute, detour_side
 from main import DashboardApp
 
 
@@ -36,6 +36,40 @@ class DoorTests(unittest.TestCase):
         frame[:, :555] = 0
         self.assertIsNone(self.detector.read(frame))
         self.assertIsNone(DoorPrompt(None, self.push, self.close).read(frame))
+
+
+    def test_close_text_over_bright_ground(self):
+        frame = self.scene(self.close)
+        roi = frame[310:310+len(self.close), 559:559+self.close.shape[1]]
+        right = roi[:, 40:]
+        right[right < 128] = 155
+        self.assertEqual(self.detector.read(frame), 'close')
+
+
+class DoorEntryTests(unittest.TestCase):
+    def test_open_door_on_approach_walk_then_seek_and_close(self):
+        entry = DoorEntry(0, approaching=True)
+        self.assertEqual(entry.update('close', .1), 'walk')
+        self.assertEqual(entry.update(None, 1.), 'wait')
+        self.assertEqual(entry.update(None, 1.3), 'turn')
+        self.assertEqual(entry.update('close', 1.6), 'wait')
+        self.assertEqual(entry.update('close', 1.7), 'close')
+        self.assertEqual(entry.update('push', 2.), 'closed')
+
+    def test_seek_timeout_no_blind_f(self):
+        entry = DoorEntry(0, pushed=True)
+        actions = [entry.update(None, i*.1) for i in range(40)]
+        self.assertNotIn('close', actions)
+        self.assertLessEqual(actions.count('turn'), 4)
+        self.assertEqual(actions[-1], 'loot')
+
+    def test_stuck_push_and_close_retries_are_bounded(self):
+        entry = DoorEntry(0, pushed=True)
+        self.assertEqual(entry.update('push', .1), 'wait')
+        self.assertEqual(entry.update('push', 1.), 'retry')
+        entry = DoorEntry(0)
+        actions = [entry.update('close', t) for t in (.1, .3, 1.1, 1.2, 2.2)]
+        self.assertEqual(actions, ['close', 'wait', 'wait', 'close', 'loot'])
 
 
 class LocalRouteTests(unittest.TestCase):
@@ -83,8 +117,11 @@ class HotkeyTests(unittest.TestCase):
         app.root.focus_displayof.return_value = None
         app.test_btn = Mock()
         app.test_btn.cget.return_value = 'normal'
-        app.started_at = app.closing = app.stopping = app._f8_down = False
-        app._keybinds_window = None
+        app.auto_btn = Mock()
+        app.auto_btn.cget.return_value = 'normal'
+        app.controller = None
+        app.started_at = app.closing = app.stopping = app._f8_down = app._f10_down = False
+        app._keybinds_window = app._plan_window = None
         app.start_test, app.stop_run, app._append_log = Mock(), Mock(), Mock()
         self.user = self.enterContext(patch('main.ctypes.windll.user32'))
         self.user.FindWindowW.return_value = self.user.GetForegroundWindow.return_value = 11
@@ -111,6 +148,23 @@ class HotkeyTests(unittest.TestCase):
         self.user.GetForegroundWindow.return_value = 12
         self.app._poll_f8()
         self.app.start_test.assert_not_called()
+
+    def test_f10_starts_auto_once_and_only_stops_an_auto_run(self):
+        app = self.app
+        app.controller = Mock(keybinds={}, running=True)
+        app.start_auto = Mock()
+        app.auto_btn.cget.return_value = 'normal'
+        self.app._poll_f10()
+        app.start_auto.assert_called_once()
+        app.started_at = 10
+        self.app._poll_f10()
+        app.stop_run.assert_not_called()
+        self.user.GetAsyncKeyState.return_value = 0
+        self.app._poll_f10()
+        self.user.GetAsyncKeyState.return_value = 0x8000
+        app._auto_running = True
+        self.app._poll_f10()
+        app.stop_run.assert_called_once()
 
     def test_button_launches_without_second_hotkey(self):
         app = self.app

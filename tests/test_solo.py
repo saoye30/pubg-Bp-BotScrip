@@ -30,6 +30,15 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(inv.equipped, ('2', 'AKM'))
         self.assertEqual(inv.next_item(), Item('7.62', 154, 320))
 
+    def test_medical_supplies_only_from_nearby_and_after_weapon(self):
+        rows = [('附近', 75, 55, 40, 20), ('绷带×5', 120, 150, 64, 20),
+                ('能量饮料', 440, 180, 85, 20), ('医疗箱配件', 110, 210, 100, 20)]
+        inv = parse_inventory(rows, [])
+        self.assertEqual(inv.nearby, (Item('绷带', 152, 160),))
+        self.assertEqual(inv.next_item(), inv.nearby[0])
+        rows.append(('AKM', 110, 255, 50, 20))
+        self.assertEqual(parse_inventory(rows, []).next_item().name, 'AKM')
+
     def test_conflicting_slot_or_wrong_ammo(self):
         rows = [('VICINITY', 50, 60, 120, 20), ('SCAR-L', 1320, 135, 80, 20),
                 ('9mm', 100, 200, 64, 20)]
@@ -165,6 +174,16 @@ class SoloTests(unittest.TestCase):
         self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
                          [win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP]*2)
         self.assertGreater(self.play.next_fire, self.clock.return_value)
+
+    def test_loot_supplies_without_weapon_and_stop_on_unchanged_row(self):
+        self.setup_inventory()
+        meds = Inventory(None, (Item('急救包', 150, 160),))
+        drink = Inventory(None, (Item('能量饮料', 150, 200),))
+        with patch('logic.solo.read_inventory', side_effect=[meds, drink, drink]):
+            self.play.loot()
+        self.assertEqual(self.bot.human_move_cursor.call_count, 2)
+        self.assertIsNone(self.play.weapon)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
 
     def test_changed_row_no_right_click_or_false_weapon(self):
         frame, info = self.setup_inventory()

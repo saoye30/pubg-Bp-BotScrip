@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1, local WinRT OCR. PNG on stdin; word boxes as UTF-8 JSON on stdout.
+# Windows PowerShell 5.1, local WinRT OCR. Int32 LE length + PNG on stdin; one UTF-8 JSON line per reply.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -14,15 +14,11 @@ $ocr = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRunt
 $lang = $ocr::AvailableRecognizerLanguages | Where-Object LanguageTag -like 'zh-Hans*' | Select-Object -First 1
 if (-not $lang) { throw 'Missing zh-Hans OCR language pack' }
 $engine = $ocr::TryCreateFromLanguage($lang)
-$stream = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]::new()
-$writer = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForWrite($stream)
-[Console]::OpenStandardInput().CopyTo($writer)
-$writer.Flush()
-$stream.Seek(0)
+$english = $ocr::AvailableRecognizerLanguages | Where-Object LanguageTag -like 'en-*' | Select-Object -First 1
+$enEngine = if ($english) { $ocr::TryCreateFromLanguage($english) }
 $decoderType = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$decoder = Await ($decoderType::CreateAsync($stream)) $decoderType
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime])
-function ReadWords($recognizer) {
+$bitmapType = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+function ReadWords($recognizer, $bitmap) {
     $result = Await ($recognizer.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime])
     $script:angle = [double]$result.TextAngle
     foreach ($line in $result.Lines) {
@@ -32,11 +28,33 @@ function ReadWords($recognizer) {
         }
     }
 }
-$zh = @(ReadWords $engine)
-$zhAngle = $angle
-$en = @()
-$english = $ocr::AvailableRecognizerLanguages | Where-Object LanguageTag -like 'en-*' | Select-Object -First 1
-if ($english) {
-    $en = @(ReadWords ($ocr::TryCreateFromLanguage($english)))
+function ReadFrame([byte[]]$png) {
+    $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream([IO.MemoryStream]::new($png))
+    $bitmap = $null
+    try {
+        $decoder = Await ($decoderType::CreateAsync($stream)) $decoderType
+        $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) $bitmapType
+        $zh = @(ReadWords $engine $bitmap)
+        $zhAngle = $angle
+        $en = @()
+        $enAngle = 0
+        if ($enEngine) {
+            $en = @(ReadWords $enEngine $bitmap)
+            $enAngle = $angle
+        }
+        ConvertTo-Json -InputObject @{zh=$zh; en=$en; zhAngle=$zhAngle; enAngle=$enAngle} -Compress -Depth 4
+    } finally {
+        if ($bitmap) { $bitmap.Dispose() }
+        $stream.Dispose()
+    }
 }
-ConvertTo-Json -InputObject @{zh=$zh; en=$en; zhAngle=$zhAngle; enAngle=$angle} -Compress -Depth 4
+
+$reader = [IO.BinaryReader]::new([Console]::OpenStandardInput())
+while ($true) {
+    try { $size = $reader.ReadInt32() } catch [IO.EndOfStreamException] { break }
+    if ($size -le 0 -or $size -gt 64MB) { throw 'Invalid PNG length' }
+    $png = $reader.ReadBytes($size)
+    if ($png.Length -ne $size) { break }
+    [Console]::WriteLine((ReadFrame $png))
+    $png = $null
+}

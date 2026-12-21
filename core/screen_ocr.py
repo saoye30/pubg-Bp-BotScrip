@@ -1,10 +1,59 @@
 """本机 WinRT OCR，返回中文和英文引擎的文字框。"""
+import atexit
 import json
 from pathlib import Path
 import subprocess
+import threading
 import unicodedata
 
 import cv2
+
+
+class _OcrWorker:
+    """同一任务内复用 WinRT 引擎；一问一答，不跨帧缓存识别结果。"""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._process = None
+
+    def _discard(self):
+        proc, self._process = self._process, None
+        if proc is not None:
+            with proc:
+                proc.kill()
+
+    def close(self):
+        with self._lock:
+            self._discard()
+
+    def read(self, png):
+        with self._lock:
+            if self._process is None or self._process.poll() is not None:
+                self._discard()
+                script = Path(__file__).with_name('damage_ocr.ps1').read_text(encoding='utf-8-sig')
+                self._process = subprocess.Popen(
+                    ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            proc = self._process
+            # 覆盖管道写入和读取。超时直接销毁该进程，迟到的响应不能用于下一帧。
+            timeout = threading.Timer(8, proc.kill)
+            timeout.daemon = True
+            timeout.start()
+            try:
+                proc.stdin.write(len(png).to_bytes(4, 'little'))
+                proc.stdin.write(png)
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+            except (OSError, ValueError):
+                self._discard()
+                raise
+            finally:
+                timeout.cancel()
+
+
+_worker = _OcrWorker()
+close_ocr = _worker.close
+atexit.register(close_ocr)
 
 
 def chunks_for(words):
@@ -53,11 +102,7 @@ def read_words(frame, *, restore=False):
         ok, png = cv2.imencode('.png', frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             return None
-        script = Path(__file__).with_name('damage_ocr.ps1').read_text(encoding='utf-8-sig')
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                                input=png.tobytes(), capture_output=True, timeout=8, check=True,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-        words = json.loads(result.stdout)
+        words = _worker.read(png)
         if restore:
             return tuple(_restore_positions(words[k], words[k+'Angle'], frame) for k in ('zh', 'en'))
         return words['zh'], words['en']

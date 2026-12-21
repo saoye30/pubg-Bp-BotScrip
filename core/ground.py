@@ -10,6 +10,11 @@ def _match(region, template):
     return cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))[1]
 
 
+def _letter_edges(gray):
+    # 去掉门板、室外亮地面等低频背景，保留白色描边文字。
+    return cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 2.))
+
+
 class DoorPrompt:
     """按亮色按键字形的实际尺寸寻找右侧的完整动词，不能把「关闭门」当作推门。"""
     def __init__(self, key, push, close):
@@ -34,17 +39,74 @@ class DoorPrompt:
             if _match(key_roi, key) < .68:
                 continue
             text = gray[max(0, y-bh):y+2*bh, x+2*bw:x+19*bw]
+            letters = _letter_edges(text)
             for label, template in (('close', self.close), ('push', self.push)):
                 if template is None:
                     continue
                 # 部分界面只放大键帽，不同步放大动词。
-                if _match(text, template) >= .80:
+                if _match(letters, _letter_edges(template)) >= .80:
                     return label
                 for scale in (1., 1.08, .92, .84, 1.16):
                     size = (round(template.shape[1]*bw/6*scale), round(template.shape[0]*bh/12))
-                    if _match(text, cv2.resize(template, size)) >= .77:
+                    if _match(letters, _letter_edges(cv2.resize(template, size))) >= .77:
                         return label
         return None
+
+
+class DoorEntry:
+    """逐帧处理门口动作，不凭一次 F 推断人物在室内或门已关闭。"""
+    def __init__(self, now, *, pushed=False, approaching=False):
+        self.phase = 'opening' if pushed else 'confirm_open'
+        self.approaching = approaching
+        self.deadline = now + .9
+        self.confirmations = self.turns = self.attempts = 0
+        self.next_turn = now
+
+    def update(self, prompt, now):
+        if self.phase == 'confirm_open':
+            if prompt != 'close' or now > self.deadline:
+                return 'cancel'
+            if not self.approaching:
+                # 启动时已经站在敞开的门旁，不要再往门外走。
+                self.phase = 'seek'
+                self.confirmations = 1
+        if self.phase == 'opening' and prompt == 'push':
+            return 'retry' if now >= self.deadline else 'wait'
+        if self.phase in ('opening', 'confirm_open'):
+            self.phase, self.deadline = 'cross', now + .85
+        if self.phase == 'cross':
+            if prompt == 'push':
+                return 'retry'
+            if now < self.deadline:
+                return 'walk'
+            self.phase, self.deadline = 'seek', now + 2.6
+            self.next_turn = now + .15
+        if self.phase == 'closing':
+            if prompt == 'push':
+                return 'closed'
+            if now < self.deadline:
+                return 'wait'
+            if prompt != 'close' or self.attempts >= 2:
+                return 'loot'
+            self.phase, self.deadline = 'seek', now + .6
+        if now >= self.deadline:
+            return 'loot'
+        if prompt == 'close':
+            self.confirmations += 1
+            if self.confirmations >= 2:
+                self.attempts += 1
+                self.confirmations = 0
+                self.phase, self.deadline = 'closing', now + .85
+                return 'close'
+            return 'wait'
+        self.confirmations = 0
+        if prompt == 'push':
+            return 'closed'
+        if self.turns < 4 and now >= self.next_turn:
+            self.turns += 1
+            self.next_turn = now + .42
+            return 'turn'
+        return 'wait'
 
 
 def detour_side(gray):

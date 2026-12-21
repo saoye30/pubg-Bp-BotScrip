@@ -14,6 +14,22 @@ class Config:
     )
     KEYBINDS_PATH = os.getenv("PUBG_BOT_KEYBINDS", str(ROOT_DIR / "keybinds.json"))
 
+    # 打伤害模型（原版 v26.onnx：YOLO26s，2 类 head/body，输入 320×320）。
+    # 仓库不提交该模型（体积大、来自本地解包资源）；默认先在 models/ 找，
+    # 找不到再到本地 _unpacked 客户端资源里找，最后才用环境变量显式指定的路径。
+    def _find_damage_model(root: "Path", override: str | None) -> str:
+        if override:
+            return override
+        direct = root / "models" / "v26.onnx"
+        if direct.is_file():
+            return str(direct)
+        for candidate in root.glob("*/_unpacked/client_files/models/v26.onnx"):
+            return str(candidate)
+        return str(direct)
+
+    DAMAGE_MODEL_PATH = _find_damage_model(
+        ROOT_DIR, os.getenv("PUBG_BOT_DAMAGE_MODEL_PATH"))
+
     # --- 镜头与识别 ---
     CAMERA_STEP_MS = 6         # 分步间隔，单位毫秒
     CAMERA_DURATION_SCALE = 1.0  # 越大转向越缓；不影响俯冲、回正和掉头的固定时长
@@ -30,17 +46,8 @@ class Config:
     MAP_SIZE = 1050
     JUMP_DISTANCE_THRESHOLD = 150
     SECONDARY_PASSWORD = ""  # 例如"你的二级密码"
-    # --- 精确跳伞点位 ---
-    TARGET_POINTS = [
-        {"id": 1, "x": 544, "y": 577, "name": "精确厕所_1"},
-        {"id": 2, "x": 529, "y": 211, "name": "精确厕所_2"},
-        {"id": 3, "x": 645, "y": 465, "name": "精确厕所_3"},
-        {"id": 4, "x": 596, "y": 508, "name": "精确厕所_4"},
-        {"id": 5, "x": 662, "y": 412, "name": "精确厕所_5"},
-        {"id": 6, "x": 312, "y": 626, "name": "精确厕所_6"},
-        {"id": 8, "x": 305, "y": 163, "name": "精确厕所_8"},
-        {"id": 9, "x": 339, "y": 161, "name": "精确厕所_9"},
-    ]
+    # --- BP 跳伞点位由本地模板动态载入；不再内置旧地图坐标 ---
+    TARGET_POINTS = []
 
     # --- 视觉模板匹配阈值 ---
     THRESHOLDS = {

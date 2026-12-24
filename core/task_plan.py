@@ -20,21 +20,9 @@ MAP_SIZE = 1080
 OFFSET_X = (1920 - MAP_SIZE) // 2
 PLAN_PATH = Config.ROOT_DIR / 'task_plan.json'
 
-def discover_reference(root=Config.ROOT_DIR):
-    """Find the local unpacked data by its neutral marker files, not its product name."""
-    root = Path(root)
-    candidates = [root / '_unpacked']
-    try:
-        candidates.extend(child / '_unpacked' for child in root.iterdir() if child.is_dir())
-    except OSError:
-        return root / '_unpacked'
-    for candidate in candidates:
-        if (candidate / 'launcher_extracted' / 'dianwei.json').is_file():
-            return candidate
-    return root / '_unpacked'
-
-REFERENCE = discover_reference()
-EXTRA_LIBRARY = Config.ROOT_DIR / '战斗鸡-复刻版' / 'client' / 'points_library.json'
+# Local map data only. Never search adjacent applications for point libraries.
+REFERENCE = Config.ROOT_DIR / 'data'
+EXTRA_LIBRARY = REFERENCE / 'points_library.json'
 
 
 def _read(path):
@@ -82,7 +70,7 @@ def validate_reference(rows):
     actual = {(name, kind): sum(p['map'] == name and p['point_type'] == kind for p in points)
               for name, kinds in MAP_COUNTS.items() for kind in kinds}
     if actual != expected or set((p['map'], p['point_type']) for p in points) != set(expected):
-        raise ValueError('参考地图或 点位数量与点库不符')
+        raise ValueError('参考地图或点位数量与点库不符')
     return points
 
 
@@ -173,7 +161,7 @@ class TaskPlan:
 
 
 def _read_library(root):
-    library = _read(root / 'launcher_extracted' / 'dianwei.json')
+    library = _read(root / 'points.json')
     points = validate_reference(library['points'])
     if library.get('count', len(points)) != len(points):
         raise ValueError('点位数量不符')

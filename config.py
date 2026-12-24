@@ -14,21 +14,8 @@ class Config:
     )
     KEYBINDS_PATH = os.getenv("PUBG_BOT_KEYBINDS", str(ROOT_DIR / "keybinds.json"))
 
-    # 打伤害模型（原版 v26.onnx：YOLO26s，2 类 head/body，输入 320×320）。
-    # 仓库不提交该模型（体积大、来自本地解包资源）；默认先在 models/ 找，
-    # 找不到再到本地 _unpacked 客户端资源里找，最后才用环境变量显式指定的路径。
-    def _find_damage_model(root: "Path", override: str | None) -> str:
-        if override:
-            return override
-        direct = root / "models" / "v26.onnx"
-        if direct.is_file():
-            return str(direct)
-        for candidate in root.glob("*/_unpacked/client_files/models/v26.onnx"):
-            return str(candidate)
-        return str(direct)
-
-    DAMAGE_MODEL_PATH = _find_damage_model(
-        ROOT_DIR, os.getenv("PUBG_BOT_DAMAGE_MODEL_PATH"))
+    # 可选模型仅从本项目或显式指定的路径加载，不扫描其他应用目录。
+    DAMAGE_MODEL_PATH = os.getenv('PUBG_BOT_DAMAGE_MODEL_PATH') or str(ROOT_DIR / 'models' / 'v26.onnx')
 
     # --- 镜头与识别 ---
     CAMERA_STEP_MS = 6         # 分步间隔，单位毫秒

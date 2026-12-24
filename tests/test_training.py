@@ -220,7 +220,10 @@ class TrainingTests(unittest.TestCase):
         frames = (self.lobby(), self.spawner(True), self.spawner(True, True, 1), ground, ground,
                   self.blank, ground, island, island, island, marked, marked, ground)
         bot.capture_game_screen.side_effect = [(f, info) for f in frames]
-        app.start_test()
+        with patch('main.AutoGameSession') as factory:
+            app.start_test()
+            factory.return_value.begin.assert_called_once_with()
+            factory.return_value.finish.assert_called_once_with()
         self.assertEqual(bot._click_training_item.call_args.args[0][0], 'm416')
         self.assertEqual(bot.human_key_tap.call_args_list, [call('esc'), call('m'), call('delete'), call('m')])
         bot.human_click.assert_called_once_with(move=False, button='right')

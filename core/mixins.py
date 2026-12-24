@@ -443,6 +443,9 @@ class ActionMixin:
         else:
             try:
                 os.startfile('steam://rungameid/578080')
+                session = getattr(self, 'game_session', None)
+                if session is not None:
+                    session.launched = True
             except OSError as exc:
                 print(f'无法调用 Steam 启动 PUBG，请检查 Steam 客户端和协议关联：{exc}')
                 return False
@@ -456,7 +459,7 @@ class ActionMixin:
             # 尝试把游戏拉到前台，如果成功说明窗口已经创建出来了
             if self.bring_pubg_to_front():
                 session = getattr(self, 'game_session', None)
-                if session is not None and not window_only:
+                if session is not None:
                     session.attach(self.pubg_hwnd)
                 # 靶场和已有游戏由各自的主循环检查弹窗，不在此处猜测界面。
                 if running or window_only:

@@ -1,11 +1,76 @@
 """Read-only diagnostics and guarded edits for PUBG GameUserSettings.ini."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from datetime import datetime
 import os
 from pathlib import Path
 import re
 import tempfile
+
+
+FIXED_FPS = 60
+FIXED_DESCRIPTION = f'简体中文 · 色盲模式关闭 · 大厅和游戏内上限 {FIXED_FPS} FPS'
+_FIXED = {
+    'CultureName': 'zh-CN',
+    'ColorBlindType': '0',
+    'LobbyFrameRateLimitType': f'Fixed_{FIXED_FPS}',
+    'InGameFrameRateLimitType': 'Customizable',
+    'InGameCustomFrameRateLimit': f'{FIXED_FPS}.000000',
+    'FrameRateLimit': f'{FIXED_FPS}.000000',
+    'bUseInGameSmoothedFrameRate': 'False',
+}
+_GAME_SECTION = '/script/tslgame.tslgameusersettings'
+
+
+def fixed_config(original: bytes) -> bytes:
+    """Patch only the PUBG user section; preserve BOM, unrelated bytes and line endings."""
+    text = original.decode('utf-8-sig')
+    if '\x00' in text:
+        raise ValueError('不支持此配置编码，未修改文件。')
+    lines = text.splitlines(keepends=True)
+    headers = [(i, m[1].casefold()) for i, line in enumerate(lines)
+               if (m := re.match(r'^\s*\[([^\]]+)\]', line))]
+    starts = [i for i, name in headers if name == _GAME_SECTION]
+    if len(starts) != 1:
+        raise ValueError('PUBG 配置区段缺失或重复，未修改文件。')
+    start = starts[0]
+    end = next((i for i, _ in headers if i > start), len(lines))
+    newline = '\r\n' if '\r\n' in text else '\n'
+    keys = {key.casefold(): key for key in _FIXED}
+    seen = set()
+    for i in range(start + 1, end):
+        match = re.fullmatch(r'([ \t]*([\w]+)[ \t]*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?', lines[i])
+        if not match or not (key := keys.get(match[2].casefold())):
+            continue
+        seen.add(key)
+        value = match[3]
+        expected = _FIXED[key]
+        if value.casefold() == expected.casefold():
+            continue
+        if key in ('FrameRateLimit', 'InGameCustomFrameRateLimit') and re.fullmatch(
+                rf'{FIXED_FPS}(?:\.0+)?', value):
+            continue
+        lines[i] = match[1] + expected + match[4] + (match[5] or '')
+    missing = [f'{k}={v}{newline}' for k, v in _FIXED.items() if k not in seen]
+    if missing:
+        if not lines[end - 1].endswith('\n'):
+            lines[end - 1] += newline
+        lines[end:end] = missing
+    encoding = 'utf-8-sig' if original.startswith(b'\xef\xbb\xbf') else 'utf-8'
+    return ''.join(lines).encode(encoding)
+
+
+def _stage_bytes(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pubg-afk-')
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return Path(name)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 def candidate_paths(local_app_data: str | Path | None = None) -> tuple[Path, ...]:
@@ -35,7 +100,7 @@ def game_running() -> bool:
 
 def read_values(path: str | Path) -> dict[str, str]:
     text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
-    wanted = ('InGameCustomFrameRateLimit', 'ScreenScale', 'ResolutionSizeX', 'ResolutionSizeY', 'FullscreenMode')
+    wanted = (*_FIXED, 'ScreenScale', 'ResolutionSizeX', 'ResolutionSizeY', 'FullscreenMode')
     values = {}
     for key in wanted:
         found = re.findall(rf'(?m)^\s*{re.escape(key)}\s*=\s*([^\r\n;]+)', text)
@@ -62,6 +127,9 @@ def apply_settings(path: str | Path, *, fps: int | None = None, scale: int | Non
     target = Path(path)
     if running if running is not None else game_running():
         raise RuntimeError('PUBG 正在运行；请完全退出游戏后再应用配置。')
+    backup_path = target.with_suffix('.ini.afk-backup')
+    if backup_path.exists() or backup_path.is_symlink():
+        raise RuntimeError('存在未恢复的任务备份，请先恢复再修改。')
     if fps is not None and (type(fps) is not int or not 30 <= fps <= 360):
         raise ValueError('游戏帧数必须为 30 至 360 的整数。')
     if scale is not None and (type(scale) is not int or not 50 <= scale <= 200):
@@ -99,48 +167,91 @@ def apply_settings(path: str | Path, *, fps: int | None = None, scale: int | Non
 
 
 class AutoGameSession:
-    """一次 F10 对应一份原始 INI。只请求关闭本次绑定的游戏进程。"""
+    """F10 / F8 任务会话。仅关闭经窗口和进程双重核实的游戏。"""
     def __init__(self, path=None):
         self.path = locate_settings(path)
         self.process = None
         self.backup = None
+        self.owns_backup = False
+        self.already_running = False
+        self.launched = False
+
+    def _checked_path(self):
+        path = self.path
+        if path is None or path.name.casefold() != 'gameusersettings.ini' or path.is_symlink():
+            raise FileNotFoundError('请选择有效的 PUBG GameUserSettings.ini，未启动任务。')
+        return path
 
     def begin(self):
-        if self.path is None:
-            raise FileNotFoundError('未找到 PUBG GameUserSettings.ini，无法备份，未开始挂机。')
-        path = self.path
-        self.backup = path.with_suffix('.ini.afk-backup')
-        if self.backup.exists():
-            raise RuntimeError(f'存在未恢复的挂机备份，请退出 PUBG 并核对后恢复，不覆盖：{self.backup}')
-        self.original = path.read_bytes()
-        values = read_values(path)
-        if not self.original or not values or path.read_bytes() != self.original:
-            raise RuntimeError('PUBG 配置为空、不可识别或正在变化，未开始挂机。')
-        # 先完整写入同目录的临时文件，再独占发布，绝不覆盖另一任务的备份。
-        fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pubg-afk-')
+        path = self._checked_path()
+        backup = path.with_suffix('.ini.afk-backup')
+        if backup.exists() or backup.is_symlink():
+            raise RuntimeError(f'存在未恢复的任务备份，请完全退出 PUBG 后在设置中恢复或归档：{backup}')
+        original = path.read_bytes()
+        prepared = fixed_config(original)
+        if not read_values(path) or path.read_bytes() != original:
+            raise RuntimeError('配置不可识别或正在变化，未启动任务。')
+        self.already_running = game_running()
+        if self.already_running and prepared != original:
+            raise RuntimeError('请先完全退出 PUBG 再启动任务，运行中的游戏无法加载固定配置。')
+        # If the game was already configured, there is no temporary change to undo.
+        if self.already_running:
+            print(f'PUBG 已运行，磁盘配置符合要求，未写入：{FIXED_DESCRIPTION}。')
+            return
+        self.original, self.prepared, self.backup = original, prepared, backup
+        staged = _stage_bytes(path, original)
         try:
-            with os.fdopen(fd, 'wb') as file:
-                file.write(self.original)
-                file.flush()
-                os.fsync(file.fileno())
-            os.link(name, self.backup)
+            os.link(staged, backup)  # Exclusive publication: never overwrite another session.
+            self.owns_backup = True
         finally:
-            Path(name).unlink(missing_ok=True)
-        print('挂机准备：已备份当前配置，分辨率 {}×{}，窗口模式 {}，渲染比例 {}，帧率上限 {}。'.format(
-            *(values.get(k, '未知') for k in ('ResolutionSizeX', 'ResolutionSizeY', 'FullscreenMode',
-                                               'ScreenScale', 'InGameCustomFrameRateLimit'))))
-        print(f'挂机备份：{self.backup}。任务结束将请求关闭本次 PUBG，进程退出后恢复。')
+            staged.unlink(missing_ok=True)
+        try:
+            if backup.read_bytes() != original:
+                raise RuntimeError('备份校验失败。')
+            temporary = _stage_bytes(path, prepared)
+            try:
+                if game_running() or path.read_bytes() != original:
+                    raise RuntimeError('游戏已启动或配置被其他程序修改，未覆盖设置。')
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            if path.read_bytes() != prepared:
+                raise RuntimeError('临时配置校验失败。')
+            print(f'已备份配置至 {backup}，本次使用：{FIXED_DESCRIPTION}。')
+        except BaseException:
+            # A failed begin has no caller-side finish. Never replace a concurrent edit.
+            if backup.read_bytes() == original:
+                current = path.read_bytes()
+                if current == original:
+                    backup.unlink()
+                    self.owns_backup = False
+                elif current == prepared and not game_running():
+                    os.replace(backup, path)
+                    self.owns_backup = False
+            raise
 
     def restore_pending(self):
         """手动恢复上次超时留下的备份，不能用于写入运行中的游戏。"""
-        if self.path is None:
-            raise FileNotFoundError('未找到 PUBG 配置。')
-        backup = self.path.with_suffix('.ini.afk-backup')
+        backup = self._checked_path().with_suffix('.ini.afk-backup')
         if not backup.is_file() or backup.is_symlink() or not read_values(backup):
-            raise ValueError('未找到可用的挂机备份。')
+            raise ValueError('未找到可用的任务备份。')
+        fixed_config(backup.read_bytes())  # Validate the original section without changing its bytes.
         if game_running():
-            raise RuntimeError('请先完全退出 PUBG，再恢复挂机备份。')
+            raise RuntimeError('请先完全退出 PUBG，再恢复任务备份。')
         os.replace(backup, self.path)
+
+    def archive_pending(self):
+        """Explicitly keep current settings and retain the old backup under a unique name."""
+        backup = self._checked_path().with_suffix('.ini.afk-backup')
+        if not backup.is_file() or backup.is_symlink():
+            raise FileNotFoundError('未找到任务备份。')
+        if self.owns_backup or game_running():
+            raise RuntimeError('请先停止任务并完全退出 PUBG，再归档任务备份。')
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        archive = backup.with_name(f'{backup.stem}.{stamp}.afk-backup')
+        os.link(backup, archive)
+        backup.unlink()
+        return archive
 
     def attach(self, hwnd):
         import psutil
@@ -148,7 +259,7 @@ class AutoGameSession:
         pid = win32process.GetWindowThreadProcessId(hwnd)[1]
         proc = psutil.Process(pid)
         if proc.name().casefold() != 'tslgame.exe' or (self.process is not None and proc != self.process):
-            raise RuntimeError('当前游戏进程与挂机会话不一致，已停止。')
+            raise RuntimeError('当前游戏进程与任务会话不一致，已停止。')
         self.process = proc
         self.hwnd = hwnd
 
@@ -163,7 +274,7 @@ class AutoGameSession:
         if (not win32gui.IsWindow(self.hwnd) or win32process.GetWindowThreadProcessId(self.hwnd)[1] != proc.pid
                 or proc.name().casefold() != 'tslgame.exe' or not proc.is_running()):
             raise RuntimeError('无法确认原游戏窗口，未关闭其他窗口。')
-        print('挂机结束：已请求正常关闭 PUBG，等待进程退出（最多 30 秒）。')
+        print('任务结束：已请求正常关闭 PUBG，等待进程退出（最多 30 秒）。')
         win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
         try:
             proc.wait(timeout=30)
@@ -171,19 +282,21 @@ class AutoGameSession:
             raise RuntimeError('PUBG 尚未退出，请确认游戏退出提示。') from exc
 
     def finish(self):
+        if not self.owns_backup:
+            return
         try:
-            if self.process is None:
-                # 未接管游戏就取消启动，不关闭或改写其它会话。
-                if self.path.read_bytes() == self.original == self.backup.read_bytes():
-                    self.backup.unlink()
-                    return
-                raise RuntimeError('未接管游戏，配置已变化。')
-            self._close_game()
-            if self.backup.read_bytes() != self.original:
-                raise RuntimeError('挂机备份内容已变化，拒绝还原。')
+            if self.launched and self.process is not None:
+                self._close_game()
             if game_running():
                 raise RuntimeError('仍有 PUBG 进程，禁止覆盖运行中的设置。')
+            if self.path.is_symlink():
+                raise RuntimeError('配置路径已变更，拒绝还原。')
+            if self.backup.is_symlink() or self.backup.read_bytes() != self.original:
+                raise RuntimeError('任务备份内容已变化，拒绝还原。')
+            if (not self.launched or self.process is None) and self.path.exists() and self.path.read_bytes() not in (self.prepared, self.original):
+                raise RuntimeError('未接管游戏，配置被其他程序修改。')
             os.replace(self.backup, self.path)
-            print('挂机结束：已恢复启动前的 PUBG 设置。')
+            self.owns_backup = False
+            print('任务结束：已恢复启动前的 PUBG 设置。')
         except Exception as exc:
             raise RuntimeError(f'{exc} 未恢复配置，备份保留在：{self.backup}') from exc

@@ -11,7 +11,7 @@ from logic.bot import PUBGSmartMarkerV9
 
 from core.task_plan import (EXTRA_LIBRARY, merge_landmarks, MAP_CODES, MAP_NAMES, MAP_SIZE, OFFSET_X, REFERENCE,
                             TaskPlan, apply_profile, clean_points, load_plan, preview,
-                            discover_reference, profiles, read_points, save_plan)
+                            profiles, read_points, save_plan)
 
 
 class LandmarkTests(unittest.TestCase):
@@ -69,8 +69,8 @@ class IndependentPlanTests(unittest.TestCase):
             self.assertFalse(root.mock_calls)
 
 
-@unittest.skipUnless((REFERENCE/'launcher_extracted'/'dianwei.json').is_file(),
-                     'optional _unpacked reference files are not present')
+@unittest.skipUnless((REFERENCE/'points.json').is_file(),
+                     'optional local map files are not present')
 class BundledMapTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -88,13 +88,9 @@ class BundledMapTests(unittest.TestCase):
         self.assertEqual(sum(p['kind'] == 'house' for p in groups['萨诺 · BP']), 2)
         self.assertEqual(clean_points(points), points)
 
-    def test_reference_discovery_uses_neutral_resource_markers(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            data = root/'local-assets'/'_unpacked'
-            (data/'launcher_extracted').mkdir(parents=True)
-            (data/'launcher_extracted'/'dianwei.json').write_text('{}', encoding='utf-8')
-            self.assertEqual(discover_reference(root), data)
+    def test_point_library_does_not_depend_on_other_apps(self):
+        self.assertEqual(REFERENCE, Path(__file__).resolve().parents[1] / 'data')
+        self.assertEqual(EXTRA_LIBRARY, REFERENCE / 'points_library.json')
 
     def test_all_six_prefixes_and_point_counts_match_reference(self):
         self.assertEqual(MAP_NAMES, {'alg': '艾伦格', 'mlm': '米拉玛', 'rd': '荣都',

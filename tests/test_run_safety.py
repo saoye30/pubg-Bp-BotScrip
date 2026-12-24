@@ -37,6 +37,24 @@ class RunSafetyTests(unittest.TestCase):
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
         self.up = self.enterContext(patch('logic.bot.pydirectinput.keyUp', return_value=True))
 
+    def test_only_successful_steam_request_marks_session_as_launched(self):
+        bot = self.bot
+        bot.game_session = Mock(launched=False)
+        bot._wait_while_running = Mock(return_value=True)
+        bot.bring_pubg_to_front.return_value = True
+        self.processes.return_value = [Mock(info={'name': 'TslGame.exe'})]
+        self.assertTrue(bot._launch_or_wait_for_pubg(window_only=True))
+        self.launch.assert_not_called()
+        self.assertFalse(bot.game_session.launched)
+        self.processes.return_value = []
+        self.launch.side_effect = OSError('Steam unavailable')
+        self.assertFalse(bot._launch_or_wait_for_pubg(window_only=True))
+        self.assertFalse(bot.game_session.launched)
+        self.launch.side_effect = None
+        self.assertTrue(bot._launch_or_wait_for_pubg(window_only=True))
+        self.assertTrue(bot.game_session.launched)
+        bot.game_session.attach.assert_called_with(bot.pubg_hwnd)
+
     def test_end_key_does_not_interrupt_task(self):
         bot = self.bot
         del bot.check_interrupt

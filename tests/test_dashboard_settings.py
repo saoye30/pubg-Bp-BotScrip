@@ -61,6 +61,7 @@ class DashboardSettingsTests(unittest.TestCase):
             write.assert_not_called()
         labels = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Label)]
         self.assertTrue(any('分辨率自动跟随' in label for label in labels))
+        self.assertIn('简体中文 · 色盲模式关闭 · 大厅和游戏内上限 60 FPS', labels)
         buttons = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Button)]
         self.assertFalse(any('1080p' in title or '2K+' in title for title in buttons))
 

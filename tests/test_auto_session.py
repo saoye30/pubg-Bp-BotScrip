@@ -7,14 +7,14 @@ from unittest.mock import Mock, patch
 import psutil
 import win32con
 
-from core.pubg_settings import AutoGameSession
+from core.pubg_settings import AutoGameSession, fixed_config
 from main import DashboardApp
 
 
 class AutoGameSessionTests(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / 'GameUserSettings.ini'
-        self.original = b'\xef\xbb\xbf[Game]\r\nResolutionSizeX=2560\r\nScreenScale=93.0\r\n'
+        self.original = b'\xef\xbb\xbf[/Script/TslGame.TslGameUserSettings]\r\nResolutionSizeX=2560\r\nScreenScale=93.0\r\nCultureName=en-US\r\nColorBlindType=2\r\nInGameCustomFrameRateLimit=144.000000\r\n[Other]\r\nCultureName=keep\r\n'
         self.path.write_bytes(self.original)
         self.old = self.path.with_suffix('.ini.codex-backup')
         self.old.write_bytes(b'manual')
@@ -29,6 +29,127 @@ class AutoGameSessionTests(unittest.TestCase):
         self.close = self.enterContext(patch('win32gui.PostMessage'))
         self.session = AutoGameSession(self.path)
         self.session.begin()
+        self.session.launched = True  # 模拟 Steam 启动成功。
+
+    def test_fixed_profile_before_launch_and_exact_restore_without_attachment(self):
+        raw = self.path.read_bytes()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
+        self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))
+        for value in (b'CultureName=zh-CN', b'ColorBlindType=0', b'LobbyFrameRateLimitType=Fixed_60',
+                      b'InGameFrameRateLimitType=Customizable', b'InGameCustomFrameRateLimit=60.000000',
+                      b'FrameRateLimit=60.000000', b'bUseInGameSmoothedFrameRate=False',
+                      b'ResolutionSizeX=2560', b'ScreenScale=93.0'):
+            self.assertIn(value, raw.split(b'\r\n'))
+        self.assertTrue(raw.endswith(b'[Other]\r\nCultureName=keep\r\n'))
+        self.session.finish()
+        self.session.finish()
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_running_game_rejects_changes_before_writing(self):
+        prepared = self.path.read_bytes()
+        self.session.finish()
+        self.running.return_value = True
+        with self.assertRaisesRegex(RuntimeError, '退出 PUBG'):
+            AutoGameSession(self.path).begin()
+        self.assertFalse(self.session.backup.exists())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.path.write_bytes(prepared)
+        active = AutoGameSession(self.path)
+        active.begin()
+        active.attach(81)
+        active.finish()
+        self.close.assert_not_called()
+        self.assertFalse(self.session.backup.exists())
+
+    def test_no_write_when_staged_backup_fails_or_a_previous_session_is_pending(self):
+        with self.assertRaises(RuntimeError):
+            AutoGameSession(self.path).begin()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+        self.session.finish()
+        with patch('core.pubg_settings.os.link', side_effect=OSError('backup failed')):
+            with self.assertRaises(OSError):
+                AutoGameSession(self.path).begin()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+
+    def test_unattached_running_game_preserves_backup(self):
+        self.running.return_value = True
+        with self.assertRaises(RuntimeError):
+            self.session.finish()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+        self.close.assert_not_called()
+
+    def test_f8_cancellation_uses_same_profile_and_cleanup(self):
+        app = DashboardApp.__new__(DashboardApp)
+        bot = app.controller = Mock(running=True)
+        app._launch_worker = lambda title, action: action()
+        bot.enter_training.return_value = False
+        app._session_path = str(self.path)
+        with patch('main.AutoGameSession') as factory:
+            active = factory.return_value
+            bot.bring_pubg_to_front.side_effect = lambda: active.begin.assert_called_once() or True
+            app.start_test()
+            factory.assert_called_once_with(str(self.path))
+            active.attach.assert_called_once_with(bot.pubg_hwnd)
+            active.finish.assert_called_once_with()
+            self.assertIsNone(bot.game_session)
+
+    def test_archive_is_explicit_and_preserves_both_versions(self):
+        pending = AutoGameSession(self.path)
+        current = self.path.read_bytes()
+        self.running.return_value = True
+        with self.assertRaises(RuntimeError):
+            pending.archive_pending()
+        self.running.return_value = False
+        archive = pending.archive_pending()
+        self.assertEqual(archive.read_bytes(), self.original)
+        self.assertEqual(self.path.read_bytes(), current)
+        self.assertFalse(self.session.backup.exists())
+        pending.begin()
+        pending.finish()
+        self.assertEqual(self.path.read_bytes(), current)
+        self.assertEqual(archive.read_bytes(), self.original)
+
+    def test_does_not_close_independently_started_game(self):
+        self.session.launched = False
+        self.session.attach(81)
+        self.running.return_value = True
+        with self.assertRaisesRegex(RuntimeError, '仍有 PUBG'):
+            self.session.finish()
+        self.close.assert_not_called()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+
+    def test_corrupted_backup_and_concurrent_edit_are_not_restored(self):
+        self.path.write_bytes(b'concurrent edit')
+        with self.assertRaisesRegex(RuntimeError, '其他程序修改'):
+            self.session.finish()
+        self.session.backup.write_bytes(b'[Other]\nCultureName=en-US')
+        with self.assertRaisesRegex(RuntimeError, '备份内容'):
+            self.session.finish()
+        with self.assertRaises(ValueError):
+            AutoGameSession(self.path).restore_pending()
+        self.assertEqual(self.path.read_bytes(), b'concurrent edit')
+        self.assertTrue(self.session.backup.exists())
+
+    def test_failed_replace_leaves_original_and_cleans_staging(self):
+        self.session.finish()
+        with patch('core.pubg_settings.os.replace', side_effect=PermissionError('busy')):
+            with self.assertRaises(PermissionError):
+                AutoGameSession(self.path).begin()
+        self.assertFalse(self.session.backup.exists())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(list(self.path.parent.glob('.pubg-afk-*')))
+
+    def test_preserve_comments_and_equivalent_fps_and_reject_invalid_sections(self):
+        header = b'[/Script/TslGame.TslGameUserSettings]\n'
+        raw = header + b'  ColorBlindType = 2 ; old\nFrameRateLimit=60.0\nCultureName=en-US'
+        result = fixed_config(raw)
+        self.assertIn(b'  ColorBlindType = 0 ; old\nFrameRateLimit=60.0\nCultureName=zh-CN\n', result)
+        self.assertEqual(fixed_config(result), result)
+        for bad in (b'[Other]\nColorBlindType=0', header + header, header + b'\x00'):
+            with self.assertRaises(ValueError):
+                fixed_config(bad)
 
     def test_normal_exit_restores_after_process_exits_and_preserves_manual_backup(self):
         self.session.attach(81)

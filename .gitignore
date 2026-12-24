@@ -50,7 +50,10 @@ damage_history.json
 
 # 逆向往返数据与第三方大包（仅本地）
 /_rev/
-/战斗鸡/
+/data/points.json
+/data/points_library.json
+*.afk-backup
+.pubg-afk-*
 
-# 打伤害模型（体积大、来自解包资源）：放 models/v26.onnx 或从 _unpacked 自动发现
+# 可选本机模型：放 models/v26.onnx 或设置 PUBG_BOT_DAMAGE_MODEL_PATH
 /models/v26.onnx

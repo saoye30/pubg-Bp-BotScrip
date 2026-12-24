@@ -204,7 +204,10 @@ class HotkeyTests(unittest.TestCase):
         app.controller._launch_or_wait_for_pubg.return_value = True
         app.controller.enter_training.return_value = False
         app._launch_worker = lambda title, fn: fn()
-        DashboardApp.start_test(app)
+        with patch('main.AutoGameSession') as factory:
+            DashboardApp.start_test(app)
+            factory.return_value.begin.assert_called_once_with()
+            factory.return_value.finish.assert_called_once_with()
         app.controller._launch_or_wait_for_pubg.assert_called_once_with(window_only=True)
         app.controller.enter_training.assert_called_once_with()
         app.controller.start_auto_run.assert_not_called()
@@ -220,7 +223,10 @@ class HotkeyTests(unittest.TestCase):
         app.controller = Mock(running=True)
         app.controller.enter_training.return_value = False
         app._launch_worker = lambda title, fn: fn()
-        DashboardApp.start_test(app)
+        with patch('main.AutoGameSession') as factory:
+            DashboardApp.start_test(app)
+            factory.return_value.begin.assert_called_once_with()
+            factory.return_value.finish.assert_called_once_with()
         app.controller._launch_or_wait_for_pubg.assert_not_called()
         app.controller.start_auto_run.assert_not_called()
 
@@ -229,6 +235,9 @@ class HotkeyTests(unittest.TestCase):
         app.controller = Mock(running=True)
         app.controller.enter_training.return_value = True
         app._launch_worker = lambda title, fn: fn()
-        DashboardApp.start_test(app)
+        with patch('main.AutoGameSession') as factory:
+            DashboardApp.start_test(app)
+            factory.return_value.begin.assert_called_once_with()
+            factory.return_value.finish.assert_called_once_with()
         app.controller.start_auto_run.assert_called_once_with(training=True)
         self.user.GetAsyncKeyState.assert_not_called()

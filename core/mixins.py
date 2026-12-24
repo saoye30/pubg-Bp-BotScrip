@@ -15,6 +15,7 @@ from config import Config
 from core.camera import camera_steps, play_motion
 from core.display import client_area, content_rect, find_pubg_window, map_to_virtual, match_hud_template, normalize_frame, screen_point
 from core.flight import detect_flight_segment
+from core.secondary_password import PasswordMixin
 from core.aim import HumanAim
 from core import humanize, keybinds
 
@@ -352,7 +353,7 @@ class MathMixin:
         return best_target
 
 
-class ActionMixin:
+class ActionMixin(PasswordMixin):
     """处理键鼠执行与原子动作的组件"""
 
     # ------------------------------------------------------------------
@@ -468,82 +469,15 @@ class ActionMixin:
                 if frame is not None and info is not None:
                     if self.close_activity_popup(frame, info):
                         continue
+                    if self.password_dialog.locate(frame, info):
+                        return self.running
                     if self.mode_vision.detect(frame, info) or any(
-                            self.find_image(frame, name)[0] or (name == 'loading' and self.loading_visible(frame, info)) for name in ('password', 'start_btn', 'loading')):
+                            self.find_image(frame, name)[0] or (name == 'loading' and self.loading_visible(frame, info)) for name in ('start_btn', 'loading')):
                         print('游戏画面已就绪。')
                         return self.running
             print(f'游戏仍在加载中 (已等待 {i * 2 + 2}/150 秒)', end="\r")
 
         print('150 秒内未确认 PUBG 窗口就绪，请检查 Steam 登录、更新和启动提示。未关闭游戏。')
-        return False
-
-    def handle_password_input(self, game_img, window_info):
-        """
-        处理房间/匹配密码输入逻辑
-        :return: 如果成功触发了密码输入返回 True，否则返回 False
-        """
-        # 1. 寻找密码框标志
-        found_pw, conf_pw, pos_pw = self.find_image(game_img, 'password')
-
-        if found_pw:
-            password = getattr(self, 'secondary_password', '')
-            if not password:
-                print('未配置二级密码，请手动处理后重新启动任务。')
-                self.request_stop()
-                return True
-            if not self._ground_input_allowed():
-                return True
-            print(f"\n🔒 识别到密码输入框 (置信度:{conf_pw:.2f})，准备输入密码...")
-
-            # 将虚拟坐标转换为真实屏幕物理坐标
-            screen_x, screen_y = self.virtual_to_real_screen(pos_pw[0], pos_pw[1], window_info)
-            if screen_x is None: return False
-
-            # 【动作 1】：把鼠标沿曲线移过去并点击，以获取输入框的焦点
-            self.human_click(screen_x, screen_y)
-            time.sleep(humanize.lognormal_delay(0.36, 0.25, 0.2, 0.6))  # 等待光标闪烁
-
-            # 【动作 2】：模拟真人键盘输入密码（逐字随机按住时长 + 随机间隔 + 偶发停顿）
-            for i, char in enumerate(password):
-                if not self._ground_input_allowed():
-                    return True
-                pydirectinput.keyDown(char, _pause=False)
-                try:
-                    time.sleep(humanize.hold_time(0.045, 0.075, 0.14))
-                finally:
-                    pydirectinput.keyUp(char, _pause=False)
-                if i < len(password) - 1:
-                    # 偶尔在字符之间多想一下（8% 概率多停 0.2~0.45 秒）
-                    pause = 0.25 if random.random() < 0.08 else 0.0
-                    time.sleep(humanize.lognormal_delay(0.11, 0.3, 0.06, 0.24) + pause)
-            time.sleep(humanize.lognormal_delay(0.45, 0.25, 0.25, 0.8))
-
-            # 【动作 3】：重新截图，寻找“确认”按钮
-            new_img, window_info = self.capture_game_screen()
-            if new_img is not None and window_info is not None:
-                # 🌟 优先寻找专属的 confirm2.png
-                found_cf, conf_cf, pos_cf = self.find_image(new_img, 'confirm2')
-                # 如果没找到，再找通用的 confirm.png
-                if not found_cf:
-                    found_cf, conf_cf, pos_cf = self.find_image(new_img, 'confirm')
-
-                if found_cf:
-                    print(f"✅ 找到确认按钮 (置信度:{conf_cf:.2f})，执行点击提交！")
-                    cx, cy = self.virtual_to_real_screen(pos_cf[0], pos_cf[1], window_info)
-
-                    time.sleep(humanize.react_time())
-                    if not self._ground_input_allowed():
-                        return True
-                    self.human_click(cx, cy)
-
-                    # 💡 强制等待3秒，让游戏加载并关闭弹窗，防止死循环
-                    print("⏳ 等待密码验证与弹窗关闭...")
-                    time.sleep(humanize.lognormal_delay(3.0, 0.12, 2.4, 3.8))
-                    return True
-                else:
-                    print("⚠️ 屏幕上未发现【确认】按钮！等待下一次循环重试...")
-                    time.sleep(humanize.lognormal_delay(1.0, 0.2, 0.7, 1.5))
-                    return True
         return False
 
     def rotate_mouse_raw(self, dx, dy=0, *, duration=None, sway=True):

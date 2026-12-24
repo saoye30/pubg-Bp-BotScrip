@@ -74,6 +74,39 @@ class DashboardSettingsTests(unittest.TestCase):
         self.options = {w.cget('text'): w for w in children(self.app.details_page)
                         if isinstance(w, tk.Checkbutton)}
 
+    def test_password_control_saves_and_clears_without_saving_unrelated_drafts(self):
+        app = self.app
+        app._set_buttons(True)
+        app._detail_vars['daily_supply_time'].set('21:40')
+        self.assertEqual(app.password_entry.cget('show'), '*')
+        app.password_entry.insert(0, '001234')
+        with patch('main.save_strategy') as save, patch.object(app, '_append_log') as log:
+            app.password_save.invoke()
+            self.assertEqual(save.call_args.args[0].secondary_password, '001234')
+            self.assertNotEqual(save.call_args.args[0].daily_supply_time, '21:40')
+            self.assertEqual(app._collect_details().secondary_password, '001234')
+            app.password_clear.invoke()
+            self.assertEqual(app.password_var.get(), '')
+            self.assertEqual(save.call_args.args[0].secondary_password, '')
+            self.assertNotIn('001234', str(log.call_args_list))
+
+    def test_password_invalid_rejected_and_unsaved_value_used_for_task_only(self):
+        app = self.app
+        app.controller = Mock(keybinds={}, running=True)
+        with patch('main.save_strategy') as save, patch('main.threading.Thread') as thread, \
+                patch('core.keybinds.load'), patch.object(app, '_append_log') as log:
+            app.password_var.set('1234A6')
+            app.start_test()
+            thread.assert_not_called()
+            app.password_var.set('00123456')
+            app.start_test()
+            self.assertEqual(app.controller.secondary_password, '00123456')
+            self.assertFalse(app.controller.password_attempted)
+            self.assertEqual(app.password_entry.cget('state'), 'disabled')
+            self.assertEqual(app.strategy.secondary_password, '')
+            save.assert_not_called()
+            self.assertNotIn('00123456', str(log.call_args_list))
+
     def test_bp_card_distinguishes_unknown_zero_and_confirmed_total(self):
         from core.damage import DamageState
         gate = SimpleNamespace(state=DamageState(total_matches=5))
@@ -97,6 +130,77 @@ class DashboardSettingsTests(unittest.TestCase):
             self.assertIn('3 / 8', self.app._damage_hint.get())
             self.app._refresh_damage()
             self.assertIn('1,080', self.app.damage_var.get())
+
+    def test_navigation_buttons_keep_icons_and_labels_in_both_themes(self):
+        app = self.app
+        app.open_plan()
+        home = next(w for w in children(app.plan_page) if isinstance(w, tk.Button)
+                    and w.cget('text') == '返回控制台')
+        for _ in range(2):
+            for btn, label in ((app.recovery_button, '处理备份'), (home, '返回控制台')):
+                self.assertEqual(btn.cget('text'), label)
+                self.assertEqual(str(btn.cget('compound')), 'left')
+                self.assertGreater(btn.tk.call('image', 'width', btn.cget('image')), 0)
+                self.assertNotEqual(btn.cget('fg'), btn.cget('bg'))
+                self.assertNotEqual(btn.cget('activeforeground'), btn.cget('activebackground'))
+            app.toggle_theme()
+        with patch('main.save_plan') as save:
+            home.invoke()
+            save.assert_not_called()
+        self.assertEqual(app.main_tabs.select(), str(app.home_page))
+
+    def test_recovery_notice_survives_log_rotation_and_opens_the_affected_profile(self):
+        from core.pubg_settings import AutoGameSession
+        app = self.app
+        self.assertFalse(app.recovery_banner.winfo_manager())
+        with TemporaryDirectory() as folder, patch.object(app, '_build_hotkeys_page'), \
+                patch('main.messagebox.askyesno', return_value=False) as confirm, \
+                patch('main.messagebox.showerror') as error, patch('core.pubg_settings.game_running', return_value=False):
+            path = Path(folder) / 'GameUserSettings.ini'
+            backup = path.with_suffix('.ini.afk-backup')
+            original = b'[/Script/TslGame.TslGameUserSettings]\nResolutionSizeX=2560\n'
+            edited = original + b'; user changed this file\n'
+            path.write_bytes(edited)
+            backup.write_bytes(original)
+            app._recover_settings(AutoGameSession(path), '启动检查')
+            self.assertIn('与临时配置不一致', app.recovery_label.cget('text'))
+            self.assertIn(str(backup), app.log_text.get('1.0', 'end'))
+            app._set_status('已就绪', '启动完成', app.GREEN)
+            app.toggle_theme()
+            for i in range(650):
+                app._append_log(str(i))
+            self.assertNotIn('未自动恢复', app.log_text.get('1.0', 'end'))
+            widgets = app.root.pack_slaves()
+            self.assertLess(widgets.index(app.recovery_banner), widgets.index(app.main_tabs))
+            with patch('main.locate_settings', side_effect=lambda selected: Path(selected) if selected else None):
+                app.recovery_button.invoke()
+            self.assertEqual(app.main_tabs.select(), str(app.settings_page))
+            self.assertEqual(app.settings_tabs.select(), str(app.pubg_page))
+            self.assertEqual(app._pubg_path_var.get(), str(path))
+            confirm.assert_not_called()
+            buttons = {w.cget('text'): w for w in children(app.pubg_page) if isinstance(w, tk.Button)}
+            buttons['恢复任务备份'].invoke()  # 取消操作不应让提醒消失。
+            self.assertEqual(app.recovery_banner.winfo_manager(), 'pack')
+            self.assertEqual(path.read_bytes(), edited)
+            self.assertEqual(backup.read_bytes(), original)
+            confirm.return_value = True
+            buttons['归档旧备份'].invoke()
+            self.assertFalse(app.recovery_banner.winfo_manager())
+            self.assertEqual(path.read_bytes(), edited)
+            self.assertFalse(backup.exists())
+            error.assert_not_called()
+
+    def test_recovery_notice_clears_only_for_the_matching_profile(self):
+        app = self.app
+        path = Path('selected') / 'GameUserSettings.ini'
+        app._show_recovery_notice(path, 'PUBG 仍在运行。')
+        app._clear_recovery_notice(Path('other') / path.name)
+        self.assertEqual(app.recovery_banner.winfo_manager(), 'pack')
+        app._show_recovery_notice(path, '无法确认设置。')
+        self.assertEqual(app.root.pack_slaves().count(app.recovery_banner), 1)
+        self.assertIn('无法确认设置', app.recovery_label.cget('text'))
+        app._clear_recovery_notice(path)
+        self.assertFalse(app.recovery_banner.winfo_manager())
 
     def test_fixed_display_profile_is_read_only_in_settings(self):
         with patch('main.locate_settings', return_value=None), patch('main.AutoGameSession') as session, \

@@ -2,12 +2,16 @@
 """控制台策略、参数校验与开局选项。"""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+
+import pywintypes
+import win32crypt
 
 from core.task_plan import BEIJING
 
@@ -204,7 +208,7 @@ class StrategySettings:
     circle_entry_mode: str = '四阶段反跑'
     circle_target_mode: str = '毒圈边'
     team_play_mode: str = TEAM_PLAY_MODE_DEFAULT
-    secondary_password: str = ''
+    secondary_password: str = field(default='', repr=False)
     # 跑圈循环（原版 circle_loop_enabled 默认开）与资源点连走（默认关闭，开启后空包/强制补点才生效）
     circle_loop: bool = True
     resource_walk: bool = False
@@ -233,9 +237,7 @@ class StrategySettings:
             raise ValueError('进圈标点无效')
         if self.team_play_mode not in TEAM_PLAY_MODE_OPTIONS:
             raise ValueError('队伍选择无效')
-        if not isinstance(self.secondary_password, str) or len(self.secondary_password) > 12 \
-                or any(ch.isspace() for ch in self.secondary_password):
-            raise ValueError('二级密码须为不含空白的字符串（最多 12 位）')
+        validate_password(self.secondary_password)
         return self
 
     @property
@@ -265,6 +267,37 @@ def default_settings():
     return StrategySettings()
 
 
+def validate_password(value):
+    if not isinstance(value, str) or (value and not re.fullmatch(r'[0-9]{6,8}', value)):
+        raise ValueError('二级密码须为 6–8 位数字，留空则不自动填写')
+    return value
+
+
+def _saved_password(data):
+    # 不可解密的密码不影响其他设置，也不回退到旧密码。
+    try:
+        if 'secondary_password_dpapi' in data:
+            blob = base64.b64decode(data['secondary_password_dpapi'], validate=True)
+            _, plain = win32crypt.CryptUnprotectData(blob, None, None, None, 1)
+            return validate_password(plain.decode('ascii'))
+        return validate_password(data.get('secondary_password', ''))  # 旧版，下次保存转为密文
+    except (pywintypes.error, TypeError, ValueError):
+        return ''
+
+
+def _strategy_data(settings):
+    data = asdict(settings)
+    password = data.pop('secondary_password')
+    if password:
+        try:
+            blob = win32crypt.CryptProtectData(password.encode('ascii'), 'PUBG secondary PIN',
+                                                None, None, None, 1)  # 当前用户，禁止弹窗
+        except pywintypes.error:
+            raise ValueError('Windows 无法加密二级密码，未保存') from None
+        data['secondary_password_dpapi'] = base64.b64encode(blob).decode('ascii')
+    return data
+
+
 def load_strategy(path=DEFAULT_STRATEGY_PATH):
     """读取明细设置；缺失或损坏时回退默认值（不阻断界面启动）。"""
     try:
@@ -272,6 +305,7 @@ def load_strategy(path=DEFAULT_STRATEGY_PATH):
         if not isinstance(data, dict):
             raise ValueError('配置应为 JSON 对象')
         clean = {k: v for k, v in data.items() if k in StrategySettings.__dataclass_fields__}
+        clean['secondary_password'] = _saved_password(data)
         return StrategySettings(**clean).validate()
     except (OSError, ValueError, TypeError):
         return StrategySettings()
@@ -283,7 +317,7 @@ def save_strategy(settings, path=DEFAULT_STRATEGY_PATH):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.strategy-', suffix='.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(asdict(settings), stream, ensure_ascii=False, indent=2)
+            json.dump(_strategy_data(settings), stream, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)

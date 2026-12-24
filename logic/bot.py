@@ -81,7 +81,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.jump_distance_threshold = Config.JUMP_DISTANCE_THRESHOLD
         self.target_points = Config.TARGET_POINTS.copy()
         self.thresholds = Config.THRESHOLDS.copy()
-        self.secondary_password = getattr(Config, 'SECONDARY_PASSWORD', '')
+        self.secondary_password = ''
+        self.password_attempted = False
         # 键位绑定（逻辑动作 → 实际键名），来自 keybinds.json，可在控制台修改
         self.keybinds = keybinds.load()
         self.damage_gate = DamageGate(Config.ROOT_DIR / 'damage_history.json')
@@ -132,7 +133,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.target_template = self._load_img("target.png")
         self.naozhong_template = self._load_img("naozhong.png")
         self.leave_game_template = self._load_img("leave_game.png")
-        self.password_template = self._load_img("password.png")
+        self.password_template = self._load_img("pin_title.png")
         self.err_template = self._load_img("err.png")
         self.back_template = self._load_img("back.png")
         self.next_template = self._load_img("next.png")
@@ -356,6 +357,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         return bool(hwnd and win32gui.GetForegroundWindow() == hwnd and not win32gui.IsIconic(hwnd))
 
     def _pause_locked(self):
+        self.pause_hint = ''
         self.is_paused = True
         self._pause_generation = getattr(self, '_pause_generation', 0) + 1
         self._cancel_observer()
@@ -1184,6 +1186,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 return False
             frame, info = self.capture_game_screen()
             previous, previous_island = previous_island, None
+            if frame is not None and info is not None and self.handle_password_input(frame, info):
+                continue
             if (frame is not None and info is not None and not self.close_activity_popup(frame, info)
                     and not self.loading_visible(frame, info) and not self.find_image(frame, 'loading')[0]):
                 if starts and (self.training_vision.item_open(frame, info) or self.training_ready(frame, info)):
@@ -1214,7 +1218,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             return False
             if not self._wait_while_running(.5):
                 return False
-        print('靶场：未确认进入训练场，请检查大厅、匹配或加载状态。')
+        if self.running:
+            print('靶场：未确认进入训练场，请检查大厅、匹配或加载状态。')
         return False
 
     def _equip_training(self, frame, info):
@@ -2639,6 +2644,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if self.close_activity_popup(game_img, window_info):
                     continue
 
+                # 专属验证框优先于通用结算确认，避免把密码页当作普通弹窗。
+                if self.handle_password_input(game_img, window_info):
+                    continue
                 if self.handle_endgame(game_img, window_info):
                     matched_from_lobby = False
                     self._match_requested = False
@@ -2656,9 +2664,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if damage is not None:
                         damage.reset()
                     continue
-
-                if hasattr(self, 'handle_password_input'):
-                    if self.handle_password_input(game_img, window_info): continue
 
                 # 只接管已核验模式的开始/准备按钮或已确认的匹配队列。
                 f_start, c_start, pos_start = self.find_image(game_img, 'start_btn')
@@ -2694,7 +2699,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             mode_attempts += 1
                             clicked = self._switch_lobby_mode(tabs, window_info, target)
                             result = '等待确认' if clicked else '画面变化，取消本次点击'
-                            print(f'大厅模式：{MODE_LABELS[tabs.selected]} → {MODE_LABELS[target]} '
+                            print(f'大厅模式：从{MODE_LABELS[tabs.selected]}切换到{MODE_LABELS[target]} '
                                   f'({mode_attempts}/3)，{result}。')
                             if not self._wait_while_running(1.2):
                                 break
@@ -2784,7 +2789,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if flight_path is not None:
                         match_attempts = 0
                         self.damage_gate.begin()
-                        print(f"\n[{now}] 已确认地图航段：{tuple(map(round, flight_path.start))} → {tuple(map(round, flight_path.end))}")
+                        print(f"\n[{now}] 已确认地图航段：{tuple(map(round, flight_path.start))} 至 {tuple(map(round, flight_path.end))}")
                         if self.smart_mark(flight_path, window_info) and self.running:
                             self.has_marked_this_match = True
                             print("\n🛬 跳伞落地完毕，主引擎正式启动地面突击！")

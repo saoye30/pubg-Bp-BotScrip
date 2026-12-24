@@ -68,22 +68,27 @@ class RunSafetyTests(unittest.TestCase):
 
     def test_empty_password_never_uses_a_fallback_or_clicks(self):
         self.bot.secondary_password = ''
-        self.bot.find_image = Mock(return_value=(True, .99, (100, 100)))
+        self.bot.password_dialog = Mock()
+        self.bot.capture_game_screen.return_value = Mock(), {}
         self.assertTrue(self.bot.handle_password_input(Mock(), {}))
         self.bot.human_click.assert_not_called()
         self.down.assert_not_called()
-        self.assertFalse(self.bot.running)
+        self.assertTrue(self.bot.running)
+        self.assertTrue(self.bot.is_paused)
 
     def test_password_is_not_logged_and_focus_loss_cancels_input(self):
-        self.bot.secondary_password = 'private-test-value'
-        self.bot.find_image = Mock(return_value=(True, .99, (100, 100)))
+        self.bot.secondary_password = '01234567'
+        self.bot.password_dialog = Mock()
+        self.bot._click_verified_action = Mock(return_value=True)
         self.foreground.side_effect = [101, 101, 102]
         info = {'screen_pos': (0, 0), 'border': (0, 0), 'real_client_size': (1280, 720)}
+        self.bot.capture_game_screen.return_value = Mock(), info
         with patch('builtins.print') as log:
             self.assertTrue(self.bot.handle_secondary_password(Mock(), info))
         self.assertNotIn(self.bot.secondary_password, str(log.call_args_list))
-        self.assertEqual(self.down.call_count, 1)
-        self.assertEqual(self.up.call_count, 1)
+        self.bot._click_verified_action.assert_not_called()
+        self.down.assert_not_called()
+        self.up.assert_not_called()
         self.assertTrue(self.bot.running)
         self.assertTrue(self.bot.is_paused)
 

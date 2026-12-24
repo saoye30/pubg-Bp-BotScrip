@@ -84,4 +84,5 @@ class ActivityPopupTests(unittest.TestCase):
             bot._run_auto()
         bot._key_down.assert_not_called()
         bot.human_key_tap.assert_called_once_with('esc')
-        bot.handle_endgame.assert_called_once_with(self.blank, {})
+        bot.handle_password_input.assert_called_once_with(self.blank, {})
+        bot.handle_endgame.assert_not_called()

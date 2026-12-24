@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import psutil
 import win32con
 
-from core.pubg_settings import AutoGameSession, fixed_config
+from core.pubg_settings import AutoGameSession, ProfileRecoveryError, fixed_config
 from main import DashboardApp
 
 
@@ -125,6 +125,110 @@ class AutoGameSessionTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertFalse(self.session.backup.exists())
 
+    def leave_pending(self):
+        self.running.return_value = True
+        with self.assertRaises(ProfileRecoveryError):
+            self.session.finish()
+        self.running.return_value = False
+
+    def test_live_session_is_not_recovered_before_steam_opens_a_window(self):
+        other = AutoGameSession(self.path)
+        for operation in (other.begin, other.recover_pending, other.archive_pending, other.restore_pending):
+            with self.subTest(operation=operation.__name__), self.assertRaisesRegex(ProfileRecoveryError, '另一个任务'):
+                operation()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+        self.assertEqual(self.path.read_bytes(), self.session.prepared)
+        self.session.finish()
+
+    def test_restart_recovers_only_once_even_after_changing_monitor(self):
+        self.leave_pending()
+        self.screen.side_effect = RuntimeError('must not query desktop')
+        for size in ((1920, 1080), (3840, 2160)):
+            with self.subTest(size=size):
+                self.session.backup.write_bytes(self.original)
+                self.path.write_bytes(fixed_config(self.original, size))
+                restart = AutoGameSession(self.path)
+                self.assertTrue(restart.recover_pending())
+                self.assertFalse(restart.recover_pending())
+                self.assertEqual(self.path.read_bytes(), self.original)
+                self.assertFalse(self.session.backup.exists())
+        self.close.assert_not_called()
+
+    def test_next_task_backs_up_original_instead_of_stale_temporary_profile(self):
+        self.leave_pending()
+        self.screen.return_value = (2560, 1440)
+        next_task = AutoGameSession(self.path)
+        next_task.begin()
+        self.assertEqual(next_task.backup.read_bytes(), self.original)
+        self.assertEqual(self.path.read_bytes(), fixed_config(self.original, (2560, 1440)))
+        next_task.finish()
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_pending_edit_is_not_overwritten_by_startup_or_task_launch(self):
+        self.leave_pending()
+        changed = self.path.read_bytes() + b'; personal change\r\n'
+        self.path.write_bytes(changed)
+        pending = AutoGameSession(self.path)
+        for operation in (pending.recover_pending, pending.begin):
+            with self.assertRaisesRegex(ProfileRecoveryError, '归档旧备份'):
+                operation()
+            self.assertEqual(self.path.read_bytes(), changed)
+            self.assertEqual(self.session.backup.read_bytes(), self.original)
+
+    def test_mutation_during_process_check_cannot_overwrite_new_data(self):
+        self.leave_pending()
+        def edit():
+            self.path.write_bytes(b'edited during check')
+            return False
+        self.running.side_effect = edit
+        with self.assertRaisesRegex(ProfileRecoveryError, '校验期间'):
+            AutoGameSession(self.path).recover_pending()
+        self.assertEqual(self.path.read_bytes(), b'edited during check')
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+
+    def test_recovery_retries_after_locked_file_without_replacing_active_settings(self):
+        self.leave_pending()
+        pending = AutoGameSession(self.path)
+        with patch('core.pubg_settings.os.replace', side_effect=PermissionError('busy')):
+            with self.assertRaisesRegex(ProfileRecoveryError, 'busy'):
+                pending.recover_pending()
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+        self.assertEqual(self.path.read_bytes(), self.session.prepared)
+        self.assertTrue(pending.recover_pending())
+
+    def test_dashboard_startup_recovers_before_controller_initialization(self):
+        self.leave_pending()
+        app = DashboardApp.__new__(DashboardApp)
+        app._append_log = Mock()
+        with patch('core.pubg_settings.locate_settings', return_value=self.path), patch('main.threading.Thread'):
+            app._start_initialize()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+        self.assertIn('已自动恢复', str(app._append_log.call_args_list))
+
+    def test_dashboard_close_rechecks_failed_session_without_sending_another_close(self):
+        self.session.finish()
+        app = DashboardApp.__new__(DashboardApp)
+        app.controller = Mock(running=True)
+        app._session_path = self.path
+        app._pending_restores = {}
+        app._append_log = Mock()
+        app.root, app.worker, app.yolo_overlay = Mock(), None, None
+        def run():
+            session = app.controller.game_session
+            session.launched = True
+            session.attach(81)
+            self.proc.wait.side_effect = psutil.TimeoutExpired(30)
+        with self.assertRaises(ProfileRecoveryError):
+            app._run_game_session(run)
+        self.assertIn(self.path, app._pending_restores)
+        self.assertTrue(self.session.backup.exists())
+        app._finish_close()
+        self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+        app.root.destroy.assert_called_once()
+
     def test_unattached_running_game_preserves_backup(self):
         self.running.return_value = True
         with self.assertRaises(RuntimeError):
@@ -151,6 +255,8 @@ class AutoGameSessionTests(unittest.TestCase):
         pending = AutoGameSession(self.path)
         current = self.path.read_bytes()
         self.running.return_value = True
+        with self.assertRaises(ProfileRecoveryError):
+            self.session.finish()
         with self.assertRaises(RuntimeError):
             pending.archive_pending()
         self.running.return_value = False
@@ -178,7 +284,7 @@ class AutoGameSessionTests(unittest.TestCase):
             self.session.finish()
         self.session.backup.write_bytes(b'[Other]\nCultureName=en-US')
         with self.assertRaisesRegex(RuntimeError, '备份内容'):
-            self.session.finish()
+            self.session.recover_pending()
         with self.assertRaises(ValueError):
             AutoGameSession(self.path).restore_pending()
         self.assertEqual(self.path.read_bytes(), b'concurrent edit')
@@ -246,14 +352,30 @@ class AutoGameSessionTests(unittest.TestCase):
         self.close.assert_not_called()
         self.assertFalse(self.session.backup.exists())
 
-    def test_another_running_game_blocks_restore(self):
+    def test_remaining_game_processes_can_exit_before_restore(self):
+        self.session.attach(81)
+        self.running.side_effect = [True, True, False]
+        self.path.write_bytes(b'finishing')
+        with patch('core.pubg_settings.monotonic', side_effect=[0, 4, 4.25]), \
+                patch('core.pubg_settings.sleep') as sleep:
+            sleep.side_effect = lambda _: self.assertEqual(self.path.read_bytes(), b'finishing')
+            self.session.finish()
+        self.assertEqual(sleep.call_count, 2)
+        self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+
+    def test_another_running_game_blocks_restore_at_shared_deadline(self):
         self.session.attach(81)
         self.running.return_value = True
         self.path.write_bytes(b'other game')
-        with self.assertRaises(RuntimeError):
+        with patch('core.pubg_settings.monotonic', side_effect=[0, 29.875, 30]), \
+                patch('core.pubg_settings.sleep') as sleep, self.assertRaisesRegex(RuntimeError, '仍有 PUBG 进程'):
             self.session.finish()
+        sleep.assert_called_once_with(.125)
+        self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
         self.assertEqual(self.path.read_bytes(), b'other game')
-        self.assertTrue(self.session.backup.exists())
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
 
     def test_cancelled_f10_does_not_launch_session(self):
         app = DashboardApp.__new__(DashboardApp)

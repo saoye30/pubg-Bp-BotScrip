@@ -39,12 +39,12 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 from config import Config
 from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
-from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession,
+from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession, ProfileRecoveryError,
                                 game_running, locate_settings, read_values as read_pubg_values)
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
                             DAMAGE_MODE_OPTIONS, PERSPECTIVE_OPTIONS, TEAM_PLAY_MODE_OPTIONS,
                             TRAINING_AREAS, StrategySettings,
-                            load_strategy, save_strategy)
+                            load_strategy, save_strategy, validate_password)
 from core.task_plan import (BEIJING, MAP_CODES, POINT_LABELS, TaskPlan, apply_profile,
                             load_plan, preview, profiles, read_points, save_plan)
 
@@ -100,6 +100,7 @@ class DashboardApp:
         self.worker: threading.Thread | None = None
         self.started_at = 0.0
         self.closing = False
+        self._pending_restores: dict[Path, AutoGameSession] = {}
         self._keybinds_window = None
         self._keybinds_vars = {}
         self._plan_window = None
@@ -136,6 +137,7 @@ class DashboardApp:
         # 任务计划是已保存地图的唯一来源；两个页面共用一份待保存的选择。
         self._bp_map = tk.StringVar(value=self.plan.map_name)
         self.strategy = replace(load_strategy(), map_name=self._bp_map.get())
+        self.password_var = tk.StringVar(value=self.strategy.secondary_password)
         self.home_mode_detail = tk.StringVar(value=self._auto_mode_detail())
         self.details_context = tk.StringVar(value="细节设置 · 全自动挂机")
         self._detail_vars = {}
@@ -171,6 +173,34 @@ class DashboardApp:
                         disabledforeground="#5c6d86")
         return btn
 
+    def _nav_button(self, parent, text, command, *, icon, compact=False):
+        from PIL import Image, ImageDraw, ImageTk
+
+        # 高分辨率绘制后缩小，避免图标依赖系统符号字体。
+        tile = Image.new('RGBA', (80, 80))
+        draw = ImageDraw.Draw(tile)
+        if icon == 'archive':
+            draw.rounded_rectangle((0, 0, 79, 79), radius=19, fill='#b45309')
+            draw.rounded_rectangle((17, 19, 62, 30), radius=4, fill='white')
+            draw.rounded_rectangle((21, 34, 58, 59), radius=5, fill='white')
+            draw.rounded_rectangle((32, 39, 47, 43), radius=2, fill='#b45309')
+        elif icon == 'dashboard':
+            draw.rounded_rectangle((0, 0, 79, 79), radius=19, fill='#2563eb')
+            for x in (18, 43):
+                for y in (18, 43):
+                    draw.rounded_rectangle((x, y, x + 18, y + 18), radius=4, fill='white')
+        else:
+            raise ValueError(f'未定义的跳转图标：{icon}')
+
+        size = round(parent.winfo_fpixels('15p'))
+        btn = self._button(parent, text, command)
+        btn.image = ImageTk.PhotoImage(tile.resize((size, size), Image.Resampling.LANCZOS), master=btn)
+        btn.configure(image=btn.image, compound='left', padx=10, pady=5 if compact else 10,
+                      activeforeground=self.TEXT, activebackground=self.LINE, takefocus=True)
+        btn.bind('<Enter>', lambda _: btn.configure(bg=self.LINE))
+        btn.bind('<Leave>', lambda _: btn.configure(bg=self.PANEL_3))
+        return btn
+
     def _build_ui(self):
         # ---------- 顶部栏 ----------
         top = tk.Frame(self.root, bg=self.BG, height=72)
@@ -198,6 +228,17 @@ class DashboardApp:
         self.theme_btn = self._button(top, "亮色玻璃", self.toggle_theme)
         self.theme_btn.pack(side="right", pady=12)
         self._label(top, textvariable=self.status_detail_var, size=9, color=self.MUTED).pack(side="right", padx=16)
+
+        # 独立于日志和运行状态，初始化结束、切换标签时也不会被覆盖。
+        self._recovery_path = None
+        notice = self.recovery_banner = tk.Frame(self.root, bg=self.PANEL_2, highlightthickness=1,
+                                                 highlightbackground=self.AMBER)
+        self.recovery_button = self._nav_button(notice, '处理备份', self._open_recovery_settings,
+                                                icon='archive', compact=True)
+        self.recovery_button.pack(side='right', padx=8, pady=4)
+        self.recovery_label = self._label(notice, size=9, color=self.AMBER, weight='bold',
+                                          wraplength=705, justify='left')
+        self.recovery_label.pack(side='left', padx=14, pady=5)
 
         # ---------- 主内容：所有功能在同一窗口分页，不再层层弹窗 ----------
         style = ttk.Style(self.root)
@@ -274,6 +315,20 @@ class DashboardApp:
         for button in (self.pause_btn, self.stop_btn):
             button.configure(padx=10, font=self._font(9, 'bold'), state="disabled")
         self.control_actions.grid_remove()
+
+        pin = tk.Frame(controls, bg=self.PANEL)
+        pin.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 10))
+        self._label(pin, "二级密码", 9, self.TEXT, "bold").pack(side="left")
+        self.password_entry = tk.Entry(pin, textvariable=self.password_var, width=11, show="*",
+                                       exportselection=False, justify="center", font=self._font(10, "bold"),
+                                       bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat")
+        self.password_entry.pack(side="left", padx=8, ipady=4)
+        self.password_save = self._button(pin, "加密保存", self._save_password)
+        self.password_clear = self._button(pin, "清除", lambda: self._save_password(clear=True))
+        for btn in (self.password_save, self.password_clear):
+            btn.configure(padx=8, pady=4, font=self._font(9))
+            btn.pack(side="left", padx=(0, 6))
+        self._label(pin, "6–8 位数字 · 留空关闭自动填写", 8, self.MUTED).pack(side="left")
 
         logs = self._frame(left, self.PANEL)
         logs.grid(row=2, column=0, sticky="nsew")
@@ -451,7 +506,7 @@ class DashboardApp:
         self._training_solo = tk.Checkbutton(training_box, variable=self.solo_var, bg=self.PANEL,
             fg=self.TEXT, font=self._font(9), text='检视背包、拾取、换弹和遇敌点射（与控制台单排开关同步）')
         self._training_solo.pack(anchor='w', padx=12, pady=3)
-        self._label(training_box, "全图标记区域 → 关图移动 → 接近后开图放大 → 标记具体房屋。",
+        self._label(training_box, "在全图标记区域，关图后移动。接近目标时放大地图，标记具体房屋。",
                     8, self.MUTED).pack(anchor="w", padx=16, pady=(1, 10))
 
         # ---------- 高级功能 ----------
@@ -514,15 +569,8 @@ class DashboardApp:
         self._map_summary = self._label(strat, size=9, color=self.MUTED, wraplength=820, justify='left')
         self._map_summary.pack(anchor='w', padx=18, pady=(0, 4))
         self._refresh_bp_maps()
-        pwd_row = tk.Frame(strat, bg=self.PANEL)
-        pwd_row.pack(anchor="w", padx=16, pady=(2, 4))
-        self._label(pwd_row, "二级密码", 9, self.MUTED).pack(side="left")
-        pwd_var = tk.StringVar(value=s.secondary_password)
-        self._detail_vars["secondary_password"] = pwd_var
-        tk.Entry(pwd_row, textvariable=pwd_var, width=12, show="*", justify="center", font=self._font(10, "bold"),
-                 bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat",
-                 bd=0).pack(side="left", padx=8, ipady=3)
-        self._label(pwd_row, "最多 12 位、不含空白；留空则不自动输入", 8, self.MUTED).pack(side="left")
+        self._label(strat, "二级密码请在控制台主页填写，挂机和靶场共用。", 9, self.MUTED).pack(
+            anchor="w", padx=18, pady=(2, 6))
 
         actions = tk.Frame(self.details_page, bg=self.BG)
         actions.grid(row=1, column=0, columnspan=2, sticky='ew', padx=18, pady=(6, 12))
@@ -583,6 +631,7 @@ class DashboardApp:
             return replace(self.strategy, training_area=vars_['training_area'].get()).validate()
         data = {field: vars_[field].get() for field in vars_ if field in StrategySettings.__dataclass_fields__}
         data['training_area'] = self.strategy.training_area
+        data['secondary_password'] = self.strategy.secondary_password
         return StrategySettings(**data).validate()
 
     def save_details(self):
@@ -677,6 +726,29 @@ class DashboardApp:
             self._damage_hint.set(f'上局伤害：{damage}   ·   已确认 {state.damage_matches} / {state.total_matches} 局   ·   未确认的伤害不计入累计值')
         self.root.after(1000, self._refresh_stats_page)
 
+    def _show_recovery_notice(self, path, message):
+        if self.closing:
+            return
+        self._recovery_path = Path(path) if path else locate_settings()
+        reason = message.partition('。')[0].split('\n')[0].strip()
+        if len(reason) > 44:
+            reason = reason[:43] + '…'
+        self.recovery_label.configure(text=f'⚠  PUBG 配置未恢复  ·  {reason}')
+        self.recovery_banner.pack(before=self.main_tabs, fill='x', padx=24, pady=(0, 8))
+
+    def _clear_recovery_notice(self, path):
+        if self._recovery_path == path:
+            self.recovery_banner.pack_forget()
+            self._recovery_path = None
+
+    def _open_recovery_settings(self):
+        path = self._recovery_path
+        self.open_settings()
+        self.settings_tabs.select(self.pubg_page)
+        if path:
+            self._pubg_path_var.set(str(path))
+        self._load_pubg_config()
+
     def open_settings(self):
         if not self._settings_built:
             page = self.settings_page
@@ -702,7 +774,7 @@ class DashboardApp:
             tabs.pack(fill="both", expand=True, padx=18, pady=(0, 18))
             self.hotkeys_page = tk.Frame(tabs, bg=self.BG)
             env = tk.Frame(tabs, bg=self.BG)
-            pubg = tk.Frame(tabs, bg=self.BG)
+            pubg = self.pubg_page = tk.Frame(tabs, bg=self.BG)
             tabs.add(self.hotkeys_page, text="快捷键")
             tabs.add(env, text="环境检测")
             tabs.add(pubg, text="PUBG 配置")
@@ -740,9 +812,11 @@ class DashboardApp:
                         return
                     path_var.set(str(path))
                     values = read_pubg_values(path)
-                    if path.with_suffix('.ini.afk-backup').exists():
+                    backup = path.with_suffix('.ini.afk-backup')
+                    if backup.exists() or backup.is_symlink():
                         result_var.set('有旧备份：要保留当前设置请选「归档旧备份」；要回到备份时的设置请选「恢复任务备份」。')
                     else:
+                        self._clear_recovery_notice(path)
                         width, height = values.get('ResolutionSizeX', '—'), values.get('ResolutionSizeY', '—')
                         mode = {'0': '全屏', '1': '无边框', '2': '窗口化'}.get(values.get('FullscreenMode'), '未知模式')
                         scale = values.get('ScreenScale', '—').removesuffix('.000000')
@@ -773,6 +847,7 @@ class DashboardApp:
                     if not messagebox.askyesno('恢复任务备份', f'用上次任务前的备份替换当前配置？\n{session.path}', parent=self.root):
                         return
                     session.restore_pending()
+                    self._clear_recovery_notice(session.path)
                     load_config()
                     result_var.set('已恢复任务前的配置。')
                 except Exception as exc:
@@ -787,6 +862,7 @@ class DashboardApp:
                             f'保留当前配置，不还原旧备份？\n{session.path}\n旧备份会改名保存在同一目录。', parent=self.root):
                         return
                     archive = session.archive_pending()
+                    self._clear_recovery_notice(session.path)
                     result_var.set(f'已保留当前配置；旧备份已归档：{archive}')
                 except Exception as exc:
                     messagebox.showerror('无法归档旧备份', str(exc), parent=self.root)
@@ -797,6 +873,7 @@ class DashboardApp:
             self._button(buttons, "恢复任务备份", restore_afk).pack(side="left", padx=4)
             self._button(buttons, "归档旧备份", archive_afk).pack(side="left", padx=4)
             self._label(pubg, textvariable=result_var, size=9, color=self.MUTED, wraplength=760, justify="left").grid(row=4, column=0, columnspan=3, sticky="w", padx=18, pady=8)
+            self._load_pubg_config = load_config
             load_config()
             self._settings_built = True
         self.main_tabs.select(self.settings_page)
@@ -978,7 +1055,7 @@ class DashboardApp:
             note.configure(text='已保存。定时立即生效，地图和落地操作下次启动生效。', fg=self.GREEN)
 
         self._button(actions, '重新载入点位', reload_points).grid(row=0, column=1, padx=(0, 8))
-        self._button(actions, '返回控制台', close).grid(row=0, column=2, padx=(0, 8))
+        self._nav_button(actions, '返回控制台', close, icon='dashboard').grid(row=0, column=2, padx=(0, 8))
         self._button(actions, '保存设置', save, accent=True).grid(row=0, column=3)
 
     def _schedule_tick(self):
@@ -1054,7 +1131,7 @@ class DashboardApp:
             if name in self._keybinds_vars:
                 self._keybinds_vars[name].set(key)
         if hasattr(self, '_keybinds_status'):
-            self._keybinds_status.configure(text=f"已保存并应用 → {keybinds.path()}", fg=self.GREEN)
+            self._keybinds_status.configure(text=f"已保存并应用：{keybinds.path()}", fg=self.GREEN)
         self._append_log("键位设置已保存并立即生效。")
         return True
 
@@ -1108,6 +1185,19 @@ class DashboardApp:
         self.status_label.configure(text=title)
         self.status_dot.configure(fg=color)
 
+    def _save_password(self, *, clear=False):
+        try:
+            password = '' if clear else validate_password(self.password_var.get())
+            strategy = replace(self.strategy, secondary_password=password)
+            save_strategy(strategy)
+        except (OSError, ValueError) as exc:
+            self._append_log(f'二级密码未保存：{exc}')
+            return False
+        self.strategy = strategy
+        self.password_var.set(password)
+        self._append_log('二级密码已使用当前 Windows 账户加密保存。' if password else '已清除已保存的二级密码。')
+        return True
+
     def _set_buttons(self, enabled: bool):
         state = "normal" if enabled else "disabled"
         self.observe_btn.configure(state=state)
@@ -1115,6 +1205,8 @@ class DashboardApp:
         if hasattr(self, '_training_solo'):
             self._training_solo.configure(state=state)
         self.start_btn.configure(state=state)
+        for widget in (self.password_entry, self.password_save, self.password_clear):
+            widget.configure(state=state)
 
     BP_TIP = ("获取 BP 的经验提示（以结算为准）\n"
               "10:00–17:00：每局需拾取物品。\n"
@@ -1128,7 +1220,17 @@ class DashboardApp:
         damage = f'{state.total_damage:,}' if state.damage_matches else '—'
         self.damage_var.set(f'BP {bp}    ·    伤害 {damage}')
 
+    def _recover_settings(self, session, stage):
+        try:
+            if session.recover_pending():
+                self._append_log(f'{stage}：已自动恢复任务前的 PUBG 配置。')
+        except Exception as exc:
+            # 恢复失败不能阻止打开设置页，也不能阻止正常退出控制台。
+            self._append_log(f'{stage}：未自动恢复 PUBG 配置。{exc}')
+            self._show_recovery_notice(session.path, str(exc))
+
     def _start_initialize(self):
+        self._recover_settings(AutoGameSession(), '启动检查')
         self._append_log("正在初始化视觉控制器…")
         self.worker = threading.Thread(target=self._initialize_worker, daemon=True)
         self.worker.start()
@@ -1269,12 +1371,19 @@ class DashboardApp:
                 paused = self.controller.is_paused
                 self.pause_btn.configure(text="继续" if paused else "暂停")
                 title = "已暂停" if paused else "运行中"
-                self._set_status(title, self.mode_label.cget("text"), self.AMBER if paused else self.CYAN)
+                hint = getattr(self.controller, 'pause_hint', '') if paused else ''
+                self._set_status(title, hint or self.mode_label.cget("text"), self.AMBER if paused else self.CYAN)
         if not self.closing:
             self.root.after(500, self._refresh_runtime)
 
     def _launch_worker(self, title, target):
         if self.closing or self.started_at or not self.controller or (self.worker and self.worker.is_alive()):
+            return
+        try:
+            password = validate_password(self.password_var.get())
+        except ValueError as exc:
+            self._set_status("无法启动", str(exc), self.AMBER)
+            self._append_log(str(exc))
             return
         self.stopping = False
         self.runtime_var.set("00:00:00")
@@ -1303,8 +1412,9 @@ class DashboardApp:
         self.controller.landing_click = self._auto_running and self.plan.fireEnabled
         self.controller.landing_interval = self.plan.fireIntervalSec
         strategy = self.strategy
-        self.controller.strategy = strategy
-        self.controller.secondary_password = strategy.secondary_password or Config.SECONDARY_PASSWORD
+        self.controller.strategy = replace(strategy, secondary_password='')
+        self.controller.secondary_password = password
+        self.controller.password_attempted = False
         if title == "靶场测试":
             self._append_log(
                 f'细节设置：靶场测试 · 训练岛目标 {strategy.training_area} · '
@@ -1352,11 +1462,16 @@ class DashboardApp:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                     watcher.start()
                     target()
+            except ProfileRecoveryError as exc:
+                failed = True
+                out.write(str(exc))
+                self.events.put(lambda path=self._session_path, msg=str(exc): self._show_recovery_notice(path, msg))
             except Exception:
                 failed = True
                 out.write(traceback.format_exc())
             finally:
                 watch.set()
+                self.controller.secondary_password = ''
                 self.controller.request_stop()
                 from core.screen_ocr import close_ocr
                 with contextlib.suppress(OSError):
@@ -1414,6 +1529,10 @@ class DashboardApp:
         path = getattr(self, '_session_path', None)
         session = AutoGameSession(path) if path else AutoGameSession()
         session.begin()
+        if getattr(self, '_recovery_path', None) is not None:
+            self.events.put(lambda path=session.path: self._clear_recovery_notice(path))
+        if getattr(self, '_pending_restores', None):
+            self._pending_restores.pop(session.path, None)
         bot.game_session = session
         try:
             if bot.running:
@@ -1423,7 +1542,12 @@ class DashboardApp:
             try:
                 bot.request_stop()
             finally:
-                session.finish()
+                try:
+                    session.finish()
+                except ProfileRecoveryError:
+                    # 只记录收尾失败的本次会话。关闭控制台时不能再次发送 WM_CLOSE。
+                    self._pending_restores[session.path] = session
+                    raise
 
     def _poll_hotkeys(self):
         # Tk 主线程处理按下沿：按住不重复触发，初始化和收尾期间不能启动新任务。
@@ -1540,6 +1664,9 @@ class DashboardApp:
             self._set_status("正在退出", "正在等待当前任务结束", self.AMBER)
             self.root.after(100, self._finish_close)
             return
+        for session in self._pending_restores.values():
+            self._recover_settings(session, '退出检查')
+        self._pending_restores.clear()
         if self.yolo_overlay is not None:
             with contextlib.suppress(Exception):
                 self.yolo_overlay.destroy()

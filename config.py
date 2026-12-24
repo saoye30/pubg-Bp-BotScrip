@@ -32,7 +32,6 @@ class Config:
     REF_HEIGHT = 1000
     MAP_SIZE = 1050
     JUMP_DISTANCE_THRESHOLD = 150
-    SECONDARY_PASSWORD = ""  # 例如"你的二级密码"
     # --- BP 跳伞点位由本地模板动态载入；不再内置旧地图坐标 ---
     TARGET_POINTS = []
 

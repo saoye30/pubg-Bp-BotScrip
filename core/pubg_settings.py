@@ -1,11 +1,14 @@
 """Read-only diagnostics and guarded edits for PUBG GameUserSettings.ini."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import tempfile
+from time import monotonic, sleep
 
 
 FIXED_FPS = 60
@@ -214,6 +217,27 @@ def apply_settings(path: str | Path, *, fps: int | None = None, scale: int | Non
     return backup
 
 
+class ProfileRecoveryError(RuntimeError):
+    """旧备份尚未安全恢复；保持两份文件不变，交给用户处理。"""
+
+
+@contextmanager
+def _profile_guard(path):
+    # 在 Steam 尚未创建游戏进程时，也不能把另一个控制台的活动备份当成遗留备份。
+    # 只利用 Windows 命名对象的独占创建和句柄生命周期，进程异常退出后自动释放。
+    import win32api
+    import win32event
+    import winerror
+    key = sha256(os.fsencode(os.path.normcase(path.resolve()))).hexdigest()
+    handle = win32event.CreateMutex(None, False, 'Local\\PubgBpSettings-' + key)
+    try:
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            raise ProfileRecoveryError('另一个任务正在使用这份 PUBG 配置，请先停止该任务。')
+        yield
+    finally:
+        handle.Close()
+
+
 class AutoGameSession:
     """F10 / F8 任务会话。仅关闭经窗口和进程双重核实的游戏。"""
     def __init__(self, path=None):
@@ -223,6 +247,7 @@ class AutoGameSession:
         self.owns_backup = False
         self.already_running = False
         self.launched = False
+        self._lease = ExitStack()
 
     def _checked_path(self):
         path = self.path
@@ -230,11 +255,55 @@ class AutoGameSession:
             raise FileNotFoundError('请选择有效的 PUBG GameUserSettings.ini，未启动任务。')
         return path
 
-    def begin(self):
+    def recover_pending(self):
+        """启动或关闭时只做安全恢复，不启动游戏，也不向任何进程发送关闭消息。"""
+        if self.path is None:
+            return False
         path = self._checked_path()
         backup = path.with_suffix('.ini.afk-backup')
-        if backup.exists() or backup.is_symlink():
-            raise RuntimeError(f'存在未恢复的任务备份，请完全退出 PUBG 后在设置中恢复或归档：{backup}')
+        if not backup.exists() and not backup.is_symlink():
+            return False
+        with _profile_guard(path):
+            return self._recover_locked(path, backup)
+
+    def _recover_locked(self, path, backup):
+        if not backup.exists() and not backup.is_symlink():
+            return False
+        try:
+            if backup.is_symlink() or not backup.is_file() or not read_values(backup):
+                raise ValueError('任务备份无效。')
+            original = backup.read_bytes()
+            current = path.read_bytes()
+            if self.backup is not None and original != self.original:
+                raise ValueError('本次任务备份内容已变化。')
+            # 对照上次任务可能使用的两种窗口模式，不依赖现在连接的显示器。
+            borderless = fixed_config(original, FIXED_SIZE)
+            if current not in (original, borderless) and current != fixed_config(original, (2560, 1440)):
+                raise ValueError('当前配置与临时配置不一致，可能有手动修改。')
+            if game_running():
+                raise ProfileRecoveryError('PUBG 仍在运行，已保留备份。请完全退出游戏后再启动任务。')
+            if (path.is_symlink() or backup.is_symlink() or backup.read_bytes() != original
+                    or path.read_bytes() != current):
+                raise ValueError('校验期间配置或备份发生变化。')
+            os.replace(backup, path)
+            return True
+        except (OSError, ValueError) as exc:
+            raise ProfileRecoveryError(
+                f'{exc} 未自动覆盖。请在「PUBG 配置」中选择「归档旧备份」保留当前设置，'
+                f'或「恢复任务备份」使用原设置。备份：{backup}') from exc
+
+    def begin(self):
+        path = self._checked_path()
+        with ExitStack() as lease:
+            lease.enter_context(_profile_guard(path))
+            backup = path.with_suffix('.ini.afk-backup')
+            if self._recover_locked(path, backup):
+                print('启动任务前：已自动恢复上次任务的 PUBG 设置。')
+            self._begin_locked(path, backup)
+            if self.owns_backup:
+                self._lease = lease.pop_all()
+
+    def _begin_locked(self, path, backup):
         original = path.read_bytes()
         self.already_running = game_running()
         size = display_size(running=self.already_running)
@@ -283,26 +352,30 @@ class AutoGameSession:
 
     def restore_pending(self):
         """手动恢复上次超时留下的备份，不能用于写入运行中的游戏。"""
-        backup = self._checked_path().with_suffix('.ini.afk-backup')
-        if not backup.is_file() or backup.is_symlink() or not read_values(backup):
-            raise ValueError('未找到可用的任务备份。')
-        fixed_config(backup.read_bytes())  # Validate the original section without changing its bytes.
-        if game_running():
-            raise RuntimeError('请先完全退出 PUBG，再恢复任务备份。')
-        os.replace(backup, self.path)
+        path = self._checked_path()
+        with _profile_guard(path):
+            backup = path.with_suffix('.ini.afk-backup')
+            if not backup.is_file() or backup.is_symlink() or not read_values(backup):
+                raise ValueError('未找到可用的任务备份。')
+            fixed_config(backup.read_bytes())  # Validate the original section without changing its bytes.
+            if game_running():
+                raise RuntimeError('请先完全退出 PUBG，再恢复任务备份。')
+            os.replace(backup, self.path)
 
     def archive_pending(self):
         """Explicitly keep current settings and retain the old backup under a unique name."""
-        backup = self._checked_path().with_suffix('.ini.afk-backup')
-        if not backup.is_file() or backup.is_symlink():
-            raise FileNotFoundError('未找到任务备份。')
-        if self.owns_backup or game_running():
-            raise RuntimeError('请先停止任务并完全退出 PUBG，再归档任务备份。')
-        stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-        archive = backup.with_name(f'{backup.stem}.{stamp}.afk-backup')
-        os.link(backup, archive)
-        backup.unlink()
-        return archive
+        path = self._checked_path()
+        with _profile_guard(path):
+            backup = path.with_suffix('.ini.afk-backup')
+            if not backup.is_file() or backup.is_symlink():
+                raise FileNotFoundError('未找到任务备份。')
+            if self.owns_backup or game_running():
+                raise RuntimeError('请先停止任务并完全退出 PUBG，再归档任务备份。')
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            archive = backup.with_name(f'{backup.stem}.{stamp}.afk-backup')
+            os.link(backup, archive)
+            backup.unlink()
+            return archive
 
     def attach(self, hwnd):
         import psutil
@@ -336,10 +409,16 @@ class AutoGameSession:
         if not self.owns_backup:
             return
         try:
+            deadline = None
             if self.launched and self.process is not None:
+                deadline = monotonic() + 30
                 self._close_game()
-            if game_running():
-                raise RuntimeError('仍有 PUBG 进程，禁止覆盖运行中的设置。')
+            # 窗口进程退出后，其他同名进程可能仍在收尾。共用 30 秒，不关闭其他进程。
+            while game_running():
+                remaining = deadline - monotonic() if deadline is not None else 0
+                if remaining <= 0:
+                    raise RuntimeError('仍有 PUBG 进程，禁止覆盖运行中的设置。')
+                sleep(min(.25, remaining))
             if self.path.is_symlink():
                 raise RuntimeError('配置路径已变更，拒绝还原。')
             if self.backup.is_symlink() or self.backup.read_bytes() != self.original:
@@ -347,7 +426,9 @@ class AutoGameSession:
             if (not self.launched or self.process is None) and self.path.exists() and self.path.read_bytes() not in (self.prepared, self.original):
                 raise RuntimeError('未接管游戏，配置被其他程序修改。')
             os.replace(self.backup, self.path)
-            self.owns_backup = False
             print('任务结束：已恢复启动前的 PUBG 设置。')
         except Exception as exc:
-            raise RuntimeError(f'{exc} 未恢复配置，备份保留在：{self.backup}') from exc
+            raise ProfileRecoveryError(f'{exc} 未恢复配置，备份保留在：{self.backup}。退出控制台或下次启动时将再次安全检查。') from exc
+        finally:
+            self.owns_backup = False
+            self._lease.close()

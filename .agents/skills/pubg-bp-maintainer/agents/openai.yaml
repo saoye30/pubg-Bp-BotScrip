@@ -1,0 +1,7 @@
+interface:
+  display_name: "PUBG BP 项目维护"
+  short_description: "按本仓库规范修复问题、开发功能、分配子任务并执行隔离回归测试"
+  default_prompt: "请使用 $pubg-bp-maintainer 处理本仓库的改动，按需要分配独立子任务，并报告实际验证结果。"
+
+policy:
+  allow_implicit_invocation: true

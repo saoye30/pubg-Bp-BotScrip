@@ -6,12 +6,15 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 
 from core import keybinds
+from core.lobby import LobbyTabs
+from core.strategy import StrategySettings
 from logic.bot import PUBGSmartMarkerV9
 
 
 class RunSafetyTests(unittest.TestCase):
     def setUp(self):
         bot = self.bot = PUBGSmartMarkerV9.__new__(PUBGSmartMarkerV9)
+        bot.strategy = StrategySettings()
         bot.running = True
         bot.is_paused = False
         bot.pubg_hwnd = 101
@@ -33,6 +36,38 @@ class RunSafetyTests(unittest.TestCase):
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
         self.up = self.enterContext(patch('logic.bot.pydirectinput.keyUp', return_value=True))
+
+    def test_end_key_does_not_interrupt_task(self):
+        bot = self.bot
+        del bot.check_interrupt
+        bot.check_power_safe = Mock(return_value=True)
+        bot._key_down = Mock(side_effect=lambda vk: vk == 0x23)  # VK_END
+        self.assertFalse(bot.check_interrupt())
+        self.assertTrue(bot.running)
+        self.assertFalse(bot.is_paused)
+        bot.request_stop()
+        self.assertTrue(bot.check_interrupt())
+
+    def test_empty_password_never_uses_a_fallback_or_clicks(self):
+        self.bot.secondary_password = ''
+        self.bot.find_image = Mock(return_value=(True, .99, (100, 100)))
+        self.assertTrue(self.bot.handle_password_input(Mock(), {}))
+        self.bot.human_click.assert_not_called()
+        self.down.assert_not_called()
+        self.assertFalse(self.bot.running)
+
+    def test_password_is_not_logged_and_focus_loss_cancels_input(self):
+        self.bot.secondary_password = 'private-test-value'
+        self.bot.find_image = Mock(return_value=(True, .99, (100, 100)))
+        self.foreground.side_effect = [101, 101, 102]
+        info = {'screen_pos': (0, 0), 'border': (0, 0), 'real_client_size': (1280, 720)}
+        with patch('builtins.print') as log:
+            self.assertTrue(self.bot.handle_secondary_password(Mock(), info))
+        self.assertNotIn(self.bot.secondary_password, str(log.call_args_list))
+        self.assertEqual(self.down.call_count, 1)
+        self.assertEqual(self.up.call_count, 1)
+        self.assertTrue(self.bot.running)
+        self.assertTrue(self.bot.is_paused)
 
     def test_stopped_before_launch_does_not_touch_game(self):
         self.bot.request_stop()
@@ -57,7 +92,16 @@ class RunSafetyTests(unittest.TestCase):
         self.bot.bring_pubg_to_front.assert_called_once()
         self.bot.human_key_tap.assert_not_called()
 
+    def test_cold_start_without_activity_never_presses_escape(self):
+        self.bot.bring_pubg_to_front.return_value = True
+        self.bot.capture_game_screen.return_value = (np.zeros((1080, 1920, 3), np.uint8), {})
+        self.bot.find_image = Mock(return_value=(True, 1, (1, 2)))
+        self.assertTrue(self.bot._launch_or_wait_for_pubg())
+        self.bot.human_key_tap.assert_not_called()
+
     def test_stop_during_popup_cleanup_cancels_remaining_keys(self):
+        self.bot.activity_popup = Mock()
+        self.bot.activity_popup.visible.return_value = True
         self.bot.bring_pubg_to_front.return_value = True
         self.bot.capture_game_screen.return_value = (object(), {})
         self.bot.find_image = Mock(return_value=(True, 1, (1, 2)))
@@ -72,6 +116,25 @@ class RunSafetyTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.launch.assert_not_called()
         self.bot.human_key_tap.assert_not_called()
+
+    def test_training_cold_start_requests_steam_once_without_input(self):
+        self.bot.bring_pubg_to_front.side_effect = [False, True]
+        self.assertTrue(self.bot._launch_or_wait_for_pubg(window_only=True))
+        self.launch.assert_called_once_with('steam://rungameid/578080')
+        self.bot.human_key_tap.assert_not_called()
+        self.bot.human_click.assert_not_called()
+        self.bot.capture_game_screen.assert_not_called()
+
+    def test_training_rejects_cursor_lobby_and_loading(self):
+        self.bot.training_vision = Mock()
+        self.bot.training_vision.standing.return_value = True
+        self.bot.capture_game_screen.return_value = (object(), {})
+        with patch('logic.bot.cursor_visible', return_value=True) as cursor:
+            self.assertFalse(self.bot.training_ready())
+            cursor.return_value = False
+            for page in ('start_btn', 'password', 'loading', 'training'):
+                self.bot.find_image = Mock(side_effect=lambda frame, name: (name == page, 1, None))
+                self.assertEqual(self.bot.training_ready(), page == 'training')
 
     def test_unconfirmed_startup_never_sends_keys(self):
         self.bot.bring_pubg_to_front.return_value = True
@@ -105,6 +168,60 @@ class RunSafetyTests(unittest.TestCase):
         self.run_auto_offline(True, [0, 121, 301])
         self.bot.capture_game_screen.assert_called_once()
 
+    def test_match_requires_fresh_button_and_uses_latest_window_position(self):
+        bot = self.bot
+        bot.mode_vision = Mock()
+        bot.mode_vision.detect.side_effect = lambda frame, info: None if frame == 'loading' else LobbyTabs('normal', {})
+        bot._human_click = Mock()
+        bot._human_react = Mock()
+        info = {'screen_pos': (110, 50), 'border': (0, 0), 'real_client_size': (1280, 720)}
+        bot.capture_game_screen.return_value = (Mock(), info)
+        bot.find_image = Mock(side_effect=[(False, .4, None), (True, .99, (400, 540)),
+                                           (True, .99, (960, 540))])
+        self.assertFalse(bot._confirm_match_button((960, 540)))
+        self.assertFalse(bot._confirm_match_button((960, 540)))
+        bot._human_click.assert_not_called()
+        self.assertTrue(bot._confirm_match_button((961, 540)))
+        bot._human_click.assert_called_once_with(750, 410)
+        self.foreground.return_value = 999
+        self.assertFalse(bot._confirm_match_button((960, 540)))
+        self.assertTrue(bot.running)
+        self.assertTrue(bot.is_paused)
+        self.assertEqual(bot._human_click.call_count, 1)
+
+    def test_stuck_lobby_stops_after_three_attempts_and_loading_resets_limit(self):
+        bot = self.bot
+        bot.bring_pubg_to_front.return_value = True
+        bot._match_requested = False
+        bot._allow_match = Mock(return_value=True)
+        bot._lobby_side_tasks = Mock(return_value=True)
+        bot.handle_endgame = Mock(return_value=False)
+        bot.damage_gate = Mock()
+        bot._wait_while_running = Mock(return_value=True)
+        bot.mode_vision = Mock()
+        bot.mode_vision.detect.side_effect = lambda frame, info: None if frame == 'loading' else LobbyTabs('normal', {})
+        bot._human_click = Mock()
+        bot._human_react = Mock()
+        info = {'screen_pos': (0, 0), 'border': (0, 0), 'real_client_size': (1280, 720)}
+        # 正常请求两次后进入加载；新一轮连续三次仍在原页面，再看见按钮就停止。
+        frames = ['start_btn'] * 4 + ['loading'] + ['start_btn'] * 7
+        bot.capture_game_screen.side_effect = [(frame, info) for frame in frames]
+        bot.find_image = Mock(side_effect=lambda frame, name: (frame == name, .99, (960, 540)))
+        self.run_auto_offline(True, range(100))
+        bot.damage_gate.begin.assert_called_once()
+        self.assertEqual(bot._human_click.call_args_list, [call(640, 360)] * 5)
+        self.assertEqual(bot.capture_game_screen.call_count, len(frames))
+
+    def test_missing_leave_button_does_not_click_a_fixed_position(self):
+        bot = self.bot
+        bot.find_best_target = Mock(return_value=({'id': 1, 'name': 'test'}, (2, 3), 151))
+        bot.convert_to_screen = Mock(return_value=(123, 456))
+        bot.find_image = Mock(return_value=(False, .1, None))
+        bot._human_click = Mock()
+        self.assertFalse(bot.smart_mark([], {}))
+        bot._human_click.assert_not_called()
+        self.assertFalse(bot.running)
+
     def test_release_failure_preserves_old_binding_for_retry(self):
         self.bot._ground_keys = {'w': True}
         self.up.side_effect = [False, True]
@@ -133,6 +250,13 @@ class RunSafetyTests(unittest.TestCase):
         self.bot.human_click.assert_not_called()
         self.bot.wait_for_jump.assert_not_called()
         self.bot.convert_to_screen.return_value = (100, 200)
+        mark = self.enterContext(patch('logic.bot.LandingMap.mark_jump', return_value=False))
+        self.assertFalse(self.bot.smart_mark([], {}))
+        self.bot.wait_for_jump.assert_not_called()
+        self.assertEqual(mark.call_count, 3)
+        self.assertFalse(self.bot.running)
+        self.bot.running = True
+        mark.return_value = True
         for result in (False, None, True):
             self.bot.wait_for_jump.return_value = result
             self.assertIs(self.bot.smart_mark([], {}), result is True)

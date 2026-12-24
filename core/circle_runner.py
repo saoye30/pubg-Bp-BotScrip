@@ -5,18 +5,23 @@
   1) 按 M 开大地图，等 `naozhong.png` 出现；
   2) 识别白圈（RANSAC）与玩家黄点（黄块质心）；
   3) 圈内 -> 关图等待；圈外且满足进圈方式/阶段/确认次数 -> 算进圈终点；
-  4) 在地图上右键标出终点 -> 关图 -> 空格起身 -> 罗盘对准 -> Shift+W 跑一段 -> 停步 -> 按 Z 趴下。
+  4) 标点关图后，留守状态交给地面逻辑寻门；普通导航则起身、对准、跑动和蹲下。
 地图 ROI / 白圈 / 黄点阈值均来自原版 build_default_config() 的 circle_* 默认值。
 """
 from __future__ import annotations
 
+import math
 import time
 
+from core.map_vision import player_position
+from core.ground import run_with_obstacles
+
 from core import humanize
+from core.display import map_to_virtual, map_view
 from core.circle import (MAP_ROI, decide, find_player_centroid, find_safe_zone_circle, load_phase_templates,
                          phase_from_template)
 
-CHECK_INTERVAL = 2.0
+CHECK_INTERVAL = 8.0
 SETTLE_SECONDS = 0.4
 MAP_OPEN_TIMEOUT = 4.0
 BRAKE_SECONDS = 0.18
@@ -78,7 +83,7 @@ class CircleRunner:
             self.bot.human_key_tap(key)
 
     # ---- 主入口 ----
-    def tick(self, now=None):
+    def tick(self, now=None, *, shelter=False):
         """由地面主循环定期调用；返回 True 表示本轮执行了进圈动作。"""
         now = time.monotonic() if now is None else now
         if now < self.next_check:
@@ -86,26 +91,44 @@ class CircleRunner:
         strategy = getattr(self.bot, 'strategy', None)
         if strategy is None or not getattr(strategy, 'circle_loop', True):
             return False
-        self.next_check = now + self.interval
+        interval = max(self.interval, 8) if shelter else self.interval
+        started = time.monotonic()
+        try:
+            return self._check_circle(strategy, shelter)
+        finally:
+            # 截图、识别和关图耗时不能吃掉冷却，否则慢机器刚关图就会再开。
+            self.next_check = now + (time.monotonic() - started) + interval
+
+    def _check_circle(self, strategy, shelter):
         if self._stopped():
             return False
 
         img, info = self._map_open()
         if img is None:
+            self.outside = 0
             print('跑圈：未能打开大地图，等待下一轮。')
             return False
-        circle = find_safe_zone_circle(img, MAP_ROI)
-        player = find_player_centroid(img, MAP_ROI)
-        phase = phase_from_template(img, PHASE_ROI, self._templates())
+        corrected = map_view(img, info)
+        circle = find_safe_zone_circle(corrected, MAP_ROI)
+        if shelter:
+            # 区分实心玩家圆点与已有的空心黄标，不能把房屋标点当作人物。
+            x, y, w, h = MAP_ROI
+            local = player_position(corrected[y:y+h, x:x+w])
+            player = (x + local[0], y + local[1]) if local is not None else None
+        else:
+            player = find_player_centroid(corrected, MAP_ROI)
+        phase = None if shelter else phase_from_template(img, PHASE_ROI, self._templates())
         self.last_circle, self.last_player, self.last_phase = circle, player, phase
         if circle is None or player is None:
+            self.outside = 0
             self._close_map()
             print('跑圈：未识别到安全区或玩家，关闭地图等待下一轮。')
             return False
 
         self.outside = self.outside + 1 if not circle.contains(player) else 0
         decision = self.last_decision = decide(
-            circle, player, entry_mode=strategy.circle_entry_mode,
+            circle, player, entry_mode=('持续进圈' if shelter and strategy.circle_entry_mode != '原地等死'
+                                        else strategy.circle_entry_mode),
             target_mode=strategy.circle_target_mode, phase=phase, outside_count=self.outside)
         if decision.action != 'run' or decision.target is None:
             self._close_map()
@@ -114,21 +137,33 @@ class CircleRunner:
             return False
 
         print(f'跑圈：{decision.reason}')
-        self._mark_target(info, decision.target)
-        self._close_map()
+        target = decision.target
+        if shelter:
+            mx, my = info['map_offset']
+            houses = [(mx + p['x'], my + p['y']) for p in self.bot.target_points if p.get('kind') == 'house']
+            target = min((xy for xy in houses if circle.contains(xy, -12)),
+                         key=lambda xy: math.dist(player, xy), default=target)
+        try:
+            marked = self._mark_target(info, target)
+        finally:
+            self._close_map()
+        if not marked or self._stopped():
+            return False
+        if shelter:
+            self.outside = 0
+            return True  # 地面状态机先找出口，不能对着关好的门直接跑。
         self._stand_up()
-        self._align(info)
-        self._run()
+        if not self._align(info) or not self._run():
+            return False
         self.outside = 0
         return True
 
     def _mark_target(self, info, target):
         """地图还开着：把进圈终点右键标出来（坐标是 1920×1080 虚拟客户区）。"""
-        x, y = self.bot.virtual_to_real_screen(target[0], target[1], info)
-        if x is None or y is None:
-            return
-        self.bot._human_click(x, y, button='right')
-        self._wait(0.4)
+        x, y = self.bot.virtual_to_real_screen(*map_to_virtual(info, *target), info)
+        if x is None or y is None or self._stopped() or not self.bot._ground_input_allowed():
+            return False
+        return self.bot._human_click(x, y, button='right') is not False and self._wait(.4)
 
     def _stand_up(self):
         # 原版 circle_stand_up_before_run：先空格起身
@@ -138,19 +173,11 @@ class CircleRunner:
     def _align(self, info):
         """关图后用罗盘把标点方向对准正前方。"""
         self._wait(0.3)
-        self.bot.compass_align(info)
+        return self.bot.compass_align(info)
 
     def _run(self):
-        """Shift+W 朝标点跑一段（跑动途中不打断、不判断），然后停步按 Z 趴下。"""
-        started = time.monotonic()
-        self._set_move('shift', True)
-        self._set_move('w', True)
-        try:
-            while time.monotonic() - started < self.run_seconds and not self._stopped():
-                time.sleep(0.1)
-        finally:
-            self._set_move('w', False)
-            self._set_move('shift', False)
+        if not run_with_obstacles(self.bot, self._set_move, self.run_seconds):
+            return False
         self._wait(BRAKE_SECONDS)
         self.bot._ground_press('c')
-        self._wait(0.3)
+        return self._wait(.3)

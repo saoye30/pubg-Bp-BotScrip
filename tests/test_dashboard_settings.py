@@ -1,0 +1,215 @@
+"""在隐藏的 Tk 窗口中操作实际控件，不初始化游戏控制器，也不读写本机设置。"""
+import tkinter as tk
+from tkinter import ttk
+from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from core.strategy import StrategySettings
+from core.task_plan import TaskPlan, apply_profile, load_plan, save_plan
+from main import DashboardApp
+
+
+def children(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from children(child)
+
+
+class DashboardSettingsTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        points = [dict(map=name, point_type='house' if name == '萨诺' else 'bp',
+                       point_id=1, x=600+i, y=320, priority=0, resource_path_raw=None)
+                  for i, name in enumerate(('艾伦格', '米拉玛', '荣都', '萨诺', '泰戈', '维寒迪'))]
+        with patch.object(DashboardApp, '_start_initialize'), patch.object(DashboardApp, '_poll_hotkeys'), \
+                patch('main.load_plan', return_value=(TaskPlan(profile='泰戈 · BP'), points)), \
+                patch('main.load_strategy', return_value=StrategySettings()):
+            self.app = DashboardApp(root)
+            self.app.open_details()
+        self.options = {w.cget('text'): w for w in children(self.app.details_page)
+                        if isinstance(w, tk.Checkbutton)}
+
+    def test_bp_card_distinguishes_unknown_zero_and_confirmed_total(self):
+        from core.damage import DamageState
+        gate = SimpleNamespace(state=DamageState(total_matches=5))
+        self.app.controller = SimpleNamespace(damage_gate=gate)
+        with patch.object(self.app.root, 'after'):
+            self.app.open_stats()
+            self.assertEqual(self.app._stats_values[2].get(), '—')
+            gate.state = DamageState(total_matches=6, bp_matches=1, last_bp=0)
+            self.app._refresh_stats_page()
+            self.assertEqual(self.app._stats_values[2].get(), '0')
+            self.assertIn('+0', self.app._bp_hint.get())
+            gate.state = DamageState(total_matches=8, bp_matches=2, total_bp=1234)
+            self.app._refresh_stats_page()
+            self.assertEqual(self.app._stats_values[2].get(), '1,234')
+            self.assertIn('上局 BP：未确认', self.app._bp_hint.get())
+            self.assertIn('2 / 8', self.app._bp_hint.get())
+
+    def test_resolution_follows_client_without_writing_settings(self):
+        with patch('main.locate_settings', return_value=None), patch('main.apply_pubg_settings') as write, \
+                patch.object(self.app, '_build_hotkeys_page'):
+            self.app.open_settings()
+            write.assert_not_called()
+        labels = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Label)]
+        self.assertTrue(any('分辨率自动跟随' in label for label in labels))
+        buttons = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Button)]
+        self.assertFalse(any('1080p' in title or '2K+' in title for title in buttons))
+
+    def test_mode_selection_and_fallback_follow_last_click(self):
+        for mode in ('街机模式', '竞技模式', '竞技模式', '普通模式'):
+            self.options[mode].invoke()
+            self.assertEqual(self.app._collect_details().mode_label, mode)
+        self.options['强制补点'].invoke()
+        self.assertEqual(self.app._collect_details().resource_fallback_mode, 'force_next')
+        self.options['空包补点'].invoke()
+        self.assertEqual(self.app._collect_details().resource_fallback_mode, 'empty_only')
+        self.assertFalse(self.app._collect_details().force_resource_fallback)
+
+    def test_team_lock_and_reset_preserve_planned_map(self):
+        self.options['组队'].invoke()
+        self.options['我是队长'].invoke()
+        self.assertTrue(self.app._collect_details().team_is_leader)
+        self.assertTrue(self.app._team_choice.instate(['disabled']))
+        self.options['组队'].invoke()
+        self.assertFalse(self.app._collect_details().team_is_leader)
+        self.options['竞技模式'].invoke()
+        self.app._reset_details()
+        self.assertTrue(self.app._team_choice.instate(['readonly', '!disabled']))
+        self.assertEqual(self.app._collect_details(), StrategySettings(map_name='泰戈'))
+
+    def test_map_selection_saves_plan_and_loads_only_selected_points(self):
+        app = self.app
+        combo = app._map_choice
+        self.assertTrue(combo.instate(['readonly', '!disabled']))
+        self.assertEqual(tuple(combo['values']), ('艾伦格', '米拉玛', '荣都', '萨诺', '泰戈', '维寒迪'))
+        self.assertIn('萨诺', app._map_summary.cget('text'))
+        combo.current(1)
+        app.open_details()
+        with TemporaryDirectory() as tmp, patch('main.save_strategy') as save_settings, \
+                patch('core.task_plan.REFERENCE', Path(tmp) / 'missing'):
+            path = Path(tmp) / 'test-plan.json'
+            with patch('main.save_plan', side_effect=lambda plan, rows: save_plan(plan, rows, path)):
+                self.assertTrue(app.save_details())
+            plan, points = load_plan(path)
+            self.assertEqual(plan.profile, '米拉玛 · BP')
+            self.assertEqual(save_settings.call_args.args[0].map_name, '米拉玛')
+            self.assertIn('米拉玛  |  1 个点位', app.plan_hint.get())
+            bot = SimpleNamespace()
+            apply_profile(bot, points, plan.profile)
+            self.assertEqual([t['x'] for t in bot.target_points], [181])
+
+    def test_plan_and_details_share_map_in_both_directions(self):
+        app = self.app
+        app.open_plan()
+        picker = next(w for w in children(app.plan_page) if isinstance(w, ttk.Combobox))
+        self.assertEqual(picker['values'], app._map_choice['values'])
+        app._map_choice.current(2)
+        self.assertEqual(picker.get(), '荣都')
+        picker.current(5)
+        save = next(w for w in children(app.plan_page) if isinstance(w, tk.Button) and w.cget('text') == '保存设置')
+        with patch('main.save_plan') as write:
+            save.invoke()
+            self.assertEqual(write.call_args.args[0].profile, '维寒迪 · BP')
+        app.open_details()
+        self.assertEqual(app._map_choice.get(), '维寒迪')
+        self.assertEqual(app.strategy.map_name, '维寒迪')
+
+    def test_training_save_does_not_commit_or_discard_bp_draft(self):
+        app = self.app
+        app._map_choice.current(1)
+        app.run_mode_var.set('test')
+        app._update_selected_mode()
+        self.assertFalse(app._auto_details.winfo_manager())
+        self.assertEqual(app._training_details.winfo_manager(), 'pack')
+        app._training_area_combo.set('城镇房区')
+        with patch('main.save_plan') as write, patch('main.save_strategy'):
+            self.assertTrue(app.save_details())
+            write.assert_not_called()
+        self.assertEqual(app.plan.profile, '泰戈 · BP')
+        self.assertEqual(app.strategy.training_area, '城镇房区')
+        app.run_mode_var.set('auto')
+        app._update_selected_mode()
+        self.assertEqual(app._map_choice.get(), '米拉玛')
+        self.assertFalse(app._training_details.winfo_manager())
+        self.assertEqual(app._collect_details().training_area, '城镇房区')
+
+    def test_failed_plan_write_keeps_previous_map(self):
+        app = self.app
+        app._map_choice.current(1)
+        with patch('main.save_plan', side_effect=OSError('只读')), patch('main.save_strategy') as write:
+            self.assertFalse(app.save_details())
+            self.assertEqual(write.call_args.args[0].map_name, '泰戈')
+        self.assertEqual(app.plan.profile, '泰戈 · BP')
+        self.assertIn('只读', app._detail_status.cget('text'))
+
+    def test_both_save_bars_are_outside_scrolling_content(self):
+        self.app.open_plan()
+        self.app.root.update_idletasks()
+        for page, title in ((self.app.details_page, '保存细节设置'), (self.app.plan_page, '保存设置')):
+            save = next(w for w in children(page) if isinstance(w, tk.Button) and w.cget('text') == title)
+            self.assertIs(save.master.master, page)
+            self.assertEqual(save.master.grid_info()['row'], 1)
+            self.assertTrue(any(isinstance(w, tk.Canvas) for w in page.winfo_children()))
+
+    def test_f10_and_mode_selection_do_not_interrupt_or_queue_after_training(self):
+        app = self.app
+        app.controller = Mock(keybinds={}, running=True)
+        app.controller.damage_gate.state.blocked = False
+        app.controller.damage_gate.state.rounds = ()
+        with patch('main.threading.Thread'), patch('core.keybinds.load'):
+            app.start_test()
+        app.worker.is_alive.return_value = False
+        with patch('main.ctypes.windll.user32') as user, patch('main.find_pubg_window', return_value=11), patch.object(app, '_launch_worker') as launch:
+            user.GetForegroundWindow.return_value = 11
+            for paused in (False, True):
+                app.controller.is_paused = paused
+                user.GetAsyncKeyState.return_value = 0
+                app._poll_f10()
+                user.GetAsyncKeyState.return_value = 0x8000
+                app._poll_f10()
+                app.run_mode_var.set('auto')
+                app._update_selected_mode()
+                self.assertEqual(app.start_btn.cget('state'), 'disabled')
+                self.assertEqual(app.start_btn.cget('text'), '启动')
+                app.start_btn.invoke()
+            app.controller.request_stop.assert_not_called()
+            app.stop_run()
+            app._run_finished()
+            launch.assert_not_called()
+            self.assertFalse(app.stopping)
+            self.assertEqual(app.start_btn.cget('state'), 'normal')
+            user.GetAsyncKeyState.return_value = 0
+            app._poll_f10()
+            user.GetAsyncKeyState.return_value = 0x8000
+            app._poll_f10()
+            launch.assert_called_once_with('全自动挂机', app._run_auto_session)
+
+    def test_f8_switches_detail_page_and_reports_only_training_settings(self):
+        app = self.app
+        app.controller = Mock()
+        app.controller.damage_gate.state.blocked = False
+        app.strategy = StrategySettings(training_area='城镇房区')
+        app.solo_var.set(True)
+        app.observe_var.set(False)
+        with patch('main.threading.Thread'), patch('core.keybinds.load'), patch.object(app, '_append_log') as log:
+            app.start_test()
+        self.assertEqual(app.run_mode_var.get(), 'test')
+        self.assertFalse(app._auto_details.winfo_manager())
+        self.assertEqual(app._training_details.winfo_manager(), 'pack')
+        self.assertTrue(app.controller.solo_enabled)
+        self.assertFalse(app.controller.observe_enabled)
+        self.assertFalse(app.controller.landing_click)
+        self.assertEqual(app._training_solo.cget('state'), 'disabled')
+        text = ' '.join(c.args[0] for c in log.call_args_list)
+        self.assertIn('靶场测试 · 训练岛目标 城镇房区', text)
+        self.assertNotIn('进圈', text)
+        self.assertNotIn('普通模式', text)

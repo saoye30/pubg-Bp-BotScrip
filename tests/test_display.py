@@ -1,0 +1,179 @@
+"""使用模拟窗口和内存图片检查客户区与坐标，不截取真实桌面。"""
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from core.display import (ClientArea, client_area, content_rect, describe_window, find_pubg_window,
+                          map_to_virtual, map_view, normalize_frame, screen_point)
+from core.mixins import MathMixin, WindowMixin
+
+
+class DisplayTests(unittest.TestCase):
+    def setUp(self):
+        self.gui = self.enterContext(patch('core.display.win32gui'))
+        self.gui.error = OSError
+        self.gui.IsWindow.return_value = True
+        self.gui.IsIconic.return_value = False
+        self.gui.GetClientRect.return_value = (0, 0, 1280, 720)
+        self.gui.ClientToScreen.return_value = (40, 61)
+        api = self.enterContext(patch('core.display.win32api'))
+        self.monitor = api.GetMonitorInfo
+        self.monitor.return_value = {'Monitor': (0, 0, 1920, 1080), 'Flags': 1}
+        self.grab = self.enterContext(patch('core.mixins.ImageGrab.grab'))
+        self.bot = WindowMixin()
+        self.bot.pubg_hwnd, self.bot.MAP_SIZE = 12, 1080
+
+    def test_discovery_rejects_dashboard_explorer_and_title_only_matches(self):
+        self.gui.IsWindowVisible.return_value = True
+        titles = {1: 'PUBG BP Bot · 控制中心', 2: 'pubg-Bp-BotScrip', 3: 'PUBG：绝地求生 ',
+                  4: 'PUBG: BATTLEGROUNDS', 5: 'PUBG：绝地求生 '}
+        self.gui.GetWindowText.side_effect = titles.get
+        self.gui.GetClassName.side_effect = lambda h: 'UnrealWindow' if h in (4, 5) else 'TkTopLevel'
+        handles = [1, 2, 3, 4]
+        self.gui.EnumWindows.side_effect = lambda callback, arg: [callback(h, arg) for h in handles]
+        names = {1: 'pythonw.exe', 2: 'explorer.exe', 3: 'steam.exe', 4: 'other.exe', 5: 'TslGame.exe'}
+        with patch('core.display.win32process.GetWindowThreadProcessId', side_effect=lambda h: (0, h)), \
+                patch('core.display.psutil.Process') as proc:
+            from unittest.mock import Mock
+            proc.side_effect = lambda pid: Mock(**{'name.return_value': names[pid]})
+            self.assertEqual(find_pubg_window(), 0)
+            handles.append(5)
+            self.assertEqual(find_pubg_window(), 5)
+            self.gui.IsWindowVisible.side_effect = lambda h: h != 5
+            self.assertEqual(find_pubg_window(), 0)
+
+    def test_bring_pubg_to_front_uses_verified_foreground_request(self):
+        self.bot.find_pubg_window = lambda: 12
+        with patch('core.mixins.win32gui') as focus_gui:
+            focus_gui.IsWindow.return_value = True
+            focus_gui.IsIconic.return_value = False
+            focus_gui.GetForegroundWindow.side_effect = [99, 12]
+            self.assertTrue(self.bot.bring_pubg_to_front())
+        focus_gui.BringWindowToTop.assert_called_once_with(12)
+        focus_gui.SetForegroundWindow.assert_called_once_with(12)
+        focus_gui.SetWindowPos.assert_not_called()
+
+    def test_bring_pubg_to_front_does_not_attach_threads_or_force_topmost(self):
+        self.bot.find_pubg_window = lambda: 12
+        with patch('core.mixins.win32gui') as focus_gui, patch('core.mixins.time.sleep'), patch('builtins.print'):
+            focus_gui.IsWindow.return_value = True
+            focus_gui.IsIconic.return_value = False
+            focus_gui.GetForegroundWindow.return_value = 99
+            self.assertFalse(self.bot.bring_pubg_to_front())
+        self.assertEqual(focus_gui.SetForegroundWindow.call_count, 3)
+        focus_gui.SetWindowPos.assert_not_called()
+
+    def test_capture_and_screen_points_use_same_real_origin(self):
+        self.grab.return_value = Image.new('RGB', (1280, 720), (10, 20, 30))
+        frame, info = self.bot.capture_game_screen()
+        self.grab.assert_called_once_with(bbox=(40, 61, 1320, 781), all_screens=False)
+        self.assertEqual(frame.shape, (1080, 1920, 3))
+        self.assertEqual(frame[0, 0].tolist(), [30, 20, 10])
+        self.assertEqual(screen_point(info, 960, 540), (680, 421))
+        self.assertEqual(MathMixin().convert_to_screen((540, 540), info), (680, 421))
+
+    def test_secondary_monitor_and_negative_coordinates(self):
+        self.monitor.return_value = {'Monitor': (-1920, 0, 0, 1080), 'Flags': 0}
+        self.gui.ClientToScreen.return_value = (-1800, 40)
+        self.grab.return_value = Image.new('RGB', (1280, 720))
+        _, info = self.bot.capture_game_screen()
+        self.grab.assert_called_once_with(bbox=(-1800, 40, -520, 760), all_screens=True)
+        self.assertEqual(screen_point(info, 960, 540), (-1160, 400))
+
+    def test_all_common_resolutions_are_automatically_supported(self):
+        for width, height in ((1280, 720), (1920, 1080), (2560, 1440),
+                              (3840, 2160), (1280, 800), (3440, 1440)):
+            frame = np.zeros((height, width, 3), dtype=np.uint8)
+            normalized = normalize_frame(frame, (width, height))
+            self.assertEqual(normalized.shape, (1080, 1920, 3))
+            info = ClientArea((17, -23), (width, height), False).window_info(1080)
+            self.assertEqual(screen_point(info, 960, 540), (17 + width // 2, -23 + height // 2))
+            self.assertFalse(ClientArea((0, 0), (width, height), True).warning)
+
+    def test_resize_and_move_between_frames_updates_off_center_clicks(self):
+        self.monitor.return_value = {'Monitor': (0, 0, 4096, 2304), 'Flags': 1}
+        for width, height, x, y in [(1920, 1080, 0, 0), (2560, 1440, 57, 63),
+                                   (3840, 2160, 0, 0), (1366, 768, 45, 60), (1280, 800, 21, 8)]:
+            with self.subTest(size=(width, height)):
+                self.gui.GetClientRect.return_value = (0, 0, width, height)
+                self.gui.ClientToScreen.return_value = (x, y)
+                shot = Image.new('RGB', (width, height), (25, 25, 25))
+                px, py = width * 7 // 8, height // 4
+                shot.paste((200, 0, 0), (px-4, py-4, px+5, py+5))
+                self.grab.return_value = shot
+                frame, info = self.bot.capture_game_screen()
+                self.assertGreater(frame[270, 1680, 2], 180)
+                self.assertEqual(screen_point(info, 1680, 270), (x + px, y + py))
+                self.assertIn('自动适配', describe_window(12, compact=True))
+
+    def test_change_during_capture_discards_frame_then_recovers(self):
+        self.gui.ClientToScreen.side_effect = [(40, 61), (90, 56), (90, 56), (90, 56)]
+        self.grab.return_value = Image.new('RGB', (1280, 720))
+        with patch('builtins.print'):
+            self.assertEqual(self.bot.capture_game_screen(), (None, None))
+            _, info = self.bot.capture_game_screen()
+        self.assertEqual(screen_point(info, 480, 270), (410, 236))
+
+    def test_black_bars_adjust_both_image_and_screen_coordinates(self):
+        self.monitor.return_value = {'Monitor': (0, 0, 3840, 2160), 'Flags': 1}
+        for w, h, x, y in [(3440, 1440, 440, 0), (1920, 1200, 0, 60)]:
+            self.gui.GetClientRect.return_value = (0, 0, w, h)
+            shot = Image.new('RGB', (w, h))
+            shot.paste((120, 60, 30), (x, y, w-x, h-y))
+            self.grab.return_value = shot
+            frame, info = self.bot.capture_game_screen()
+            self.assertEqual(info['real_client_size'], (w, h))
+            self.assertEqual(info['content_size'], (w-2*x, h-2*y))
+            self.assertEqual(frame[0, 0].tolist(), [30, 60, 120])
+            self.assertEqual(screen_point(info, 0, 0), (40+x, 61+y))
+            self.assertIs(map_view(frame, info), frame)
+
+    def test_dark_and_one_sided_scenes_are_not_cropped(self):
+        rgb = np.zeros((800, 1280, 3), np.uint8)
+        self.assertEqual(content_rect(rgb), (0, 0, 1280, 800))
+        rgb[40:] = 100
+        self.assertEqual(content_rect(rgb), (0, 0, 1280, 800))
+
+    def test_native_aspect_map_image_and_click_share_centered_square(self):
+        for w, h in [(3440, 1440), (1280, 800), (1024, 768), (1920, 1051), (2560, 1440)]:
+            with self.subTest(size=(w, h)):
+                info = ClientArea((100, 50), (w, h), False).window_info(1080)
+                side = min(w, h)
+                left, top = (w-side)//2, (h-side)//2
+                for mx, my in [(0, 0), (270, 810), (1079, 1079)]:
+                    sx, sy = MathMixin().convert_to_screen((mx, my), info)
+                    self.assertAlmostEqual(sx, 100 + left + mx * side / 1080, delta=1)
+                    self.assertAlmostEqual(sy, 50 + top + my * side / 1080, delta=1)
+                frame = np.zeros((h, w, 3), np.uint8)
+                px, py = left + side//4, top + 3*side//4
+                frame[py-4:py+5, px-4:px+5] = 200
+                corrected = map_view(normalize_frame(frame), info)
+                self.assertGreater(corrected[810, 420+270, 0], 180)
+                self.assertEqual(screen_point(info, *map_to_virtual(info, 690, 810)),
+                                 MathMixin().convert_to_screen((270, 810), info))
+
+    def test_title_bar_height_does_not_change_game_client_geometry(self):
+        self.gui.GetClientRect.return_value = (0, 0, 1920, 1051)
+        self.gui.ClientToScreen.return_value = (0, 29)
+        self.assertIn('自动缩放', describe_window(12))
+        self.assertEqual(client_area(12).bbox, (0, 29, 1920, 1080))
+        self.assertEqual(screen_point(client_area(12).window_info(1080), 960, 540), (960, 554))
+        for size in [(1280, 720), (1920, 1080), (2560, 1440)]:
+            self.assertFalse(ClientArea((0, 0), size, True).warning)
+        self.grab.assert_not_called()
+
+    def test_clipped_minimized_or_partial_images_do_not_generate_click_coordinates(self):
+        with patch('builtins.print') as log:
+            self.gui.ClientToScreen.return_value = (-1, 30)
+            for _ in range(2):
+                self.assertEqual(self.bot.capture_game_screen(), (None, None))
+            log.assert_called_once()
+            self.gui.IsIconic.return_value = True
+            self.assertEqual(self.bot.capture_game_screen(), (None, None))
+            self.grab.assert_not_called()
+            self.gui.IsIconic.return_value = False
+            self.gui.ClientToScreen.return_value = (0, 0)
+            self.grab.return_value = Image.new('RGB', (1200, 720))
+            self.assertEqual(self.bot.capture_game_screen(), (None, None))

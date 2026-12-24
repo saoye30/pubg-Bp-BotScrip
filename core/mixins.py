@@ -13,6 +13,8 @@ import win32api
 import pydirectinput
 from config import Config
 from core.camera import camera_steps, play_motion
+from core.display import client_area, content_rect, find_pubg_window, map_to_virtual, match_hud_template, normalize_frame, screen_point
+from core.flight import detect_flight_segment
 from core.aim import HumanAim
 from core import humanize, keybinds
 
@@ -20,117 +22,77 @@ from core import humanize, keybinds
 class WindowMixin:
     """处理Windows窗口与屏幕截图的底层组件"""
 
+    find_pubg_window = staticmethod(find_pubg_window)
+
     def bring_pubg_to_front(self):
-        """
-        强行将游戏窗口推到最前台，绕过 Windows 防抢焦点机制
-        """
-        import win32gui
-        import win32con
-        import win32api
-        import time
-
-        # 1. 🌟 寻找游戏窗口：保留你原本精准的寻找逻辑（带空格的标题）
-        hwnd = win32gui.FindWindow(None, "PUBG：绝地求生 ")
-        if not hwnd:
-            hwnd = win32gui.FindWindow("UnrealWindow", "PUBG：绝地求生 ")
-
+        """恢复 PUBG 窗口并请求前台焦点，不跨线程附加输入队列。"""
+        hwnd = self.find_pubg_window()
+        self.pubg_hwnd = hwnd
         if not hwnd:
             print("暂未找到 PUBG 窗口，可能正在加载或窗口已关闭。")
             return False
 
-        # 记录当前游戏句柄
-        self.pubg_hwnd = hwnd
-
         try:
-            # 2. 如果当前已经在最前面，直接返回，不浪费时间
-            current_fg = win32gui.GetForegroundWindow()
-            if current_fg == hwnd:
+            if not win32gui.IsWindow(hwnd):
+                return False
+            if win32gui.GetForegroundWindow() == hwnd and not win32gui.IsIconic(hwnd):
+                self._focus_warning_hwnd = None
                 return True
 
-            # 3. 用 AttachThreadInput 共享前台线程的输入队列后再置顶，
-            #    不再伪造全局 Alt 按键（合成键更容易被输入层标记/统计）
-            placement = win32gui.GetWindowPlacement(hwnd)
-            if placement[1] == win32con.SW_SHOWMINIMIZED:
+            # 只恢复最小化窗口；SW_RESTORE 不会像 TOPMOST 方案那样改变全局置顶状态。
+            if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                time.sleep(0.2)
+                time.sleep(.12)
 
-            fg_thread = 0
-            cur_thread = 0
-            try:
-                import win32process
-                cur_thread = win32api.GetCurrentThreadId()
-                fg_thread = win32process.GetWindowThreadProcessId(current_fg)[0] if current_fg else 0
-                if fg_thread and fg_thread != cur_thread:
-                    win32process.AttachThreadInput(cur_thread, fg_thread, True)
-                win32gui.BringWindowToTop(hwnd)
-                win32gui.SetForegroundWindow(hwnd)
-            finally:
-                if fg_thread and fg_thread != cur_thread:
-                    try:
-                        win32process.AttachThreadInput(cur_thread, fg_thread, False)
-                    except Exception:
-                        pass
-            time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.05, 0.2))
-            return win32gui.GetForegroundWindow() == hwnd
+            # Windows 前台锁可能拒绝后台线程抢焦点。直接请求并核验结果，
+            # 不调用 AttachThreadInput（在不同完整性级别/桌面下会触发拒绝访问）。
+            for attempt in range(3):
+                try:
+                    win32gui.BringWindowToTop(hwnd)
+                except Exception:
+                    pass
+                try:
+                    win32gui.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+                time.sleep(.06 if attempt < 2 else .02)
+                if win32gui.GetForegroundWindow() == hwnd:
+                    self._focus_warning_hwnd = None
+                    return True
 
-        except Exception as e:
-            print(f"\n⚠️ 常规置顶被系统拦截，启动备用强拉方案: {e}")
-            try:
-                # 6. 备用强拉方案：利用 TopMost 属性强行在屏幕最顶层画出来，再取消 TopMost
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-                win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
-                                      win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
-                win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0,
-                                      win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
-                return True
-            except:
-                pass
+            if getattr(self, '_focus_warning_hwnd', None) != hwnd:
+                print('⚠️ Windows 暂未允许 PUBG 获取前台焦点。请手动单击游戏窗口后再继续；未启用强制置顶。')
+                self._focus_warning_hwnd = hwnd
             return False
+        except Exception as exc:
+            if getattr(self, '_focus_warning_hwnd', None) != hwnd:
+                print(f'⚠️ 恢复 PUBG 窗口失败：{exc}')
+                self._focus_warning_hwnd = hwnd
+            return False
+
+    def _capture_status(self, message):
+        if message != getattr(self, '_capture_message', ''):
+            print(f'画面检测：{message or "客户区已恢复正常"}')
+            self._capture_message = message
+
     def capture_game_screen(self):
-        if not self.pubg_hwnd or win32gui.IsIconic(self.pubg_hwnd):
-            return None, None
         try:
-            win_rect = win32gui.GetWindowRect(self.pubg_hwnd)
-            client_rect = win32gui.GetClientRect(self.pubg_hwnd)
-            client_w, client_h = client_rect[2], client_rect[3]
-
-            # 🛡️ 防御 1：防止窗口极度缩小或消失时导致的宽高为 0
-            if client_w <= 0 or client_h <= 0:
-                return None, None
-
-            border_x = (win_rect[2] - win_rect[0] - client_w) // 2
-            border_y = (win_rect[3] - win_rect[1] - client_h) - border_x
-            screenshot = ImageGrab.grab(bbox=win_rect)
-
-            # 🛡️ 防御 2：防止截图失败返回 None 导致 np.array 报错
-            if screenshot is None:
-                return None, None
-
-            full_img = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
-            raw_game_img = full_img[border_y:border_y + client_h, border_x:border_x + client_w]
-
-            # 🛡️ 防御 3 (终极装甲)：物理内存与图像维度严格校验！
-            # 凡是尺寸为0，或者不是3通道彩色图的畸形数据，全部拦截！
-            if raw_game_img is None or raw_game_img.size == 0 or len(raw_game_img.shape) != 3:
-                return None, None
-
-            virtual_w, virtual_h = 1920, 1080
-            if client_w != virtual_w or client_h != virtual_h:
-                game_img = cv2.resize(raw_game_img, (virtual_w, virtual_h), interpolation=cv2.INTER_AREA)
-            else:
-                game_img = raw_game_img
-
-            window_info = {
-                'screen_pos': (win_rect[0], win_rect[1]),
-                'border': (border_x, border_y),
-                'real_client_size': (client_w, client_h),
-                'game_size': (virtual_w, virtual_h),
-                'map_offset': ((virtual_w - self.MAP_SIZE) // 2, (virtual_h - self.MAP_SIZE) // 2),
-            }
-            return game_img, window_info
-
-        except Exception:
-            # 即使发生意外，也安全地返回 None，绝不让程序崩溃
+            hwnd = self.pubg_hwnd
+            area = client_area(hwnd)
+            shot = ImageGrab.grab(bbox=area.bbox, all_screens=not area.primary)
+            if shot is None or shot.size != area.size:
+                raise ValueError('截图尺寸与游戏客户区不一致，已跳过本帧')
+            rgb = np.asarray(shot)
+            rect = content_rect(rgb)
+            x, y, w, h = rect
+            # 先缩放再转色，避免为 2K/4K 画面额外分配整幅 BGR 缓冲区。
+            frame = cv2.cvtColor(normalize_frame(rgb[y:y+h, x:x+w]), cv2.COLOR_RGB2BGR)
+            if hwnd != self.pubg_hwnd or client_area(hwnd) != area:
+                raise ValueError('截图期间窗口位置或尺寸改变，已跳过本帧')
+            self._capture_status('')
+            return frame, area.window_info(self.MAP_SIZE, rect)
+        except (OSError, ValueError, win32gui.error, cv2.error) as exc:
+            self._capture_status(str(exc))
             return None, None
 
     def _get_desktop_handles(self):
@@ -190,13 +152,68 @@ class VisionMixin:
     """处理OpenCV与底层识图的组件"""
 
     def _load_img(self, filename):
-        path = os.path.join(self.image_dir, filename)
-        if not os.path.exists(path):
+        # OpenCV 的 Windows 文件接口在含中文目录/文件名时可能返回空图。
+        path = os.path.join(getattr(self, 'image_dir', Config.IMAGE_DIR), filename)
+        try:
+            data = np.fromfile(path, dtype=np.uint8)
+            return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        except (OSError, cv2.error):
             return None
-        return cv2.imread(path)
 
-    # 🌟 新增 custom_thresh 参数，允许外部临时覆盖默认阈值
+    def _map_labels(self, screen, threshold):
+        """旧闹钟未命中时，同时核对地图图例和战绩栏，不靠单个通用词判断开图。"""
+        if not hasattr(self, '_map_label_templates'):
+            from core.task_plan import REFERENCE
+            folder = REFERENCE / 'client_files' / 'images'
+            self._map_label_templates = []
+            for name in ('特殊空投补给箱', '淘汰', '助攻'):
+                image = self._load_img(folder / f'地图打开-{name}.png')
+                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image is not None else None
+                # 常量模板在 TM_CCOEFF_NORMED 下会处处满分。
+                self._map_label_templates.append(gray if gray is not None and np.ptp(gray) else None)
+        legend, *stats = self._map_label_templates
+        if legend is None or not any(t is not None for t in stats):
+            return False, 0., None
+        gray = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
+
+        def match(template):
+            if template is None or any(a > b for a, b in zip(template.shape, gray.shape)):
+                return 0., None
+            scores = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (x, y) = cv2.minMaxLoc(scores)
+            return score, (x + template.shape[1] // 2, y + template.shape[0] // 2)
+
+        score, center = match(legend)
+        if score >= threshold:
+            for stat in stats:
+                other, _ = match(stat)
+                if other >= threshold:
+                    return True, min(score, other), center
+        return False, 0., None
+
+    def loading_visible(self, screen, info):
+        template = getattr(self, 'loading_template', None)
+        if template is None or screen is None or info is None:
+            return False
+        try:
+            gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+            threshold = getattr(self, 'thresholds', {}).get('loading', .8)
+            return match_hud_template(screen, info, gray, (1500, 820, 1920, 1080),
+                                      max(.68, threshold - .10)) is not None
+        except (cv2.error, TypeError, ValueError):
+            return False
+
     def find_image(self, screen, template_name, custom_thresh=None):
+        result = self._find_primary_image(screen, template_name, custom_thresh)
+        if (template_name == 'naozhong' and not result[0] and screen is not None
+                and screen.size and screen.ndim == 3 and screen.shape[2] in (3, 4)
+                and screen.dtype == np.uint8):
+            fallback = self._map_labels(screen, max(.90, custom_thresh or 0.))
+            if fallback[0]:
+                return fallback
+        return result
+
+    def _find_primary_image(self, screen, template_name, custom_thresh):
         # 动态懒加载新增的 confirm2.png
         if template_name == 'confirm2' and not hasattr(self, 'confirm2_template'):
             self.confirm2_template = self._load_img('confirm2.png')
@@ -292,20 +309,7 @@ class VisionMixin:
         return False, None, 0.0, None
 
     def extract_flight_path_v2(self, map_img):
-        if map_img is None or len(map_img) == 0: return []
-        try:
-            hsv = cv2.cvtColor(map_img, cv2.COLOR_BGR2HSV)
-            mask1 = cv2.inRange(hsv, np.array([0, 100, 100]), np.array([8, 255, 255]))
-            mask2 = cv2.inRange(hsv, np.array([170, 100, 100]), np.array([180, 255, 255]))
-            red_mask = mask1 | mask2
-            kernel = np.ones((5, 5), np.uint8)
-            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel, iterations=3)
-            points = cv2.findNonZero(red_mask)
-            if points is not None and len(points) > 50:
-                return [(int(p[0][0]), int(p[0][1])) for p in points]
-            return []
-        except Exception:
-            return []
+        return detect_flight_segment(map_img)
 
     def find_target_on_compass(self, game_img):
         if game_img is None: return None
@@ -329,54 +333,36 @@ class MathMixin:
         scale_x = self.MAP_SIZE / self.ref_width
         scale_y = self.MAP_SIZE / self.ref_height
         return int(ref_x * scale_x), int(ref_y * scale_y)
+
     def find_best_target(self, flight_path):
-        if not flight_path or len(flight_path) < 50:
-            return self.target_points[0], self.transform_coordinates(self.target_points[0]['x'],
-                                                                     self.target_points[0]['y']), 9999
-        results = []
+        if not flight_path or not self.target_points:
+            return None, None, float('inf')
+        limit = min(100., self.jump_distance_threshold)
+        candidates = []
         for target in self.target_points:
-            map_x, map_y = self.transform_coordinates(target['x'], target['y'])
-            min_dist = float('inf')
-            step = max(1, len(flight_path) // 300)
-            for i in range(0, len(flight_path), step):
-                px, py = flight_path[i]
-                d = math.sqrt((map_x - px) ** 2 + (map_y - py) ** 2)
-                if d < min_dist: min_dist = d
-            results.append({'target': target, 'coords': (map_x, map_y), 'distance': min_dist})
-        results.sort(key=lambda x: x['distance'])
-        best_choice = results[0]
-        # BP 点位优先级只在可跳范围内生效，避免高优先级点触发远距离退出。
-        if 'priority' in best_choice['target']:
-            viable = [r for r in results if r['distance'] <= min(100., self.jump_distance_threshold)]
-            if viable:
-                best_choice = max(viable, key=lambda r: r['target']['priority'])
-        else:
-            jumpable_targets = [r for r in results if r['distance'] <= self.jump_distance_threshold]
-            if jumpable_targets:
-                best_choice = jumpable_targets[0]
-        print(f"   ✅ 测距完毕，选择跳伞区域: {best_choice['target']['name']} (理论距离={best_choice['distance']:.1f}px)")
-        return best_choice['target'], best_choice['coords'], best_choice['distance']
+            coords = self.transform_coordinates(target['x'], target['y'])
+            distance = flight_path.distance(*coords)
+            candidates.append((target, coords, distance))
+
+        # 可达点先看优先级、再看航段距离；全部超出范围时仍返回最近的点。
+        def rank(candidate):
+            point, _, distance = candidate
+            if distance <= limit:
+                return (0, -point.get('priority', 0), distance)
+            return (1, 0, distance)
+
+        choice = min(candidates, key=rank)
+        print(f"   ✅ 测距完毕，选择跳伞区域: {choice[0]['name']} (航段距离={choice[2]:.1f}px)")
+        return choice
 
     def convert_to_screen(self, map_coords, window_info):
         if window_info is None or map_coords is None: return None, None
-        win_x, win_y = window_info['screen_pos']
-        bor_x, bor_y = window_info['border']
         off_x, off_y = window_info['map_offset']
-        virtual_x = off_x + map_coords[0]
-        virtual_y = off_y + map_coords[1]
-        real_w, real_h = window_info['real_client_size']
-        real_x = int(virtual_x * (real_w / 1920.0))
-        real_y = int(virtual_y * (real_h / 1080.0))
-        return int(win_x + bor_x + real_x), int(win_y + bor_y + real_y)
+        point = map_to_virtual(window_info, off_x + map_coords[0], off_y + map_coords[1])
+        return screen_point(window_info, *point)
 
     def virtual_to_real_screen(self, virtual_x, virtual_y, window_info):
-        if window_info is None or virtual_x is None or virtual_y is None: return None, None
-        win_x, win_y = window_info['screen_pos']
-        bor_x, bor_y = window_info['border']
-        real_w, real_h = window_info['real_client_size']
-        real_x = int(virtual_x * (real_w / 1920.0))
-        real_y = int(virtual_y * (real_h / 1080.0))
-        return int(win_x + bor_x + real_x), int(win_y + bor_y + real_y)
+        return screen_point(window_info, virtual_x, virtual_y)
 
     def get_next_dense_target(self):
         if hasattr(self, 'current_target_id'):
@@ -445,19 +431,26 @@ class ActionMixin:
         except Exception:
             x0, y0 = x, y
         path = humanize.cursor_path(x0, y0, int(x), int(y))
-        humanize.play_cursor_path(path, lambda px, py: win32api.SetCursorPos((px, py)))
+        return humanize.play_cursor_path(path, lambda px, py: win32api.SetCursorPos((px, py)),
+                                         cancelled=self._input_cancelled)
+
+    def _input_cancelled(self):
+        return getattr(self, '_monitor_focus', False) and not self._ground_input_allowed()
 
     def human_click(self, x=None, y=None, *, clicks=1, button='left', move=True,
                     interval=None):
         """移动（可选）→ 随机按住 → 松开；支持双击与连点。"""
         if move and x is not None and y is not None:
-            self.human_move_cursor(x, y)
+            if self.human_move_cursor(x, y) is False:
+                return False
         down = win32con.MOUSEEVENTF_LEFTDOWN if button == 'left' else win32con.MOUSEEVENTF_RIGHTDOWN
         up = win32con.MOUSEEVENTF_LEFTUP if button == 'left' else win32con.MOUSEEVENTF_RIGHTUP
         for i in range(clicks):
             if i:
                 gap = interval if interval is not None else humanize.lognormal_delay(0.16, 0.3, 0.08, 0.4)
                 time.sleep(gap)
+            if self._input_cancelled():
+                return False
             win32api.mouse_event(down, 0, 0, 0, 0)
             try:
                 time.sleep(humanize.click_hold())
@@ -478,9 +471,9 @@ class ActionMixin:
             seconds -= step
         return self.running
 
-    def _launch_or_wait_for_pubg(self):
-        """仅用于初次启动。窗口暂不可用不等于游戏进程已退出。"""
-        if not self._wait_while_running(8):
+    def _launch_or_wait_for_pubg(self, *, window_only=False):
+        """靶场冷启动只等待游戏窗口，不在大厅发送按键或开始地面操作。"""
+        if not self._wait_while_running(0.2):
             return False
         running = any((proc.info['name'] or '').lower() == 'tslgame.exe'
                       for proc in psutil.process_iter(['name']))
@@ -489,8 +482,12 @@ class ActionMixin:
         if running:
             print('检测到 PUBG 进程，等待现有窗口，不重复启动。')
         else:
-            print('未检测到 PUBG 进程，通过 Steam 启动。')
-            os.startfile('steam://rungameid/578080')
+            try:
+                os.startfile('steam://rungameid/578080')
+            except OSError as exc:
+                print(f'无法调用 Steam 启动 PUBG，请检查 Steam 客户端和协议关联：{exc}')
+                return False
+            print('已向 Steam 发送 PUBG 启动请求，等待 TslGame.exe 游戏窗口。')
 
         # 循环 75 次，每次休息 2 秒，最多 150 秒
         for i in range(75):
@@ -499,43 +496,24 @@ class ActionMixin:
 
             # 尝试把游戏拉到前台，如果成功说明窗口已经创建出来了
             if self.bring_pubg_to_front():
-                # 已有进程可能在对局中，不能发送清弹窗按键。
-                if running:
+                session = getattr(self, 'game_session', None)
+                if session is not None and not window_only:
+                    session.attach(self.pubg_hwnd)
+                # 靶场和已有游戏由各自的主循环检查弹窗，不在此处猜测界面。
+                if running or window_only:
                     return self.running
-                # 尝试抓取游戏画面
-                game_img, _ = self.capture_game_screen()
+                frame, info = self.capture_game_screen()
+                if frame is not None and info is not None:
+                    if self.close_activity_popup(frame, info):
+                        continue
+                    if self.mode_vision.detect(frame, info) or any(
+                            self.find_image(frame, name)[0] or (name == 'loading' and self.loading_visible(frame, info)) for name in ('password', 'start_btn', 'loading')):
+                        print('游戏画面已就绪。')
+                        return self.running
+            print(f'游戏仍在加载中 (已等待 {i * 2 + 2}/150 秒)', end="\r")
 
-                if game_img is not None:
-                    # 用视觉检测是否出现了特定标志！
-                    # 如果看到了“二级密码”、“大厅开始按钮”、或者“Loading黑屏”任何一个
-                    f_pw, _, _ = self.find_image(game_img, 'password')
-                    f_start, _, _ = self.find_image(game_img, 'start_btn')
-                    f_load, _, _ = self.find_image(game_img, 'loading')
-
-                    if f_pw or f_start or f_load:
-                        print(f"\n   🎯 破壳成功！在第 {i * 2 + 2} 秒侦测到游戏画面已就绪！提前打断休眠！")
-                        break  # 🌟 核心：立刻跳出循环，不再等待！
-
-            print(f"   ⏳ ... 游戏仍在加载中 (已等待 {i * 2 + 2}/150 秒) ...", end="\r")
-
-        else:
-            print('150 秒内未确认游戏就绪，停止脚本，保留游戏进程。')
-            return False
-
-        # 4. 只有确认游戏已在前台时才允许清理弹窗。
-        if not self._wait_while_running(0) or not self.bring_pubg_to_front():
-            return False
-
-        # 清理赛季弹窗：清退节奏随机
-        for _ in range(random.randint(3, 5)):
-            if not self._wait_while_running(0) or win32gui.GetForegroundWindow() != self.pubg_hwnd:
-                return False
-            self.human_key_tap('esc')
-            if not self._wait_while_running(humanize.lognormal_delay(0.9, 0.2, 0.6, 1.4)):
-                return False
-
-        print("   ✅ 游戏启动完成。")
-        return True
+        print('150 秒内未确认 PUBG 窗口就绪，请检查 Steam 登录、更新和启动提示。未关闭游戏。')
+        return False
 
     def handle_password_input(self, game_img, window_info):
         """
@@ -546,6 +524,13 @@ class ActionMixin:
         found_pw, conf_pw, pos_pw = self.find_image(game_img, 'password')
 
         if found_pw:
+            password = getattr(self, 'secondary_password', '')
+            if not password:
+                print('未配置二级密码，请手动处理后重新启动任务。')
+                self.request_stop()
+                return True
+            if not self._ground_input_allowed():
+                return True
             print(f"\n🔒 识别到密码输入框 (置信度:{conf_pw:.2f})，准备输入密码...")
 
             # 将虚拟坐标转换为真实屏幕物理坐标
@@ -557,9 +542,9 @@ class ActionMixin:
             time.sleep(humanize.lognormal_delay(0.36, 0.25, 0.2, 0.6))  # 等待光标闪烁
 
             # 【动作 2】：模拟真人键盘输入密码（逐字随机按住时长 + 随机间隔 + 偶发停顿）
-            password = getattr(self, 'secondary_password', '') or getattr(Config, 'SECONDARY_PASSWORD', '') or '131932'
-            print(f"⌨️ 正在输入密码: {password}")
             for i, char in enumerate(password):
+                if not self._ground_input_allowed():
+                    return True
                 pydirectinput.keyDown(char, _pause=False)
                 try:
                     time.sleep(humanize.hold_time(0.045, 0.075, 0.14))
@@ -572,8 +557,8 @@ class ActionMixin:
             time.sleep(humanize.lognormal_delay(0.45, 0.25, 0.25, 0.8))
 
             # 【动作 3】：重新截图，寻找“确认”按钮
-            new_img, _ = self.capture_game_screen()
-            if new_img is not None:
+            new_img, window_info = self.capture_game_screen()
+            if new_img is not None and window_info is not None:
                 # 🌟 优先寻找专属的 confirm2.png
                 found_cf, conf_cf, pos_cf = self.find_image(new_img, 'confirm2')
                 # 如果没找到，再找通用的 confirm.png
@@ -585,6 +570,8 @@ class ActionMixin:
                     cx, cy = self.virtual_to_real_screen(pos_cf[0], pos_cf[1], window_info)
 
                     time.sleep(humanize.react_time())
+                    if not self._ground_input_allowed():
+                        return True
                     self.human_click(cx, cy)
 
                     # 💡 强制等待3秒，让游戏加载并关闭弹窗，防止死循环
@@ -657,20 +644,3 @@ class ActionMixin:
 
     def stop_all_movement(self):
         self._release_ground_keys()
-
-    def pickup_all_items_in_tab(self, window_info):
-        print("   🔍 锁定'附近物品'第一格，准备执行原地狂点(利用UI自动顶替)...")
-        start_x_virtual = 1920 * 0.1161
-        start_y_virtual = 1080 * 0.1509
-        screen_x, screen_y = self.virtual_to_real_screen(start_x_virtual, start_y_virtual, window_info)
-        if screen_x is not None and screen_y is not None:
-            self.human_move_cursor(screen_x, screen_y)
-            click_count = 0
-            for i in range(8):
-                if self.check_interrupt() or not self._ground_input_allowed(): return False
-                self.human_click(move=False, button='right')
-                click_count += 1
-                time.sleep(humanize.lognormal_delay(0.15, 0.3, 0.09, 0.28))
-            print(f"   🌪️ 犹如风卷残云！执行了 {click_count} 次连击，物资统统拿下！")
-            return True
-        return False

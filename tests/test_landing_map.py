@@ -1,0 +1,233 @@
+"""离线地图回放，不发送系统键鼠输入。"""
+import math
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, call, patch
+
+import cv2
+import numpy as np
+
+from core.landing_map import House, HouseRoute, LandingMap, choose_house, zoom_ratio
+from core.map_vision import player_position
+
+
+class VisionTests(unittest.TestCase):
+    def test_zoom_and_house_on_real_map_with_shifted_anchor(self):
+        image = cv2.imread(str(Path(__file__).resolve().parents[1] / 'image' / 'map.png'))
+        base = cv2.resize(image, (1080, 1080))
+        origin, current = (302, 627), (512, 490)
+        for ratio in (1.5, 3.1, 5.8):
+            with self.subTest(ratio=ratio):
+                matrix = cv2.getRotationMatrix2D(origin, 0, ratio)
+                matrix[:, 2] += np.subtract(current, origin)
+                detail = cv2.warpAffine(base, matrix, (1080, 1080))
+                full = base.copy()
+                for image, xy in ((full, origin), (detail, current)):
+                    cv2.circle(image, xy, 10, (0, 230, 255), -1)
+                self.assertEqual(player_position(detail), current)
+                scale = zoom_ratio(full, origin, detail, current)
+                self.assertAlmostEqual(scale, ratio, delta=.25)
+                target = choose_house(detail, current, origin, scale, [], [origin])
+                self.assertIsNotNone(target)
+                self.assertGreaterEqual(math.dist(target.world, origin), 8)
+                self.assertGreaterEqual(math.dist(target.pixel, current), 32)
+
+    def test_known_houses_only_on_full_map_and_never_old_point(self):
+        image = np.zeros((300, 300, 3), np.uint8)
+        points = [dict(x=x, y=150, kind=kind, id=x) for x, kind in
+                  [(190, 'bp'), (192, 'toilet'), (194, 'exp'), (201, 'house'), (225, 'house')]]
+        origin = (150, 150)
+        self.assertIsNone(zoom_ratio(image, origin, image, origin))
+        self.assertIsNone(choose_house(image, origin, origin, 2, points, []))
+        self.assertEqual(choose_house(image, origin, origin, 1, points, [(204, 150)]).point_id, 225)
+        self.assertIsNone(choose_house(image, origin, origin, 1, points[:3], []))
+
+    def test_single_roof_road_and_white_text_not_a_compound(self):
+        image = np.zeros((300, 300, 3), np.uint8)
+        image[155:160, 200:205] = (110, 191, 210)
+        image[165:168, 90:240] = (110, 191, 210)
+        image[130:135, 196:206] = 240
+        origin = (150, 150)
+        self.assertIsNone(choose_house(image, origin, origin, 3, [], []))
+        image[139:144, 204:213] = (110, 191, 210)
+        target = choose_house(image, origin, origin, 3, [], [])
+        self.assertIn(target.pixel, [(202, 157), (208, 141)])
+
+
+class NumberedPlayerTests(unittest.TestCase):
+    def test_numbered_ring_touching_player_is_not_a_pin(self):
+        from core.map_vision import player_position
+        # 现场 20×30 二值轮廓，每行 20 位，不保留地图或游戏画面。
+        rows = [15360, 65280, 115584, 229824, 458976, 393312, 393312, 917616, 393328, 131168,
+                131168, 65760, 36800, 131056, 65528, 65532, 131070, 262143, 262143, 262143,
+                261375, 261375, 262143, 262143, 131070, 131070, 65532, 32760, 16368, 4064]
+        mask = (np.array(rows)[:, None] >> np.arange(19, -1, -1)) & 1
+        frame = np.zeros((100, 100, 3), np.uint8)
+        frame[20:50, 30:50][mask.astype(bool)] = (0, 230, 245)
+        self.assertEqual(player_position(frame), (39.5, 39.5))
+        cv2.circle(frame, (75, 75), 9, (0, 230, 245), -1)
+        self.assertIsNone(player_position(frame))
+
+    def test_split_number_ring_attached_to_player_disk(self):
+        rows = [1024, 15584, 28784, 57400, 49176, 98332, 98332, 229404, 98332, 98332, 49176,
+                57400, 28720, 30816, 14336, 6144, 3968, 3840, 8160, 32760, 65532, 131068,
+                131070, 262142, 262143, 261631, 260351, 260351, 262143, 262142, 262142,
+                131068, 65528, 32752, 16352, 3584]
+        mask = (np.array(rows)[:, None] >> np.arange(17, -1, -1)) & 1
+        frame = np.zeros((100, 100, 3), np.uint8)
+        frame[10:46, 15:33][mask.astype(bool)] = (0, 220, 240)
+        self.assertEqual(player_position(frame), (23.5, 36.5))
+        cv2.circle(frame, (75, 75), 9, (0, 220, 240), -1)
+        self.assertIsNone(player_position(frame))
+
+    def test_stacked_empty_rings_are_not_a_player(self):
+        from core.map_vision import player_position
+        frame = np.zeros((80, 80, 3), np.uint8)
+        for y in (20, 36):
+            cv2.circle(frame, (35, y), 8, (0, 230, 245), 2)
+        self.assertIsNone(player_position(frame))
+
+
+class MapReplayTests(unittest.TestCase):
+    def setUp(self):
+        bot = self.bot = Mock(MAP_SIZE=1080, target_points=[])
+        bot._ground_input_allowed.return_value = bot._wait_while_running.return_value = True
+        bot.check_interrupt.return_value = False
+        bot.find_image.side_effect = lambda frame, name: (bool(frame[0, 0, 0]), 1, None)
+        self.info = {'map_offset': (420, 0)}
+        self.ground = np.zeros((1080, 1920, 3), np.uint8)
+        self.base = self.ground.copy()
+        self.base[0, 0] = 255
+        cv2.circle(self.base, (960, 540), 10, (0, 230, 255), -1)
+        self.detail = self.base.copy()
+        self.detail[538:544, 1050:1056] = (110, 191, 210)
+        self.detail[543:549, 1064:1072] = (110, 191, 210)
+        self.flow = LandingMap(bot)
+        self.wheel = self.enterContext(patch.object(self.flow, '_wheel', return_value=True))
+        self.enterContext(patch('core.landing_map.zoom_ratio', return_value=3))
+        self.enterContext(patch('builtins.print'))
+
+    def replay(self, *frames):
+        self.bot.capture_game_screen.side_effect = [(frame, self.info) for frame in frames]
+        return self.flow.remark(HouseRoute((540, 540)))
+
+    def test_jump_pin_on_overview_requires_new_yellow_without_wheel_or_delete(self):
+        marked = self.base.copy()
+        cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in (self.base, marked, *([marked]*4))]
+        self.assertTrue(self.flow.mark_jump(self.info, (620, 540)))
+        self.assertFalse(self.flow.mark_jump(self.info, (620, 540)))
+        self.wheel.assert_not_called()
+        self.bot._ground_press.assert_not_called()
+
+    def test_lost_distant_pin_only_recovers_approach_without_zoom(self):
+        route = HouseRoute.from_jump((620, 540), 0)
+        self.assertFalse(route.follow(8, None, False))
+        self.assertTrue(route.coarse)
+        marked = self.base.copy()
+        cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in (self.base, self.base, marked, marked)]
+        self.assertEqual(self.flow.remark(route).world, (620, 540))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
+
+    def test_open_delete_zoom_confirm_restore_close(self):
+        marked = self.detail.copy()
+        def click(action, info, verify, *, button, direct):
+            self.assertTrue(direct)
+            self.assertEqual(button, 'right')
+            self.assertEqual(verify(self.detail, info), action)
+            self.assertIsNone(verify(self.ground, info))
+            cv2.circle(marked, tuple(map(int, action[1])), 7, (0, 245, 245), 3)
+            return True
+        self.bot._click_verified_action.side_effect = click
+        result = self.replay(self.ground, self.base, self.base, self.detail, marked, marked, self.base)
+        self.assertIsNotNone(result)
+        self.assertEqual(self.bot._ground_press.call_args_list, [call('m'), call('delete'), call('m')])
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 6, -12])
+        self.assertEqual(self.wheel.call_args_list[1].args[1], (540, 540))
+
+    def test_lost_detail_recovers_and_marks_only_after_confirming_overview(self):
+        self.bot.target_points = [dict(x=620, y=540, kind='house', id=1)]
+        marked = self.base.copy()
+        cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)
+        with patch('logic.solo.cursor_visible', return_value=True):
+            result = self.replay(self.base, self.base, self.ground, self.ground, self.base, marked, marked)
+        self.assertEqual(result.world, (620, 540))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 6, -3, -3])
+        self.bot._click_verified_action.assert_called_once()
+
+    def test_lost_detail_without_cursor_never_scrolls_on_ground(self):
+        with patch('logic.solo.cursor_visible', return_value=False):
+            self.assertIsNone(self.replay(self.base, self.base, self.ground, self.ground, self.ground))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 6])
+        self.bot._click_verified_action.assert_not_called()
+
+    def test_click_without_new_pin_is_not_success(self):
+        self.assertIsNone(self.replay(self.base, self.base, self.detail, *([self.detail]*4), self.base))
+        self.bot._click_verified_action.assert_called_once()
+        self.assertEqual(self.bot._ground_press.call_args_list, [call('delete'), call('m')])
+
+    def test_ambiguous_player_does_not_click(self):
+        cv2.circle(self.base, (1050, 520), 10, (0, 220, 255), -1)
+        self.assertIsNone(self.replay(self.base, self.base, self.base))
+        self.bot._click_verified_action.assert_not_called()
+        self.bot._ground_press.assert_called_with('m')
+
+    def test_no_map_no_delete_or_scroll(self):
+        self.assertIsNone(self.replay(*([self.ground]*7)))
+        self.bot._ground_press.assert_called_once_with('m')
+        self.wheel.assert_not_called()
+        self.bot._click_verified_action.assert_not_called()
+
+    def test_wheel_stops_on_focus_loss(self):
+        self.bot._ground_input_allowed.side_effect = [True, True, False]
+        with patch('core.landing_map.win32api.SetCursorPos'), patch('core.landing_map.win32api.mouse_event') as wheel:
+            self.assertFalse(LandingMap(self.bot)._wheel(self.info, (500, 500), -12))
+            wheel.assert_called_once()
+            self.assertEqual(wheel.call_args.args[3], -120)
+
+
+class HouseRouteTests(unittest.TestCase):
+    def test_lost_arrived_and_stalled_do_not_loop(self):
+        route = HouseRoute((100, 100))
+        for index, (distance, visible, timeout) in enumerate([(None, False, 7), (17, True, 1), (80, True, 14)]):
+            now = 20 * index
+            self.assertTrue(route.due(now))
+            route.marked(House((320, 240), (200, 200+index*20)), now)
+            self.assertTrue(route.follow(now, distance, visible))
+            self.assertFalse(route.follow(now+timeout, distance, visible))
+            self.assertFalse(route.follow(now+timeout+1, 50, True))
+        self.assertFalse(route.due(1000))
+        self.assertEqual(len(route.excluded), 4)
+
+    def test_last_coarse_attempt_can_still_trigger_detail_after_sustained_proximity(self):
+        route = HouseRoute(coarse=True)
+        route.marked(None, 0)
+        route.marked(None, 3)
+        route.marked(House((120, 110), (120, 110)), 6)
+        self.assertTrue(route.follow(7, 45, True))
+        self.assertTrue(route.follow(8, 92, True))
+        self.assertTrue(route.follow(9, 50, True))
+        self.assertFalse(route.follow(10, 48, True))
+        self.assertTrue(route.due(10))
+        self.assertFalse(route.coarse)
+        self.assertEqual(route.remaining, 3)
+        self.assertEqual(route.excluded, [])
+
+    def test_radar_alone_and_invalid_matches_never_trigger_zoom(self):
+        route = HouseRoute.from_jump((100, 100), 0)
+        for now, distance, visible in [(1, 25, False), (2, 25, False), (3, float('nan'), True),
+                                       (4, float('nan'), True), (5, -1, True), (6, -1, True)]:
+            self.assertTrue(route.follow(now, distance, visible))
+            self.assertIsNone(route.near_since)
+        self.assertTrue(route.coarse)
+        self.assertTrue(route.follow(7, 40, True))
+        self.assertFalse(route.follow(8, 41, True))
+        self.assertFalse(route.coarse)
+
+    def test_unconfirmed_marker_cannot_be_followed(self):
+        route = HouseRoute((100, 100))
+        route.marked(None, 5)
+        self.assertFalse(route.follow(6, 70, True))
+        self.assertFalse(route.due(6))
+        self.assertTrue(route.due(8))

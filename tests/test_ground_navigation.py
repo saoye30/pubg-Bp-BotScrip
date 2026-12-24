@@ -47,29 +47,46 @@ class DoorTests(unittest.TestCase):
 
 
 class DoorEntryTests(unittest.TestCase):
-    def test_open_door_on_approach_walk_then_seek_and_close(self):
+    def test_open_door_needs_motion_and_two_indoor_frames(self):
         entry = DoorEntry(0, approaching=True)
-        self.assertEqual(entry.update('close', .1), 'walk')
-        self.assertEqual(entry.update(None, 1.), 'wait')
-        self.assertEqual(entry.update(None, 1.3), 'turn')
-        self.assertEqual(entry.update('close', 1.6), 'wait')
-        self.assertEqual(entry.update('close', 1.7), 'close')
-        self.assertEqual(entry.update('push', 2.), 'closed')
+        a, b = np.random.default_rng(5).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        with patch('core.buildings.indoors', return_value=True):
+            self.assertEqual(entry.update('close', .1, a), 'walk')
+            self.assertEqual(entry.update('close', .9, b), 'wait')
+            self.assertEqual(entry.update(None, 1., b), 'inside')
 
-    def test_seek_timeout_no_blind_f(self):
+    def test_unchanged_doorframe_vetoes_sheltering_outside(self):
         entry = DoorEntry(0, pushed=True)
-        actions = [entry.update(None, i*.1) for i in range(40)]
-        self.assertNotIn('close', actions)
-        self.assertLessEqual(actions.count('turn'), 4)
-        self.assertEqual(actions[-1], 'loot')
+        frame = np.random.default_rng(5).integers(0, 255, (135, 240, 3), dtype=np.uint8)
+        self.assertEqual(entry.update('close', .1, frame), 'walk')
+        self.assertEqual(entry.update('close', 1.3, frame), 'blocked')
 
-    def test_stuck_push_and_close_retries_are_bounded(self):
+    def test_missing_open_prompt_never_walks_or_closes(self):
         entry = DoorEntry(0, pushed=True)
-        self.assertEqual(entry.update('push', .1), 'wait')
-        self.assertEqual(entry.update('push', 1.), 'retry')
+        self.assertEqual(entry.update(None, .1, None), 'wait')
+        self.assertEqual(entry.update('push', .9, None), 'wait')
+        self.assertEqual(entry.update(None, 1.3, None), 'retry')
+
+    def test_open_door_alone_is_not_proof_of_entry(self):
         entry = DoorEntry(0)
-        actions = [entry.update('close', t) for t in (.1, .3, 1.1, 1.2, 2.2)]
-        self.assertEqual(actions, ['close', 'wait', 'wait', 'close', 'loot'])
+        with patch('core.buildings.indoors', return_value=False):
+            self.assertEqual(entry.update('close', .1, None), 'wait')
+            self.assertEqual(entry.update('close', 1., None), 'retry')
+
+
+class ExitTests(unittest.TestCase):
+    def test_only_open_after_confirmation_then_cross(self):
+        from core.ground import ShelterExit
+        exit = ShelterExit(0)
+        actions = [exit.update(p, t) for p, t in [('push', 0), ('push', .1), ('push', .3),
+                                                  ('close', .5), ('close', .6), (None, 1), (None, 2)]]
+        self.assertEqual(actions, ['wait', 'open', 'wait', 'wait', 'walk', 'walk', 'outside'])
+
+    def test_unconfirmed_door_never_walks(self):
+        from core.ground import ShelterExit
+        exit = ShelterExit(0)
+        self.assertEqual(exit.update(None, 0), 'turn')
+        self.assertEqual(exit.update('push', 7), 'retry')
 
 
 class LocalRouteTests(unittest.TestCase):
@@ -77,7 +94,7 @@ class LocalRouteTests(unittest.TestCase):
         self.route = LocalRoute()
         self.image = np.random.default_rng(3).integers(0, 255, (135, 240, 3), dtype=np.uint8)
 
-    def test_static_scene_vault_then_both_sides_then_stop(self):
+    def test_static_scene_back_then_both_sides_then_stop(self):
         actions = []
         for i in range(70):
             action = self.route.update(self.image, 1 + .27*i, True)
@@ -85,10 +102,10 @@ class LocalRouteTests(unittest.TestCase):
                 actions.append(action)
             if action == 'blocked':
                 break
-        self.assertEqual(actions[0], 'vault')
-        self.assertEqual(set(actions[1:4:2]), {'a', 'd'})
-        self.assertEqual(actions[2::2], ['resume', 'resume'])
-        self.assertEqual(actions[-1], 'blocked')
+        self.assertEqual(actions.pop(0), 'vault')
+        self.assertEqual(actions[::3], ['back', 'back', 'blocked'])
+        self.assertEqual(set(actions[1::3]), {'a', 'd'})
+        self.assertEqual(actions[2::3], ['resume', 'resume'])
 
     def test_motion_low_texture_and_released_keys_do_not_trigger(self):
         for i in range(20):
@@ -119,26 +136,24 @@ class HotkeyTests(unittest.TestCase):
         app.test_btn.cget.return_value = 'normal'
         app.auto_btn = Mock()
         app.auto_btn.cget.return_value = 'normal'
-        app.controller = None
+        app.controller = Mock(keybinds={}, running=True, is_paused=False)
+        app._auto_running = False
+        app.pause_btn, app._set_status = Mock(), Mock()
         app.started_at = app.closing = app.stopping = app._f8_down = app._f10_down = False
         app._keybinds_window = app._plan_window = None
         app.start_test, app.stop_run, app._append_log = Mock(), Mock(), Mock()
         self.user = self.enterContext(patch('main.ctypes.windll.user32'))
-        self.user.FindWindowW.return_value = self.user.GetForegroundWindow.return_value = 11
+        self.find_window = self.enterContext(patch('main.find_pubg_window', return_value=11))
+        self.user.GetForegroundWindow.return_value = 11
         self.user.GetAsyncKeyState.return_value = 0x8000
 
-    def test_hold_is_not_toggle_repeat(self):
-        self.app._poll_f8()
-        self.app.start_test.assert_called_once()
-        self.app.started_at = 123
-        self.app._poll_f8()
-        self.app.stop_run.assert_not_called()
-        self.user.GetAsyncKeyState.return_value = 0
-        self.app._poll_f8()
-        self.user.GetAsyncKeyState.return_value = 0x8000
-        self.app._poll_f8()
-        self.app._poll_f8()
-        self.app.stop_run.assert_called_once()
+    def test_launch_keys_fire_once_per_press_when_idle(self):
+        app = self.app
+        app.start_auto = Mock()
+        for poll, start in ((app._poll_f8, app.start_test), (app._poll_f10, app.start_auto)):
+            poll()
+            poll()
+            start.assert_called_once_with()
 
     def test_no_start_during_initialization_or_unrelated_foreground(self):
         self.app.test_btn.cget.return_value = 'disabled'
@@ -149,26 +164,70 @@ class HotkeyTests(unittest.TestCase):
         self.app._poll_f8()
         self.app.start_test.assert_not_called()
 
-    def test_f10_starts_auto_once_and_only_stops_an_auto_run(self):
+    def test_launch_keys_do_not_interrupt_active_or_paused_tasks(self):
         app = self.app
-        app.controller = Mock(keybinds={}, running=True)
         app.start_auto = Mock()
-        app.auto_btn.cget.return_value = 'normal'
-        self.app._poll_f10()
-        app.start_auto.assert_called_once()
         app.started_at = 10
-        self.app._poll_f10()
-        app.stop_run.assert_not_called()
-        self.user.GetAsyncKeyState.return_value = 0
-        self.app._poll_f10()
-        self.user.GetAsyncKeyState.return_value = 0x8000
-        app._auto_running = True
-        self.app._poll_f10()
-        app.stop_run.assert_called_once()
+        for auto in (False, True):
+            for paused in (False, True):
+                with self.subTest(auto=auto, paused=paused):
+                    app._auto_running = auto
+                    app.controller.is_paused = paused
+                    for poll in (app._poll_f8, app._poll_f10):
+                        self.user.GetAsyncKeyState.return_value = 0
+                        poll()
+                        self.user.GetAsyncKeyState.return_value = 0x8000
+                        poll()
+                        poll()
+                    app.controller.toggle_pause.assert_not_called()
+                    app.stop_run.assert_not_called()
+                    app.start_auto.assert_not_called()
+                    app.start_test.assert_not_called()
+
+    def test_home_toggles_only_on_new_keypress(self):
+        import win32con
+        from logic.bot import PUBGSmartMarkerV9
+
+        bot = Mock()
+        bot._last_home_down = False
+        bot._hotkey_stop.is_set.side_effect = [False] * 5 + [True]
+        bot._key_down.side_effect = [True, True, False, True, True]
+        with patch('logic.bot.time.sleep'):
+            PUBGSmartMarkerV9._poll_hotkeys(bot)
+        self.assertEqual(bot.toggle_pause.call_count, 2)
+        self.assertEqual([c.args for c in bot._key_down.call_args_list], [(win32con.VK_HOME,)] * 5)
+
+    def test_button_launches_pubg_when_window_is_not_ready(self):
+        app = self.app
+        app.controller = Mock(running=True)
+        app.controller.bring_pubg_to_front.return_value = False
+        app.controller._launch_or_wait_for_pubg.return_value = True
+        app.controller.enter_training.return_value = False
+        app._launch_worker = lambda title, fn: fn()
+        DashboardApp.start_test(app)
+        app.controller._launch_or_wait_for_pubg.assert_called_once_with(window_only=True)
+        app.controller.enter_training.assert_called_once_with()
+        app.controller.start_auto_run.assert_not_called()
+
+    def test_f8_can_launch_from_dashboard_without_a_game_window(self):
+        self.find_window.return_value = 0
+        self.app.root.focus_displayof.return_value = self.app.root
+        self.app._poll_f8()
+        self.app.start_test.assert_called_once()
+
+    def test_existing_lobby_never_starts_ground_actions(self):
+        app = self.app
+        app.controller = Mock(running=True)
+        app.controller.enter_training.return_value = False
+        app._launch_worker = lambda title, fn: fn()
+        DashboardApp.start_test(app)
+        app.controller._launch_or_wait_for_pubg.assert_not_called()
+        app.controller.start_auto_run.assert_not_called()
 
     def test_button_launches_without_second_hotkey(self):
         app = self.app
         app.controller = Mock(running=True)
+        app.controller.enter_training.return_value = True
         app._launch_worker = lambda title, fn: fn()
         DashboardApp.start_test(app)
         app.controller.start_auto_run.assert_called_once_with(training=True)

@@ -16,6 +16,7 @@ MAP_NAMES = {code: name for name, code in MAP_CODES.items()}
 MAP_COUNTS = {'艾伦格': {'exp': 5, 'bp': 16}, '米拉玛': {'exp': 8, 'bp': 7},
               '荣都': {'exp': 8, 'bp': 16}, '萨诺': {'exp': 2},
               '泰戈': {'exp': 15, 'bp': 11}, '维寒迪': {'bp': 8}}
+POINT_LABELS = {'bp': '资源', 'house': '房区', 'toilet': '厕所'}
 MAP_SIZE = 1080
 OFFSET_X = (1920 - MAP_SIZE) // 2
 PLAN_PATH = Config.ROOT_DIR / 'task_plan.json'
@@ -35,6 +36,7 @@ def discover_reference(root=Config.ROOT_DIR):
     return root / '_unpacked'
 
 REFERENCE = discover_reference()
+EXTRA_LIBRARY = Config.ROOT_DIR / '战斗鸡-复刻版' / 'client' / 'points_library.json'
 
 
 def _read(path):
@@ -82,10 +84,10 @@ def clean_points(rows):
         name, kind = row['map'], row['point_type']
         if isinstance(name, str):
             name = MAP_NAMES.get(name.strip().lower(), name.strip())
-        if not isinstance(name, str) or name not in MAP_COUNTS or kind not in ('exp', 'bp'):
+        if not isinstance(name, str) or name not in MAP_COUNTS or kind not in ('exp', *POINT_LABELS):
             raise ValueError('地图或点位类型无效')
         ident, x, y = map(_number, (row['point_id'], row['x'], row['y']))
-        key = name, kind, ident
+        key = name, 'exp' if kind == 'exp' else 'target', ident
         if key in seen or not (0 <= x - OFFSET_X < MAP_SIZE and 0 <= y < MAP_SIZE):
             raise ValueError(f'{name} #{ident} 编号重复或坐标超出地图')
         seen.add(key)
@@ -129,17 +131,19 @@ def validate_reference(rows):
 
 
 def profiles(points):
-    """仅构建 BP 点位组；模板经验点仅用于完整性校验，不进入可运行配置。"""
-    groups = {}
-    for name in MAP_CODES:
-        groups[f'{name} · BP'] = []
+    """保留旧计划的分组键；只有明确标注的资源、房区、厕所坐标可运行。"""
+    groups = {f'{name} · BP': [] for name in MAP_CODES}
+    seen = set()
     for p in points:
-        if p['point_type'] != 'bp':
+        kind = p['point_type']
+        key = p['map'], p['x'], p['y']
+        if kind not in POINT_LABELS or key in seen:
             continue
+        seen.add(key)
         group = p['map'] + ' · BP'
         groups[group].append(dict(
-            id=p['point_id'], name=f"{group} #{p['point_id']}", priority=p['priority'],
-            x=p['x'] - OFFSET_X, y=p['y']))
+            id=p['point_id'], name=f"{p['map']} · {POINT_LABELS[kind]} #{p['point_id']}",
+            kind=kind, priority=p['priority'], x=p['x'] - OFFSET_X, y=p['y']))
     return groups
 
 
@@ -151,30 +155,35 @@ def apply_profile(bot, points, profile):
     bot.MAP_SIZE = bot.ref_width = bot.ref_height = MAP_SIZE
 
 
-def preview(profile, targets, root=REFERENCE):
+def preview(profile, targets, root=None):
     """原始 ai / guo 图层只作预览，不把黑白掩码当成游戏截图。"""
     from PIL import Image, ImageDraw, ImageFilter
+    from PIL.BmpImagePlugin import BmpImageFile
+    root = root or REFERENCE
     canvas = Image.new('RGB', (MAP_SIZE, MAP_SIZE), '#0e1b2e')
     code = MAP_CODES.get(profile.split(' · ')[0])
     if code:
         for suffix, color in [('ai', '#536b86'), ('guo', '#72dbc7')]:
             path = root / 'client_files' / 'images' / f'{code}-{suffix}.bmp'
-            if not path.is_file():
+            try:
+                # 只用 BMP 解码器，避免第三方 Image.open 补丁在坏图时尝试安装 HEIF 插件。
+                with BmpImageFile(path) as image:
+                    if image.size != canvas.size:
+                        continue
+                    layer = image.convert('L')
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
                 continue
-            with Image.open(path) as image:
-                if image.size != canvas.size:
-                    continue
-                layer = image.convert('L')
-                if suffix == 'guo':
-                    layer = layer.filter(ImageFilter.MaxFilter(5))
-                canvas.paste(color, (0, 0, MAP_SIZE, MAP_SIZE), layer)
+            if suffix == 'guo':
+                layer = layer.filter(ImageFilter.MaxFilter(5))
+            canvas.paste(color, (0, 0, MAP_SIZE, MAP_SIZE), layer)
     draw = ImageDraw.Draw(canvas)
     for pos in range(0, MAP_SIZE, MAP_SIZE//8):
         draw.line((pos, 0, pos, MAP_SIZE), '#283c54', 2)
         draw.line((0, pos, MAP_SIZE, pos), '#283c54', 2)
     for p in targets:
         x, y = p['x'], p['y']
-        draw.ellipse((x-15, y-15, x+15, y+15), fill='#ffc767', outline='#071221', width=4)
+        color = {'house': '#55bcff', 'toilet': '#ef8eff'}.get(p.get('kind'), '#ffc767')
+        draw.ellipse((x-15, y-15, x+15, y+15), fill=color, outline='#071221', width=4)
     return canvas.resize((324, 324), Image.Resampling.LANCZOS)
 
 
@@ -189,6 +198,10 @@ class TaskPlan:
     profile: str = '艾伦格 · BP'
     last_start: str = ''
     last_stop: str = ''
+
+    @property
+    def map_name(self):
+        return self.profile.split(' · ')[0]
 
     def validate(self, groups):
         if type(self.fireEnabled) is not bool or type(self.fireIntervalSec) not in (float, int) or not .1 <= self.fireIntervalSec <= 30:
@@ -220,30 +233,66 @@ class TaskPlan:
         return None
 
 
-def read_template(root=None):
-    root = root or REFERENCE
-    settings = _read(root / 'files' / '定时调度' / 'config.json')
+def _read_library(root):
+    # 预览图层不参与点位校验，不能因一张图损坏丢掉全部地图。
     library = _read(root / 'launcher_extracted' / 'dianwei.json')
     points = validate_reference(library['points'])
-    if not points or library.get('count', len(points)) != len(points):
+    if library.get('count', len(points)) != len(points):
         raise ValueError('点位数量不符')
-    from PIL import Image
-    for code in MAP_CODES.values():
-        for layer in ('ai', 'guo'):
-            path = root/'client_files'/'images'/f'{code}-{layer}.bmp'
-            if not path.is_file():
-                raise ValueError(f'缺少地图图层：{path.name}')
-            with Image.open(path) as image:
-                if image.format != 'BMP' or image.size != (MAP_SIZE, MAP_SIZE):
-                    raise ValueError(f'地图图层应为 1080×1080 BMP：{path.name}')
+    return points
+
+
+def merge_landmarks(points, path):
+    """仅导入房区、厕所的首对地图坐标，不读取后续动作，不将经验点直接当作房区。"""
+    try:
+        rows = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return points
+    if not isinstance(rows, list):
+        return points
+    result = list(points)
+    seen = {(p['map'], p['x'], p['y']) for p in points if p['point_type'] in POINT_LABELS}
+    used_ids = {(p['map'], p['point_id']) for p in points}
+    for row in rows:
+        if not isinstance(row, dict) or row.get('是否伤害', False) is not False:
+            continue
+        name, box = row.get('地图'), row.get('资源点位')
+        if not isinstance(name, str) or name not in MAP_CODES or not isinstance(box, list) or len(box) < 2:
+            continue
+        label = row.get('资源类型')
+        if label in (name + '房区', name + '房区新'):
+            kind = 'house'
+        elif label == name + '厕所':
+            kind = 'toilet'
+        else:
+            continue
+        try:
+            x, y = _number(box[0]), _number(box[1])
+        except ValueError:
+            continue
+        if not (0 <= x - OFFSET_X < MAP_SIZE and 0 <= y < MAP_SIZE) or (name, x, y) in seen:
+            continue
+        # 用坐标而非文件顺序生成稳定编号，避开旧计划中的自定义编号。
+        ident = 10000 + y * MAP_SIZE + x - OFFSET_X
+        while (name, ident) in used_ids:
+            ident += 1
+        used_ids.add((name, ident))
+        seen.add((name, x, y))
+        result.append(dict(map=name, point_type=kind, point_id=ident, x=x, y=y,
+                           priority=10, resource_path_raw=None))
+    return result
+
+
+def read_template(root=None, include_extra=False):
+    root = root or REFERENCE
+    settings = _read(root / 'files' / '定时调度' / 'config.json')
+    points = _read_library(root)
+    if include_extra:
+        points = merge_landmarks(points, EXTRA_LIBRARY)
     # 导入只填时间和点位，绝不沿用第三方的自动运行开关。
-    groups = profiles(points)
-    default = '艾伦格 · BP' if groups.get('艾伦格 · BP') else next(
-        (name + ' · BP' for name in MAP_CODES if groups.get(name + ' · BP')),
-        next(iter(groups), '艾伦格 · BP'))
     plan = TaskPlan(start=settings['start'], stop=settings['stop'], graceMinutes=settings['graceMinutes'],
-                    fireIntervalSec=settings.get('fireIntervalSec', 1), profile=default)
-    return plan.validate(groups), points
+                    fireIntervalSec=settings.get('fireIntervalSec', 1))
+    return plan.validate(profiles(points)), points
 
 
 def _reference_or_default():
@@ -254,13 +303,50 @@ def _reference_or_default():
         return TaskPlan(), []
 
 
-def load_plan(path=PLAN_PATH):
+def _restore_library(points):
+    """补齐旧缓存缺少的整张 BP 地图及匹配路线；不改写已有地图的点位。"""
+    present = {p['map'] for p in points if p['point_type'] == 'bp'}
+    missing = {name for name, kinds in MAP_COUNTS.items() if kinds.get('bp')} - present
+    if not missing and all(p['resource_path_raw'] is not None or p['point_type'] in ('house', 'toilet')
+                           for p in points):
+        return points
+    try:
+        reference = _read_library(REFERENCE)
+    except (OSError, ValueError, KeyError, TypeError):
+        return points
+    if not points:
+        return reference
+
+    def key(p):
+        return p['map'], p['point_type'], p['point_id'], p['x'], p['y']
+
+    points.extend(p for p in reference if p['point_type'] == 'bp' and p['map'] in missing)
+    routes = {key(p): p['resource_path_raw'] for p in reference}
+    for point in points:
+        if point['resource_path_raw'] is None:
+            point['resource_path_raw'] = routes.get(key(point))
+    return points
+
+
+def load_plan(path=None, *, extra_library=None):
+    # 手动指定的独立计划不隐式混入本机点库；控制台默认自动合并。
+    if path is None:
+        path = PLAN_PATH
+        if extra_library is None:
+            extra_library = EXTRA_LIBRARY
+    plan, points = _load_saved_plan(path)
+    if extra_library is not None:
+        points = merge_landmarks(points, extra_library)
+    return plan, points
+
+
+def _load_saved_plan(path):
     try:
         data = _read(path)
     except (OSError, ValueError, TypeError):
         return _reference_or_default()
     try:
-        points = clean_points(data.pop('points', []))
+        points = _restore_library(clean_points(data.pop('points', [])))
         groups = profiles(points)
         plan = TaskPlan(**data)
         if plan.profile not in groups:

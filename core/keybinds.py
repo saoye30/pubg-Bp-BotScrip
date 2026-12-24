@@ -19,7 +19,7 @@ ACTIONS = [
     ("move_right", "右移", "d"),
     ("sprint", "冲刺", "shift"),
     ("walk", "静步", "ctrl"),
-    ("jump", "跳跃", "space"),
+    ("jump", "跳跃 / 翻越", "space"),
     ("crouch", "蹲下", "c"),
     ("interact", "交互 / 开门 / 拾取", "f"),
     ("map", "打开地图", "m"),

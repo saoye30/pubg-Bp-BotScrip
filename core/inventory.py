@@ -90,6 +90,10 @@ def read_inventory(frame):
     # 只读背包两侧，排除中间的角色、交互提示和背包内物品。
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     panel = cv2.hconcat((gray[:990, :640], gray[:990, 1150:]))
+    # 悬停时弹出的浅色物品详情含同名标题，不能把它读成下一行物资。
+    for x, y, w, h, area in cv2.connectedComponentsWithStats(cv2.inRange(gray[:980, :640], 184, 255))[2][1:]:
+        if 180 <= w <= 430 and h >= 100 and x >= 70 and area > .55 * w * h:
+            panel[y:y+h, x:x+w] = 0
     panel[155:, 370:640] = 0
     panel[530:, 640:] = 0
     words = read_words(cv2.resize(panel, None, fx=2, fy=2), restore=True)

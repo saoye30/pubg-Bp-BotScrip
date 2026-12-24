@@ -37,13 +37,15 @@ os.environ.setdefault("YOLO_CONFIG_DIR", str(Path(__file__).with_name(".yolo")))
 os.environ.setdefault("YOLO_OFFLINE", "true")
 
 from config import Config
-from core.pubg_settings import apply_settings as apply_pubg_settings, game_running, locate_settings, read_values as read_pubg_values
+from core.display import describe_window, find_pubg_window
+from core.yolo_overlay import YoloOverlay
+from core.pubg_settings import AutoGameSession, apply_settings as apply_pubg_settings, game_running, locate_settings, read_values as read_pubg_values
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
                             JUMP_MODE_LABELS, KEEP_ITEMS_OPTIONS, NO_EXPERIENCE_POINT_OPTIONS,
                             PERSPECTIVE_OPTIONS, PICKUP_MODE_OPTIONS, REGION_OPTIONS,
-                            TEAM_PLAY_MODE_OPTIONS, LOOK_AT_SKY_OPTIONS, StrategySettings,
+                            TEAM_PLAY_MODE_OPTIONS, LOOK_AT_SKY_OPTIONS, TRAINING_AREAS, StrategySettings,
                             load_strategy, save_strategy)
-from core.task_plan import (BEIJING, MAP_CODES, REFERENCE, TaskPlan, apply_profile,
+from core.task_plan import (BEIJING, MAP_CODES, POINT_LABELS, REFERENCE, TaskPlan, apply_profile,
                             load_plan, preview, profiles, read_template, save_plan)
 
 
@@ -110,9 +112,9 @@ class DashboardApp:
             self.plan, self.points = load_plan()
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.plan, self.points = TaskPlan(), []
-            self.log_queue.put(f'任务配置读取失败，定时已关闭，使用内置点位：{exc}')
+            self.log_queue.put(f'任务配置读取失败，定时已关闭，请重新载入模板：{exc}')
         if not self.points:
-            self.log_queue.put('未找到有效的 BP 模板点位；自动寻点不可用，请检查本地模板资源。')
+            self.log_queue.put('未找到有效的地图点位；自动寻点不可用，请检查本地模板资源。')
         self._update_plan_hint()
 
         self.status_var = tk.StringVar(value="准备中")
@@ -123,14 +125,20 @@ class DashboardApp:
         self.runtime_var = tk.StringVar(value="00:00:00")
         self.run_mode_var = tk.StringVar(value="auto")
         self.home_mode_title = tk.StringVar(value="全自动挂机")
-        self.home_mode_detail = tk.StringVar(value="自动启动游戏、匹配、跳伞和地面寻点")
         self.observe_var = tk.BooleanVar(value=True)
         self.solo_var = tk.BooleanVar(value=True)
+        self.yolo_overlay_var = tk.BooleanVar(value=False)
+        self.yolo_overlay = None
+        self._last_overlay_post = 0.0
         self.cue_var = tk.StringVar(value='')
         self._last_cue_log = 0.0
         self.damage_var = tk.StringVar(value="—  /  —  /  —  /  —  /  —")
         self.damage_hint = tk.StringVar(value="每 5 局至少 1 局有伤害 · ? 未识别")
-        self.strategy = load_strategy()
+        # 任务计划是已保存地图的唯一来源；两个页面共用一份待保存的选择。
+        self._bp_map = tk.StringVar(value=self.plan.map_name)
+        self.strategy = replace(load_strategy(), map_name=self._bp_map.get())
+        self.home_mode_detail = tk.StringVar(value=self._auto_mode_detail())
+        self.details_context = tk.StringVar(value="细节设置 · 全自动挂机")
         self._detail_vars = {}
         self._detail_status = None
 
@@ -257,12 +265,12 @@ class DashboardApp:
         controls.grid_columnconfigure(0, weight=1)
         self.mode_label = self._label(controls, "尚未选择运行模式", 10, self.MUTED, "bold")
         self.mode_label.grid(row=0, column=0, sticky="w", padx=18, pady=(14, 2))
-        self._label(controls, "F10 全自动 · F8 靶场 · 运行后可暂停或停止", 9, self.MUTED, wraplength=300, justify="left").grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
+        self._label(controls, "F10 启动挂机 · F8 启动靶场 · HOME 暂停 / 继续", 9, self.MUTED, wraplength=300, justify="left").grid(row=1, column=0, sticky="w", padx=18, pady=(0, 12))
         self.control_actions = tk.Frame(controls, bg=self.PANEL)
         self.control_actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=8, pady=8)
         self.pause_btn = self._button(self.control_actions, "暂停", self.toggle_pause)
         self.pause_btn.pack(side="left", padx=4)
-        self.stop_btn = self._button(self.control_actions, "停止 · END", self.stop_run, danger=True)
+        self.stop_btn = self._button(self.control_actions, "停止", self.stop_run, danger=True)
         self.stop_btn.pack(side="left", padx=4)
         for button in (self.pause_btn, self.stop_btn):
             button.configure(padx=10, font=self._font(9, 'bold'), state="disabled")
@@ -285,6 +293,11 @@ class DashboardApp:
                                        activebackground=self.PANEL, selectcolor=self.PANEL_3,
                                        activeforeground=self.TEXT)
         self.solo_btn.pack(side="left", padx=(0, 6))
+        self.yolo_overlay_btn = tk.Checkbutton(heading, text="YOLO框", variable=self.yolo_overlay_var,
+                                               font=self._font(9), bg=self.PANEL, fg=self.TEXT,
+                                               activebackground=self.PANEL, selectcolor=self.PANEL_3,
+                                               activeforeground=self.TEXT, command=self._toggle_yolo_overlay)
+        self.yolo_overlay_btn.pack(side="left", padx=(0, 6))
         self.cue_label = self._label(logs, textvariable=self.cue_var, size=9, color=self.CYAN,
                                      wraplength=650, justify="left")
         self.cue_label.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 5))
@@ -311,7 +324,7 @@ class DashboardApp:
         self._label(tip, "本组伤害 · 按对局顺序", 10, self.TEXT, "bold").pack(anchor="w", padx=14, pady=(10, 3))
         self._label(tip, textvariable=self.damage_var, size=10, color=self.CYAN, weight="bold").pack(anchor="w", padx=14)
         self._label(tip, textvariable=self.damage_hint, size=9, color=self.MUTED).pack(anchor="w", padx=14, pady=3)
-        self.review_btn = self._button(tip, "复核结算 · 4 秒后读取", self.review_damage)
+        self.review_btn = self._button(tip, "自动复核战绩", self.review_damage)
         self.review_btn.configure(pady=5)
         self.review_btn.pack(fill="x", padx=14, pady=(2, 8))
 
@@ -357,14 +370,42 @@ class DashboardApp:
             self._build_details_page()
             self._details_built = True
         self.main_tabs.select(self.details_page)
+        self._sync_detail_context()
+
+    @staticmethod
+    def _disable_combo_wheel(combo):
+        """下拉框禁止滚轮改值，避免滚动页面时误选地图/策略。"""
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            combo.bind(sequence, lambda event: 'break', add='+')
+
+    def _scroll_body(self, tab):
+        """设置内容可滚动；第 1 行留给始终可见的保存栏。"""
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(tab, bg=self.BG, highlightthickness=0, width=1, height=1)
+        bar = ttk.Scrollbar(tab, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.grid(row=0, column=0, sticky='nsew')
+        bar.grid(row=0, column=1, sticky='ns')
+        body = tk.Frame(canvas, bg=self.BG)
+        item = canvas.create_window(0, 0, anchor='nw', window=body)
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(item, width=e.width))
+        body.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox(item)))
+
+        def scroll(event):
+            inside = event.widget is canvas or str(event.widget).startswith(str(canvas) + '.')
+            if inside and not isinstance(event.widget, ttk.Combobox) and body.winfo_height() > canvas.winfo_height():
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
+
+        self.root.bind('<MouseWheel>', scroll, add='+')
+        return body
 
     def _build_details_page(self):
-        page = self.details_page
+        page = self._scroll_body(self.details_page)
         s = self.strategy
-        self._label(page, "细节设置", 18, self.TEXT, "bold").pack(anchor="w", padx=22, pady=(18, 3))
-        self._label(page, "与原版引擎一致的选项与规则：模式三选一互斥；空包补点优先于强制补点；仅普通+未组队可自选队伍；"
-                          "高级版经验模式固定一阶段反跑。保存后下次启动生效。", 9, self.MUTED,
-                    wraplength=860, justify="left").pack(anchor="w", padx=22, pady=(0, 12))
+        self._label(page, textvariable=self.details_context, size=18, color=self.TEXT, weight="bold").pack(anchor="w", padx=22, pady=(18, 3))
+        self._details_intro = self._label(page, size=9, color=self.MUTED, wraplength=860, justify="left")
+        self._details_intro.pack(anchor="w", padx=22, pady=(0, 12))
 
         # ---------- 启动模式 ----------
         launch = self._frame(page, self.PANEL)
@@ -378,8 +419,11 @@ class DashboardApp:
                            bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL,
                            selectcolor=self.PANEL_2, activeforeground=self.TEXT).pack(side="left", padx=(4, 14))
 
+        # 切换入口时只显示对应页面；隐藏的控件仍保留尚未保存的选择。
+        self._auto_details = tk.Frame(page, bg=self.BG)
+        self._training_details = tk.Frame(page, bg=self.BG)
         # ---------- 模式开关 ----------
-        modes = self._frame(page, self.PANEL)
+        modes = self._frame(self._auto_details, self.PANEL)
         modes.pack(fill="x", padx=18, pady=6)
         self._label(modes, "模式开关", 12, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(12, 4))
         mode_toggles = tk.Frame(modes, bg=self.PANEL)
@@ -387,14 +431,34 @@ class DashboardApp:
         for field, title in (("arcade_mode", "街机模式"), ("competitive_mode", "竞技模式"), ("normal_mode", "普通模式")):
             var = tk.BooleanVar(value=getattr(s, field))
             self._detail_vars[field] = var
-            tk.Checkbutton(mode_toggles, text=title, variable=var, command=self._sync_detail_modes,
+            tk.Checkbutton(mode_toggles, text=title, variable=var,
+                           command=lambda field=field: self._sync_detail_modes(field),
                            font=self._font(10), bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL,
                            selectcolor=self.PANEL_3, activeforeground=self.TEXT).pack(side="left", padx=8, pady=6)
         self._label(modes, "街机模式可独立开启（选择街机后其它模式自动关闭）；竞技/街机固定单四，仅普通模式可自选队伍。",
                     8, self.MUTED, wraplength=820, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
 
+        # ---------- 训练岛专用设置 ----------
+        training_box = self._frame(self._training_details, self.PANEL)
+        training_box.pack(fill="x", padx=18, pady=6)
+        self._label(training_box, "训练岛设置（仅 F8 靶场测试使用）", 12, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(11, 2))
+        training_row = tk.Frame(training_box, bg=self.PANEL)
+        training_row.pack(anchor="w", padx=12, pady=(2, 3))
+        self._label(training_row, "训练岛目标", 9, self.MUTED).pack(side="left", padx=(4, 8))
+        training_var = tk.StringVar(value=s.training_area)
+        self._detail_vars["training_area"] = training_var
+        self._training_area_combo = ttk.Combobox(training_row, textvariable=training_var, state="readonly",
+                                                  values=list(TRAINING_AREAS), width=18, font=self._font(9))
+        self._training_area_combo.pack(side="left")
+        self._disable_combo_wheel(self._training_area_combo)
+        self._training_solo = tk.Checkbutton(training_box, variable=self.solo_var, bg=self.PANEL,
+            fg=self.TEXT, font=self._font(9), text='检视背包、拾取、换弹和遇敌点射（与控制台单排开关同步）')
+        self._training_solo.pack(anchor='w', padx=12, pady=3)
+        self._label(training_box, "全图标记区域 → 关图移动 → 接近后开图放大 → 标记具体房屋。",
+                    8, self.MUTED).pack(anchor="w", padx=16, pady=(1, 10))
+
         # ---------- 高级功能 ----------
-        adv = self._frame(page, self.PANEL)
+        adv = self._frame(self._auto_details, self.PANEL)
         adv.pack(fill="x", padx=18, pady=6)
         self._label(adv, "高级功能", 12, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(12, 4))
         adv_row = tk.Frame(adv, bg=self.PANEL)
@@ -405,7 +469,8 @@ class DashboardApp:
                              ("resource_walk", "资源点连走")):
             var = tk.BooleanVar(value=getattr(s, field))
             self._detail_vars[field] = var
-            tk.Checkbutton(adv_row, text=title, variable=var, command=self._sync_detail_toggles,
+            tk.Checkbutton(adv_row, text=title, variable=var,
+                           command=lambda field=field: self._sync_detail_toggles(field),
                            font=self._font(10), bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL,
                            selectcolor=self.PANEL_3, activeforeground=self.TEXT).pack(side="left", padx=8, pady=5)
         time_row = tk.Frame(adv, bg=self.PANEL)
@@ -417,20 +482,20 @@ class DashboardApp:
                  bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat",
                  bd=0).pack(side="left", padx=8, ipady=3)
         self._label(time_row, "HH:MM（北京时间）", 8, self.MUTED).pack(side="left")
-        self._label(adv, "空包补点与强制补点互斥；同时开启时以空包补点为准。组队当前只支持双人，我是队长关闭时走队员流程。"
+        self._label(adv, "组队信息仅保存设置，不会自动邀请或加入队伍。"
                           "自动跑圈只使用进圈方式/进圈标点；阶段识别缺失时反跑会等待，不盲跑。"
                           "资源点连走需单独开启，开启后空包/强制补点才会在大地图标出下一个点位。",
                     8, self.MUTED, wraplength=860, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
 
         # ---------- 地图与策略 ----------
-        strat = self._frame(page, self.PANEL)
-        strat.pack(fill="x", padx=18, pady=6)
+        strat = self._frame(self._auto_details, self.PANEL)
+        strat.pack(fill="x", padx=18, pady=6, before=adv)
         self._label(strat, "地图与策略", 12, self.TEXT, "bold").pack(anchor="w", padx=16, pady=(12, 4))
         grid = tk.Frame(strat, bg=self.PANEL)
         grid.pack(anchor="w", padx=12, pady=(0, 6))
         rows = (
             ("region", "区服选择", list(REGION_OPTIONS)),
-            ("map_name", "普通模式地图", [n for n in MAP_CODES] + (["萨诺"] if "萨诺" not in MAP_CODES else [])),
+            ("map_name", "地图", ()),
             ("perspective", "人称选择", list(PERSPECTIVE_OPTIONS)),
             ("look_at_sky", "抬头看天", list(LOOK_AT_SKY_OPTIONS)),
             ("jump_mode", "跳伞模式", [JUMP_MODE_LABELS[k] for k in JUMP_MODE_LABELS]),
@@ -450,11 +515,19 @@ class DashboardApp:
                 current = JUMP_MODE_LABELS.get(s.jump_mode, JUMP_MODE_LABELS["normal"])
             else:
                 current = getattr(s, field)
-            var = tk.StringVar(value=current)
+            var = self._bp_map if field == "map_name" else tk.StringVar(value=current)
             self._detail_vars[field] = var
             combo = ttk.Combobox(grid, textvariable=var, state="readonly", values=options, width=16,
                                  font=self._font(9))
             combo.grid(row=row, column=col + 1, sticky="w", padx=(0, 16), pady=4)
+            self._disable_combo_wheel(combo)
+            if field == 'map_name':
+                self._map_choice = combo
+            elif field == 'team_play_mode':
+                self._team_choice = combo
+        self._map_summary = self._label(strat, size=9, color=self.MUTED, wraplength=820, justify='left')
+        self._map_summary.pack(anchor='w', padx=18, pady=(0, 4))
+        self._refresh_bp_maps()
         pwd_row = tk.Frame(strat, bg=self.PANEL)
         pwd_row.pack(anchor="w", padx=16, pady=(2, 4))
         self._label(pwd_row, "二级密码", 9, self.MUTED).pack(side="left")
@@ -465,60 +538,104 @@ class DashboardApp:
                  bd=0).pack(side="left", padx=8, ipady=3)
         self._label(pwd_row, "最多 12 位、不含空白；留空则不自动输入", 8, self.MUTED).pack(side="left")
 
-        actions = tk.Frame(page, bg=self.BG)
-        actions.pack(fill="x", padx=18, pady=(6, 16))
+        actions = tk.Frame(self.details_page, bg=self.BG)
+        actions.grid(row=1, column=0, columnspan=2, sticky='ew', padx=18, pady=(6, 12))
         self._button(actions, "保存细节设置", self.save_details, accent=True).pack(side="left", padx=2)
         self._button(actions, "恢复默认", self._reset_details).pack(side="left", padx=8)
         self._detail_status = self._label(actions, "", 9, self.MUTED)
         self._detail_status.pack(side="left", padx=10)
         self._sync_detail_toggles()
+        self._sync_detail_context()
 
-    def _sync_detail_modes(self):
-        """三个模式互斥：开启一个自动关掉其它。"""
-        vars_ = self._detail_vars
-        changed = None
+    @staticmethod
+    def _bp_maps(groups):
+        return tuple(name for name in MAP_CODES if groups.get(f'{name} · BP'))
+
+    def _refresh_bp_maps(self):
+        groups = profiles(self.points)
+        names = self._bp_maps(groups)
+        self._map_choice.configure(values=names, state='readonly' if names else 'disabled')
+        counts = '、'.join(f'{name} {len(groups[name + " · BP"])}' for name in names)
+        missing = '、'.join(name for name in MAP_CODES if name not in names)
+        text = f'地图点位：{counts}。' if names else '未载入地图点位，请在任务计划中重新载入模板。'
+        if names and missing:
+            text += f'{missing}暂无可用点位。'
+        self._map_summary.configure(text=text + '与任务计划共用选择，游戏内地图需手动选择。')
+
+    def _sync_detail_context(self):
+        if not hasattr(self, '_auto_details'):
+            return
+        training = self.run_mode_var.get() == 'test'
+        self.details_context.set('细节设置 · 靶场测试' if training else '细节设置 · 全自动挂机')
+        self._details_intro.configure(text='训练岛使用独立地图，保存训练目标不会更改全自动地图。' if training else
+                                      '仅普通模式且未组队时可自选队伍。保存后下次启动生效。')
+        visible, hidden = (self._training_details, self._auto_details) if training else (
+            self._auto_details, self._training_details)
+        hidden.pack_forget()
+        visible.pack(fill='x')
+
+    def _sync_detail_modes(self, selected):
+        # 以本次点击为准；重复点选当前模式也不能取消唯一选择。
         for field in ("arcade_mode", "competitive_mode", "normal_mode"):
-            if vars_[field].get():
-                changed = field
-        if changed is None:
-            changed = "normal_mode"
-        for field in ("arcade_mode", "competitive_mode", "normal_mode"):
-            vars_[field].set(field == changed)
+            self._detail_vars[field].set(field == selected)
         self._sync_detail_toggles()
 
-    def _sync_detail_toggles(self):
-        """空包/强制互斥提示、队伍下拉解锁状态。"""
+    def _sync_detail_toggles(self, changed=None):
         vars_ = self._detail_vars
-        if vars_.get("empty_inventory_fallback") and vars_.get("force_resource_fallback"):
-            vars_["force_resource_fallback"].set(False)
-        if not vars_.get("team_mode"):
+        if vars_["empty_inventory_fallback"].get() and vars_["force_resource_fallback"].get():
+            # 手动切换时采用新选择；读取旧配置时仍以空包优先。
+            clear = "empty_inventory_fallback" if changed == "force_resource_fallback" else "force_resource_fallback"
+            vars_[clear].set(False)
+        team = vars_["team_mode"].get()
+        if not team:
             vars_["team_is_leader"].set(False)
-        locked = bool(vars_.get("competitive_mode") and vars_["competitive_mode"].get()) or bool(
-            vars_.get("arcade_mode") and vars_["arcade_mode"].get())
-        if locked and "team_play_mode" in vars_:
+        locked = team or not vars_["normal_mode"].get()
+        if locked:
             vars_["team_play_mode"].set("单四模式")
+        self._team_choice.configure(state='disabled' if locked else 'readonly')
 
     def _collect_details(self):
         vars_ = self._detail_vars
+        if self.run_mode_var.get() == 'test':
+            return replace(self.strategy, training_area=vars_['training_area'].get()).validate()
         data = {field: vars_[field].get() for field in vars_ if field in StrategySettings.__dataclass_fields__}
         # 下拉里「跳伞模式」显示中文，存英文枚举
         label_to_mode = {v: k for k, v in JUMP_MODE_LABELS.items()}
         if data.get("jump_mode") in label_to_mode:
             data["jump_mode"] = label_to_mode[data["jump_mode"]]
+        data['training_area'] = self.strategy.training_area
         return StrategySettings(**data).validate()
 
     def save_details(self):
         try:
             settings = self._collect_details()
+            plan = replace(self.plan, profile=f'{settings.map_name} · BP')
+            if plan != self.plan and not profiles(self.points).get(plan.profile):
+                raise ValueError('该地图没有可用点位，请先在任务计划中载入并保存模板')
             save_strategy(settings)
+            if plan != self.plan:
+                try:
+                    save_plan(plan, self.points)
+                except (OSError, ValueError):
+                    save_strategy(self.strategy)
+                    raise
+                self.plan = plan
+                self._update_plan_hint()
         except (OSError, ValueError) as exc:
             if self._detail_status is not None:
                 self._detail_status.configure(text=f"保存失败：{exc}", fg=self.RED)
             return False
         self.strategy = settings
+        if self.run_mode_var.get() == "auto":
+            self.home_mode_detail.set(self._auto_mode_detail())
+        else:
+            self.home_mode_detail.set(self._training_mode_detail())
         if self._detail_status is not None:
             self._detail_status.configure(text="已保存；下次启动任务生效。", fg=self.GREEN)
-        self._append_log(f"细节设置已保存：{settings.mode_label} · 补给{'开' if settings.daily_supply else '关'} · "
+        if self.run_mode_var.get() == 'test':
+            self._append_log(f'训练岛目标已保存：{settings.training_area}')
+            return True
+        self._append_log(f"细节设置已保存：{settings.map_name} · {settings.mode_label} · 补给{'开' if settings.daily_supply else '关'} · "
                          f"补点={'空包' if settings.empty_inventory_fallback else ('强制' if settings.force_resource_fallback else '关')} · "
                          f"队伍 {settings.team_play_mode} · 进圈 {settings.circle_entry_mode}/{settings.circle_target_mode}")
         return True
@@ -526,11 +643,15 @@ class DashboardApp:
     def _reset_details(self):
         defaults = StrategySettings()
         for field, var in self._detail_vars.items():
+            if field == 'map_name' or (field == 'training_area') != (self.run_mode_var.get() == 'test'):
+                continue
             value = getattr(defaults, field, None)
             if field == "jump_mode":
                 value = JUMP_MODE_LABELS[value]
             if value is not None:
                 var.set(value)
+        self._sync_detail_toggles()
+        self._sync_detail_context()
         if self._detail_status is not None:
             self._detail_status.configure(text="已填回默认值，点击「保存细节设置」后生效。", fg=self.AMBER)
 
@@ -540,7 +661,7 @@ class DashboardApp:
             for col in range(3):
                 page.columnconfigure(col, weight=1, uniform="stats")
             self._label(page, "数据总览", 18, self.TEXT, "bold").grid(row=0, column=0, columnspan=3, sticky="w", padx=22, pady=(18, 3))
-            self._label(page, "只展示本程序实际采集的数据；暂未接入的统计不会用 0 代替。", 9, self.MUTED).grid(row=1, column=0, columnspan=3, sticky="w", padx=22, pady=(0, 14))
+            self._label(page, "运行时间为本次任务时长。对局和 BP 在返回大厅后累计，重启后保留。", 9, self.MUTED).grid(row=1, column=0, columnspan=3, sticky="w", padx=22, pady=(0, 14))
             self._stats_values = []
             for i, (title, color) in enumerate((("运行时间", self.BLUE), ("累计对局", self.CYAN), ("累计 BP", self.AMBER))):
                 card = self._frame(page, self.PANEL)
@@ -549,7 +670,8 @@ class DashboardApp:
                 value = tk.StringVar(value="")
                 self._label(card, textvariable=value, size=20, color=color, weight="bold").pack(pady=(0, 9))
                 self._stats_values.append(value)
-            self._label(page, "BP 结算采集尚未接入；经验功能已按要求移除。", 9, self.MUTED).grid(row=3, column=0, columnspan=3, sticky="w", padx=22, pady=10)
+            self._bp_hint = tk.StringVar()
+            self._label(page, textvariable=self._bp_hint, size=9, color=self.MUTED).grid(row=3, column=0, columnspan=3, sticky="w", padx=22, pady=10)
             self._stats_built = True
         self.main_tabs.select(self.stats_page)
         if not getattr(self, "_stats_timer_started", False):
@@ -562,8 +684,13 @@ class DashboardApp:
             return
         state = getattr(getattr(self.controller, 'damage_gate', None), 'state', None)
         self._stats_values[0].set(self.runtime_var.get())
-        self._stats_values[1].set(str(getattr(state, 'total_matches', 0)))
-        self._stats_values[2].set("未采集")
+        self._stats_values[1].set(str(state.total_matches) if state else '—')
+        self._stats_values[2].set(f'{state.total_bp:,}' if state and state.bp_matches else '—')
+        if not state or not state.total_matches:
+            self._bp_hint.set('等待首局结算 · 仅累计连续两帧确认的 BP 收益')
+        else:
+            last = '未确认' if state.last_bp is None else f'+{state.last_bp:,}'
+            self._bp_hint.set(f'上局 BP：{last}   ·   已确认 {state.bp_matches} / {state.total_matches} 局   ·   未确认的收益不计入累计值')
         self.root.after(1000, self._refresh_stats_page)
 
     def open_settings(self):
@@ -610,7 +737,13 @@ class DashboardApp:
                     running = f"状态未知：{exc}（配置写入将被阻止）"
                 model_status = "就绪" if model.is_file() else "缺失"
                 image_count = sum(1 for item in image_dir.rglob('*') if item.is_file()) if image_dir.exists() else 0
-                env_text.set("\n".join((f"Python：{__import__('sys').version.split()[0]}", f"检测模型：{model_status} · {model}", f"图像资源：{image_count} 个文件 · {image_dir}", f"BP 模板点位：{len(self.points)} 个", f"PUBG：{running}", f"推理设备：{self.gpu_var.get()}")))
+                hwnd = find_pubg_window()
+                groups = profiles(self.points)
+                env_text.set("\n".join((
+                    f"Python：{__import__('sys').version.split()[0]}", f"检测模型：{model_status} · {model}",
+                    f"图像资源：{image_count} 个文件 · {image_dir}",
+                    f"地图点位：{sum(map(len, groups.values()))} 个 · {self.plan.map_name} {len(groups.get(self.plan.profile, []))} 个",
+                    f"PUBG：{running}", f"游戏客户区：{describe_window(hwnd)}", f"推理设备：{self.gpu_var.get()}")))
             self._button(env, "开始检测", check_environment, accent=True).grid(row=2, column=0, sticky="w", padx=18, pady=14)
 
             path_var = tk.StringVar()
@@ -643,21 +776,36 @@ class DashboardApp:
             tk.Spinbox(pubg, from_=30, to=360, increment=1, textvariable=fps_var, width=8, font=self._font(10)).grid(row=1, column=1, sticky="w", padx=8, pady=10)
             self._label(pubg, "渲染比例 %", 10, self.MUTED).grid(row=2, column=0, sticky="w", padx=16, pady=10)
             tk.Spinbox(pubg, from_=50, to=200, increment=5, textvariable=scale_var, width=8, font=self._font(10)).grid(row=2, column=1, sticky="w", padx=8, pady=10)
-            def apply_config(preset=None):
+            def restore_afk():
                 try:
+                    if self.started_at:
+                        raise RuntimeError('请先停止任务。')
+                    session = AutoGameSession(path_var.get() or None)
+                    if not messagebox.askyesno('恢复挂机备份', f'用上次挂机前的备份替换当前配置？\n{session.path}', parent=self.root):
+                        return
+                    session.restore_pending()
+                    load_config()
+                    result_var.set('已恢复挂机前的配置。')
+                except Exception as exc:
+                    messagebox.showerror('无法恢复挂机备份', str(exc), parent=self.root)
+
+            def apply_config():
+                try:
+                    if self.started_at:
+                        raise RuntimeError('请先停止任务。')
                     path = locate_settings(path_var.get() or None)
                     if not path:
                         raise FileNotFoundError("找不到有效的 PUBG 配置文件。")
-                    backup = apply_pubg_settings(path, fps=int(fps_var.get()), scale=int(scale_var.get()), preset=preset)
+                    backup = apply_pubg_settings(path, fps=int(fps_var.get()), scale=int(scale_var.get()))
                     result_var.set(f"已应用；原始备份：{backup}")
                 except Exception as exc:
                     messagebox.showerror("无法应用 PUBG 配置", str(exc), parent=self.root)
             buttons = tk.Frame(pubg, bg=self.BG)
             buttons.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=12)
             self._button(buttons, "读取当前", load_config).pack(side="left", padx=4)
+            self._button(buttons, "恢复挂机备份", restore_afk).pack(side="left", padx=4)
             self._button(buttons, "应用参数", apply_config, accent=True).pack(side="left", padx=4)
-            self._button(buttons, "1080p 无边框模板", lambda: apply_config("1080p_borderless")).pack(side="left", padx=4)
-            self._button(buttons, "2K+ 屏幕模板", lambda: apply_config("1080p_windowed")).pack(side="left", padx=4)
+            self._label(buttons, "分辨率自动跟随游戏窗口，无需应用或重启", 9, self.MUTED).pack(side="left", padx=12)
             self._label(pubg, textvariable=result_var, size=9, color=self.MUTED, wraplength=760, justify="left").grid(row=4, column=0, columnspan=3, sticky="w", padx=18, pady=8)
             load_config()
             self._settings_built = True
@@ -697,21 +845,22 @@ class DashboardApp:
         p = self.plan
         count = len(profiles(getattr(self, 'points', [] )).get(p.profile, []))
         clock = f'北京时间 {p.start} 开 · {p.stop} 停' if p.enabled else '定时关闭'
-        self.plan_hint.set(f'{p.profile}  |  {count} 个 BP 点位  |  {clock}' + ('  |  落地左键' if p.fireEnabled else ''))
+        self.plan_hint.set(f'{p.map_name}  |  {count} 个点位  |  {clock}' + ('  |  落地左键' if p.fireEnabled else ''))
 
     def open_plan(self):
         from PIL import ImageTk
         if self._plan_window is not None:
             self.main_tabs.select(self.plan_page)
             return
-        win = self._plan_window = self.plan_page
+        self._plan_window = self.plan_page
+        win = self._scroll_body(self.plan_page)
         self.main_tabs.select(self.plan_page)
         win.columnconfigure(0, weight=1)
         win.rowconfigure(1, weight=1)
 
         points = self.points
         groups = profiles(points)
-        profile = tk.StringVar(win, self.plan.profile)
+        profile = self._bp_map
         enabled = tk.BooleanVar(win, self.plan.enabled)
         fire = tk.BooleanVar(win, self.plan.fireEnabled)
         start, stop, grace, interval = [tk.StringVar(win, str(v)) for v in
@@ -719,8 +868,8 @@ class DashboardApp:
 
         header = tk.Frame(win, bg=self.PANEL_2, padx=20, pady=14)
         header.grid(row=0, column=0, sticky='ew', padx=16, pady=(16, 10))
-        self._label(header, 'BP 点位控制', 15, self.TEXT, 'bold').pack(anchor='w')
-        self._label(header, '只运行 BP 点位 · 地图需在游戏内手动选择 · 设置保存后生效', 9, self.MUTED).pack(anchor='w', pady=(3, 0))
+        self._label(header, '地图点位控制', 15, self.TEXT, 'bold').pack(anchor='w')
+        self._label(header, '可使用资源、房区和厕所点位 · 地图需在游戏内手动选择 · 设置保存后生效', 9, self.MUTED).pack(anchor='w', pady=(3, 0))
 
         content = tk.Frame(win, bg=self.BG)
         content.grid(row=1, column=0, sticky='nsew', padx=16)
@@ -730,9 +879,10 @@ class DashboardApp:
         map_card = self._frame(content, self.PANEL)
         map_card.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
         map_card.columnconfigure(0, weight=1)
-        self._label(map_card, '地图 / BP 点位组', 11, self.TEXT, 'bold').grid(row=0, column=0, sticky='w', padx=16, pady=(14, 4))
-        picker = ttk.Combobox(map_card, textvariable=profile, state='readonly', values=sorted(groups), font=self._font(10))
+        self._label(map_card, '地图点位组', 11, self.TEXT, 'bold').grid(row=0, column=0, sticky='w', padx=16, pady=(14, 4))
+        picker = ttk.Combobox(map_card, textvariable=profile, state='readonly', values=self._bp_maps(groups), font=self._font(10))
         picker.grid(row=1, column=0, sticky='ew', padx=16, pady=(3, 10))
+        self._disable_combo_wheel(picker)
         canvas = tk.Label(map_card, bg=self.BG, bd=0)
         canvas.grid(row=2, column=0, sticky='n', padx=12)
         caption = self._label(map_card, size=9, color=self.MUTED, justify='left', wraplength=370)
@@ -774,14 +924,14 @@ class DashboardApp:
 
         note = self._label(settings, size=9, color=self.AMBER, wraplength=350, justify='left')
         note.grid(row=2, column=0, sticky='ew', pady=(8, 2))
-        actions = tk.Frame(win, bg=self.BG)
-        actions.grid(row=2, column=0, sticky='ew', padx=16, pady=(8, 14))
+        actions = tk.Frame(self.plan_page, bg=self.BG)
+        actions.grid(row=1, column=0, columnspan=2, sticky='ew', padx=16, pady=(8, 14))
         actions.columnconfigure(0, weight=1)
 
         def render(*_):
-            name = profile.get()
-            targets = groups[name]
-            code = MAP_CODES.get(name.split(' · ')[0])
+            name = f'{profile.get()} · BP'
+            targets = groups.get(name, [])
+            code = MAP_CODES.get(profile.get())
             missing = code and [suffix for suffix in ('ai', 'guo')
                                 if not (REFERENCE/'client_files'/'images'/f'{code}-{suffix}.bmp').is_file()]
             try:
@@ -791,16 +941,17 @@ class DashboardApp:
             else:
                 canvas.image = ImageTk.PhotoImage(image, master=win)
                 canvas.configure(image=canvas.image, text='')
-            code = code or '内置'
             if not targets:
-                summary = '该地图模板没有 BP 点位，选择后不会执行寻点。'
+                summary = '该地图没有可用点位，无法启动全自动任务。'
             else:
-                summary = f'{code}  ·  {len(targets)} 个 BP 点位'
+                counts = [f'{label} {sum(t["kind"] == kind for t in targets)}'
+                          for kind, label in POINT_LABELS.items() if any(t['kind'] == kind for t in targets)]
+                summary = f'{len(targets)} 个点位  ·  ' + ' / '.join(counts)
             if missing:
                 summary += f'  ·  缺少 {", ".join(missing)} 图层，显示网格预览'
             caption.configure(text=summary)
 
-        picker.bind('<<ComboboxSelected>>', render)
+        profile.trace_add('write', render)
         render()
 
         def close():
@@ -809,23 +960,26 @@ class DashboardApp:
         def reload_template():
             nonlocal points, groups
             try:
-                defaults, imported = read_template()
+                defaults, imported = read_template(include_extra=True)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 note.configure(text=f'模板读取失败：{exc}')
                 return
             points, groups = imported, profiles(imported)
-            picker.configure(values=sorted(groups))
-            if profile.get() not in groups:
-                profile.set(defaults.profile)
+            names = self._bp_maps(groups)
+            picker.configure(values=names)
+            if names and profile.get() not in names:
+                profile.set(names[0])
             for var, value in ((start, defaults.start), (stop, defaults.stop), (grace, defaults.graceMinutes),
                                (interval, defaults.fireIntervalSec)):
                 var.set(str(value))
             render()
-            note.configure(text=f'已校验模板并载入 {sum(map(len, groups.values()))} 个 BP 点位。')
+            note.configure(text=f'已校验模板并载入 {sum(map(len, groups.values()))} 个点位。')
 
         def save():
             try:
-                plan = replace(self.plan, enabled=enabled.get(), profile=profile.get(), start=start.get().strip(),
+                if profile.get() not in self._bp_maps(groups):
+                    raise ValueError('请选择有可用点位的地图')
+                plan = replace(self.plan, enabled=enabled.get(), profile=f'{profile.get()} · BP', start=start.get().strip(),
                                stop=stop.get().strip(), graceMinutes=int(grace.get()), fireEnabled=fire.get(),
                                fireIntervalSec=float(interval.get()))
                 save_plan(plan, points)
@@ -833,10 +987,13 @@ class DashboardApp:
                 note.configure(text=f'保存失败：{exc}')
                 return
             self.plan, self.points = plan, points
+            self.strategy = replace(self.strategy, map_name=profile.get())
+            if self._details_built:
+                self._refresh_bp_maps()
             self._previous_tick = None
             self._update_plan_hint()
             self._append_log(f'任务设置已保存：{self.plan_hint.get()}')
-            note.configure(text='设置已保存并立即生效。', fg=self.GREEN)
+            note.configure(text='已保存。定时立即生效，地图和落地操作下次启动生效。', fg=self.GREEN)
 
         self._button(actions, '重新载入模板', reload_template).grid(row=0, column=1, padx=(0, 8))
         self._button(actions, '返回控制台', close).grid(row=0, column=2, padx=(0, 8))
@@ -870,7 +1027,7 @@ class DashboardApp:
                 self._append_log('已到北京时间自动开始时刻。')
                 self.start_auto()
             else:
-                self._append_log('定时启动已跳过：任务忙、设置中或匹配未解锁。')
+                self._append_log('定时启动已跳过：任务忙或正在设置。')
         elif self._auto_running and not self.stopping:
             self.controller.stop_after_match = True
             if self.controller.damage_gate.state.active and self.plan.graceMinutes:
@@ -971,11 +1128,11 @@ class DashboardApp:
 
     def _set_buttons(self, enabled: bool):
         state = "normal" if enabled else "disabled"
-        blocked = self.controller is not None and self.controller.damage_gate.state.blocked
         self.observe_btn.configure(state=state)
         self.solo_btn.configure(state=state)
-        mode_blocked = blocked and self.run_mode_var.get() == "auto"
-        self.start_btn.configure(state="disabled" if (not enabled or mode_blocked) else "normal")
+        if hasattr(self, '_training_solo'):
+            self._training_solo.configure(state=state)
+        self.start_btn.configure(state=state)
         self.review_btn.configure(state=state)
 
     def _refresh_damage(self):
@@ -984,7 +1141,7 @@ class DashboardApp:
         state = self.controller.damage_gate.state
         self.damage_var.set(state.summary)
         if state.blocked:
-            self.damage_hint.set("已锁定 · 手动打出伤害后复核结算")
+            self.damage_hint.set("待复核 · F10 自动检查战绩")
         elif any(state.rounds):
             self.damage_hint.set("本组已达标 · ? 未识别 · … 进行中")
         else:
@@ -1004,6 +1161,8 @@ class DashboardApp:
                 from logic.bot import PUBGSmartMarkerV9
                 pyautogui.FAILSAFE = False
                 self.controller = PUBGSmartMarkerV9()
+                self.controller.yolo_overlay_sink = self._queue_yolo_overlay
+                self.controller.yolo_overlay_enabled = self.yolo_overlay_var.get()
                 self.controller.init_yolo()
             model = Path(Config.MODEL_PATH)
             self.events.put(lambda: self.model_var.set(f"YOLO 模型 · {'已加载' if model.exists() else '路径异常'}"))
@@ -1024,7 +1183,7 @@ class DashboardApp:
             return
         self._set_buttons(True)
         if self._refresh_damage():
-            self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
+            self._set_status("匹配已锁定", "按 F10 自动复核，达标后继续", self.AMBER)
             self._append_log("上组 5 局未确认伤害，自动匹配已锁定。")
             return
         self._set_status("已就绪", "按 F8 启动靶场，或选择运行模式", self.GREEN)
@@ -1039,6 +1198,45 @@ class DashboardApp:
             self.log_text.delete("1.0", "101.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+
+    def _toggle_yolo_overlay(self):
+        enabled = bool(self.yolo_overlay_var.get())
+        if self.controller is not None:
+            self.controller.yolo_overlay_enabled = enabled
+        if not enabled:
+            if self.yolo_overlay is not None:
+                self.yolo_overlay.hide()
+            self._append_log("YOLO 检测框已关闭。")
+        else:
+            self._append_log("YOLO 检测框已开启；显示全部类别及置信度 ≥0.05 的候选框（仅游戏窗口前台）。")
+
+    def _queue_yolo_overlay(self, boxes, info):
+        # YOLO 在任务线程推理；只把节流后的最新结果交给 Tk 主线程绘制。
+        now = time.monotonic()
+        if now - self._last_overlay_post < .08 or self.closing:
+            return
+        self._last_overlay_post = now
+        payload = [tuple(row) for row in boxes], dict(info)
+        self.events.put(lambda payload=payload: self._render_yolo_overlay(*payload))
+
+    def _render_yolo_overlay(self, boxes, info):
+        if (self.closing or not self.yolo_overlay_var.get() or not self.started_at or
+                self.controller is None):
+            if self.yolo_overlay is not None:
+                self.yolo_overlay.hide()
+            return
+        try:
+            if self.yolo_overlay is None:
+                self.yolo_overlay = YoloOverlay(self.root)
+            names = getattr(getattr(self.controller, 'yolo_model', None), 'names', None)
+            self.yolo_overlay.update(boxes, info, self.controller.pubg_hwnd, names=names)
+        except Exception as exc:
+            self.yolo_overlay_var.set(False)
+            self.controller.yolo_overlay_enabled = False
+            if self.yolo_overlay is not None:
+                self.yolo_overlay.destroy()
+                self.yolo_overlay = None
+            self._append_log(f"YOLO 叠加层创建失败：{exc}")
 
     def _drain_logs(self):
         try:
@@ -1085,8 +1283,8 @@ class DashboardApp:
         if self.started_at:
             seconds = max(0, int(time.time() - self.started_at))
             self.runtime_var.set(time.strftime("%H:%M:%S", time.gmtime(seconds)))
-        hwnd = ctypes.windll.user32.FindWindowW(None, "PUBG：绝地求生 ")
-        self.window_var.set("已检测到游戏" if hwnd else "未检测到游戏")
+        hwnd = find_pubg_window()
+        self.window_var.set(describe_window(hwnd, compact=True))
         if self.started_at and self.controller and not self.stopping:
             if not self.controller.running:
                 self.stop_run()
@@ -1110,8 +1308,16 @@ class DashboardApp:
             self._append_log(f"键位应用失败，已取消启动：{exc}")
             self._set_status("启动失败", "请检查按键释放状态和键位设置", self.RED)
             return
-        self.controller.observe_enabled = self.observe_var.get() and title in ("全自动挂机", "靶场测试")
-        self.controller.solo_enabled = self.solo_var.get() and title in ("全自动挂机", "靶场测试")
+        # 快捷键也要切换细节页，不能让 F8 沿用 F10 的显示上下文。
+        playable = title in ('全自动挂机', '靶场测试')
+        if playable:
+            mode = 'test' if title == '靶场测试' else 'auto'
+            if self.run_mode_var.get() != mode:
+                self.run_mode_var.set(mode)
+                self._update_selected_mode()
+        self.controller.observe_enabled = playable and self.observe_var.get()
+        self.controller.solo_enabled = playable and self.solo_var.get()
+        self.controller.yolo_overlay_enabled = bool(self.yolo_overlay_var.get())
         self.controller.observe_error = ''
         self._auto_running = title == '全自动挂机'
         self.controller.stop_after_match = False
@@ -1119,18 +1325,23 @@ class DashboardApp:
         self.controller.landing_interval = self.plan.fireIntervalSec
         strategy = self.strategy
         self.controller.strategy = strategy
-        if strategy.secondary_password:
-            self.controller.secondary_password = strategy.secondary_password
-        self._append_log(f'细节设置：{strategy.mode_label} · 人称 {strategy.perspective} · 队伍 {strategy.team_play_mode} · '
-                         f'补给{"开" if strategy.daily_supply else "关"} · 补点 {strategy.resource_fallback_mode} · '
-                         f'进圈 {strategy.circle_entry_mode}/{strategy.circle_target_mode} · 打伤害 {strategy.damage_mode}')
+        self.controller.secondary_password = strategy.secondary_password or Config.SECONDARY_PASSWORD
+        if title == "靶场测试":
+            self._append_log(
+                f'细节设置：靶场测试 · 训练岛目标 {strategy.training_area} · '
+                f'背包拾取/换弹/遇敌点射 {"开" if self.controller.solo_enabled else "关"} · 声画提示 {"开" if self.controller.observe_enabled else "关"}')
+        elif self._auto_running:
+            self._append_log(f'细节设置：{strategy.mode_label} · 人称 {strategy.perspective} · 队伍 {strategy.team_play_mode} · '
+                             f'补给{"开" if strategy.daily_supply else "关"} · 补点 {strategy.resource_fallback_mode} · '
+                             f'进圈 {strategy.circle_entry_mode}/{strategy.circle_target_mode} · 打伤害 {strategy.damage_mode}')
         if self._auto_running:
             self.controller._daily_done_this_match = False
             self.controller._prestart_done = False
             apply_profile(self.controller, self.points, self.plan.profile)
-            self._append_log(f'使用点位：{self.plan.profile}，共 {len(self.controller.target_points)} 个')
+            self._append_log(f'使用点位：{self.plan.map_name}，共 {len(self.controller.target_points)} 个')
             if self.controller.landing_click and self.controller.solo_enabled:
                 self._append_log('已开启单排自动拾枪，落地先检查背包，不执行落地左键。')
+        self.controller._monitor_focus = False
         self.controller.running = True
         self.controller.is_paused = False
         self.started_at = time.time()
@@ -1144,25 +1355,20 @@ class DashboardApp:
 
         def run_target():
             failed = False
-            import win32con
-            # 用键状态轮询代替全局键盘钩子；每秒扫几次，足够及时响应 END
             watch = threading.Event()
 
-            def watch_end():
+            def watch_focus_and_bag():
                 while not watch.is_set():
                     try:
-                        if ctypes.windll.user32.GetAsyncKeyState(win32con.VK_END) & 0x8000:
-                            self.controller.request_stop()
-                            return
-                    except Exception:
-                        return
-                    try:
+                        bot = self.controller
+                        if bot._monitor_focus and bot.pubg_hwnd and not bot.is_paused:
+                            bot._ground_input_allowed()
                         self.controller.check_landing_bag()
                     except Exception:
                         self.controller.landing_click = self.controller._landing_pending = False
                     time.sleep(0.05)
 
-            watcher = threading.Thread(target=watch_end, daemon=True)
+            watcher = threading.Thread(target=watch_focus_and_bag, daemon=True)
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                     watcher.start()
@@ -1186,17 +1392,24 @@ class DashboardApp:
         self.worker.start()
 
     def review_damage(self):
-        self._launch_worker("复核结算", self.controller.review_damage)
+        self._launch_worker("复核战绩", self.controller.review_damage)
+
+    def _auto_mode_detail(self):
+        return f"自动切换至{self.strategy.mode_label}，再匹配、跳伞和寻点"
+
+    def _training_mode_detail(self):
+        return f"自动进入训练岛 · {self.strategy.training_area}"
 
     def _update_selected_mode(self):
         if self.run_mode_var.get() == "test":
             self.home_mode_title.set("靶场测试")
-            self.home_mode_detail.set("在训练场测试识别和交互")
+            self.home_mode_detail.set(self._training_mode_detail())
         else:
             self.home_mode_title.set("全自动挂机")
-            self.home_mode_detail.set("自动启动游戏、匹配、跳伞和地面寻点")
+            self.home_mode_detail.set(self._auto_mode_detail())
+        self._sync_detail_context()
         if self.controller is not None:
-            self._set_buttons(True)
+            self._set_buttons(not self.started_at and not self.stopping)
 
     def start_selected(self):
         if self.run_mode_var.get() == "test":
@@ -1205,15 +1418,35 @@ class DashboardApp:
             self.start_auto()
 
     def start_auto(self):
-        gate_state = getattr(getattr(self.controller, "damage_gate", None), "state", None)
-        if gate_state is not None and gate_state.blocked:
-            self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
-            return
         if self.controller and not profiles(self.points).get(self.plan.profile):
-            self._append_log(f'无法启动：{self.plan.profile} 在模板中没有 BP 点位，请选择其他地图。')
-            self._set_status('缺少 BP 点位', '请到地图与定时中选择有点位的地图', self.AMBER)
+            self._append_log(f'无法启动：{self.plan.map_name} 在模板中没有可用点位，请选择其他地图。')
+            self._set_status('缺少地图点位', '请到任务计划中选择有点位的地图', self.AMBER)
             return
-        self._launch_worker("全自动挂机", self.controller.run)
+        self._launch_worker("全自动挂机", self._run_auto_session)
+
+    def _run_auto_session(self):
+        bot = self.controller
+        if not bot.running:
+            return
+
+        # 先在现有窗口复核，失败时不接管进程、不备份配置、不关闭游戏。
+        gate = getattr(bot, 'damage_gate', None)
+        if gate is not None and gate.state.blocked is True:
+            if not bot.review_damage(resume=True) or gate.state.blocked or not bot.running:
+                return
+
+        session = AutoGameSession()
+        session.begin()
+        bot.game_session = session
+        try:
+            if bot.running:
+                bot.run()
+        finally:
+            bot.game_session = None
+            try:
+                bot.request_stop()
+            finally:
+                session.finish()
 
     def _poll_hotkeys(self):
         # Tk 主线程处理按下沿：按住不重复触发，初始化和收尾期间不能启动新任务。
@@ -1232,13 +1465,11 @@ class DashboardApp:
         self._f10_down = f10
         if not auto or not self.controller or 'f10' in self.controller.keybinds.values():
             return
-        if self.started_at:
-            if not self.stopping and self._auto_running:
-                self.stop_run()
+        if self.started_at or self.stopping:
             return
         if self._keybinds_window is not None or self.auto_btn.cget('state') != 'normal':
             return
-        hwnd = user32.FindWindowW(None, "PUBG：绝地求生 ")
+        hwnd = find_pubg_window()
         if self.root.focus_displayof() is not None or (hwnd and user32.GetForegroundWindow() == hwnd):
             self.start_auto()
 
@@ -1248,26 +1479,34 @@ class DashboardApp:
         pressed, self._f8_down = down and not self._f8_down, down
         if not pressed:
             return
-        if self.started_at:
-            if not self.stopping:
-                self.stop_run()
+        if self.started_at or self.stopping:
             return
         if self.test_btn.cget('state') != 'normal' or self._keybinds_window is not None:
             return
-        hwnd = user32.FindWindowW(None, "PUBG：绝地求生 ")
-        if hwnd and (user32.GetForegroundWindow() == hwnd or self.root.focus_displayof() is not None):
+        hwnd = find_pubg_window()
+        if self.root.focus_displayof() is not None or (hwnd and user32.GetForegroundWindow() == hwnd):
             self.start_test()
         else:
-            self._append_log('F8 未启动：请先切到训练场，再按 F8。')
+            self._append_log('F8 未启动：请先切到控制台或 PUBG 窗口。')
 
     def start_test(self):
         def target():
             if not self.controller.running:
                 return
-            if not self.controller.bring_pubg_to_front():
-                raise RuntimeError("找不到 PUBG 窗口，请先启动游戏。")
-            if self.controller.running:
-                self.controller.start_auto_run(training=True)
+            bot = self.controller
+            if not bot.bring_pubg_to_front() and not bot._launch_or_wait_for_pubg(window_only=True):
+                return
+            if not bot.running or not bot.enter_training():
+                return
+            print('靶场：已进入训练岛，开始检查训练地图。')
+            if not bot.running:
+                return
+            if not bot.prepare_training_map():
+                print('靶场：地图阶段未完成，不进入地面流程。')
+                return
+            if bot.running:
+                print('靶场：首次地图检查结束，开始地面测试。')
+                bot.start_auto_run(training=True)
         self._launch_worker("靶场测试", target)
 
     def toggle_pause(self):
@@ -1275,17 +1514,23 @@ class DashboardApp:
             self.controller.toggle_pause()
             paused = self.controller.is_paused
             self.pause_btn.configure(text="继续" if paused else "暂停")
-            self._set_status("已暂停" if paused else "运行中", "HOME 可切换状态", self.AMBER if paused else self.CYAN)
+            action = "继续" if paused else "暂停"
+            self._set_status("已暂停" if paused else "运行中", f"HOME {action} · 点击停止按钮结束任务",
+                             self.AMBER if paused else self.CYAN)
 
     def stop_run(self):
         self.stopping = True
+        self._set_buttons(False)
         self.pause_btn.configure(state="disabled")
         self.stop_btn.configure(state="disabled")
         if self.controller:
             self.controller.request_stop()
-            self._set_status("正在停止", "等待当前动作安全释放", self.AMBER)
+            self._set_status("正在停止", "等待 PUBG 退出并恢复设置" if self._auto_running else "等待当前动作安全释放", self.AMBER)
 
     def _run_finished(self, failed=False):
+        if self.yolo_overlay is not None:
+            self.yolo_overlay.hide()
+        self.stopping = False
         self.started_at = 0
         self._auto_running = False
         self._stop_deadline = None
@@ -1299,7 +1544,7 @@ class DashboardApp:
             if failed:
                 self._set_status("任务失败", "请查看下方日志", self.RED)
             elif blocked:
-                self._set_status("匹配已锁定", "请复核有伤害的结算页", self.AMBER)
+                self._set_status("匹配已锁定", "按 F10 自动复核，达标后继续", self.AMBER)
             else:
                 self._set_status("已停止", "可以再次选择运行模式", self.MUTED)
             self.mode_label.configure(text="尚未选择运行模式")
@@ -1318,6 +1563,10 @@ class DashboardApp:
             self._set_status("正在退出", "正在等待当前任务结束", self.AMBER)
             self.root.after(100, self._finish_close)
             return
+        if self.yolo_overlay is not None:
+            with contextlib.suppress(Exception):
+                self.yolo_overlay.destroy()
+            self.yolo_overlay = None
         if self.controller:
             with contextlib.suppress(Exception):
                 self.controller._hotkey_stop.set()

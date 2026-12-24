@@ -2,10 +2,10 @@
 """资源点连走 + 空包/强制补点（按原版 _phase_walk_resource_points 的思路复刻）。
 
 每轮：
-  1) 按 M 开大地图，等 naozhong 模板出现；
+  1) 按补点规则检查背包或直接开图，等待地图识别成功；
   2) 读当前已执行点位集合（本局内），按 `choose_next_point` 选离玩家最近的未执行点位；
      - 回退模式 off        ：不补点（不走路）
-     - 回退模式 empty_only ：只有确认背包为空（主武器/附近物品都读不到）才继续去下一点
+     - 回退模式 empty_only ：只有确认背包为空（无主武器且附近无物品）才继续去下一点
      - 回退模式 force_next ：不检查背包，到点后继续去最近的未执行点位
   3) 在地图上右键标出该点位 → 关图 → 罗盘对准 → Shift+W 跑一段 → 停步；
   4) 记该点已执行，下一轮继续选点，直到没有未执行点位。
@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import time
 
+from core.ground import run_with_obstacles
+
 from core import humanize
 from core.circle import MAP_ROI, find_player_centroid
+from core.display import map_to_virtual, map_view
 from core.inventory import read_inventory
-from core.strategy import RESOURCE_FALLBACK_OFF, choose_next_point
+from core.strategy import RESOURCE_FALLBACK_EMPTY_ONLY, RESOURCE_FALLBACK_OFF, choose_next_point
 
 WALK_INTERVAL = 3.0
 MAP_OPEN_TIMEOUT = 4.0
@@ -40,7 +43,7 @@ class ResourceWalker:
 
     # ---- 基础封装 ----
     def _stopped(self):
-        return bool(self.bot.check_interrupt())
+        return self.bot.check_interrupt() or not self.bot._ground_input_allowed()
 
     def _wait(self, seconds):
         return self.bot._wait_while_running(seconds)
@@ -60,8 +63,9 @@ class ResourceWalker:
         return None, None
 
     def _close_map(self):
-        self._toggle_map()
-        self._wait(0.3)
+        if not self._stopped():
+            self._toggle_map()
+            self._wait(0.3)
 
     def _set_move(self, key, state):
         if getattr(self.bot, '_ground_keys', None) is not None:
@@ -96,8 +100,9 @@ class ResourceWalker:
         except Exception:
             return None
         finally:
-            self.bot.human_key_tap('tab')
-            self._wait(0.3)
+            if self.bot._ground_input_allowed():
+                self.bot.human_key_tap('tab')
+                self._wait(0.3)
 
     # ---- 主入口 ----
     def tick(self, now=None):
@@ -115,64 +120,45 @@ class ResourceWalker:
         if self._stopped():
             return False
         points = list(getattr(self.bot, 'target_points', None) or [])
-        if not points:
+        if not any(p['id'] not in self.executed for p in points):
+            return False
+        empty = mode == RESOURCE_FALLBACK_EMPTY_ONLY
+        if empty and self.inventory_empty() is not True:
+            return False
+        if self._stopped():
             return False
 
+        # 定位和标点使用同一张地图，避免两次开关地图之间坐标失效。
         img, info = self._map_open()
         if img is None or info is None:
             print('补点：未能打开大地图，等待下一轮。')
             return False
-        player = find_player_centroid(img, MAP_ROI)
-        map_x, map_y = info.get('map_offset', (0, 0))
-        self._close_map()
-        self.last_player = player
-        ref = None
-        if player is not None:
-            ref = (float(player[0]) - float(map_x), float(player[1]) - float(map_y))
-        inventory_empty = False
-        if mode == 'empty_only':
-            inventory_empty = self.inventory_empty()
-            if inventory_empty is None or not inventory_empty:
-                return False            # 读不到背包或背包有东西：不补点
-        target = choose_next_point(points, self.executed, ref, mode, inventory_empty=inventory_empty)
-        if target is None:
-            return False
-        self.last_target = target
-        img, info = self._map_open()
-        if img is None or info is None:
-            print('补点：标注目标时未能打开大地图，等待下一轮。')
-            return False
         try:
-            self._mark_target(info, target)
+            player = self.last_player = find_player_centroid(map_view(img, info), MAP_ROI)
+            if player is None or self._stopped():
+                return False
+            map_x, map_y = info['map_offset']
+            ref = (player[0] - map_x, player[1] - map_y)
+            target = choose_next_point(points, self.executed, ref, mode, inventory_empty=empty)
+            if target is None or not self._mark_target(info, target):
+                return False
         finally:
             self._close_map()
-        self._align(info)
-        self._run()
-        self.executed.add(target.get('id'))
-        print(f"补点：已到达 {target.get('name', target.get('id'))}（{len(self.executed)}/{len(points)}）")
+        if self._stopped() or not self.bot.compass_align(info) or not self._run():
+            return False
+        self.last_target = target
+        self.mark_executed(target['id'])
+        print(f"补点：已执行 {target.get('name', target['id'])}（{len(self.executed)}/{len(points)}）")
         return True
 
     def _mark_target(self, info, target):
-        map_x, map_y = info.get('map_offset', (0, 0))
-        vx, vy = target['x'] + map_x, target['y'] + map_y
-        x, y = self.bot.virtual_to_real_screen(vx, vy, info)
-        if x is None or y is None:
-            return
-        self.bot._human_click(x, y, button='right')
-        self._wait(0.4)
-
-    def _align(self, info):
-        self._wait(0.3)
-        self.bot.compass_align(info)
+        map_x, map_y = info['map_offset']
+        point = map_to_virtual(info, target['x'] + map_x, target['y'] + map_y)
+        x, y = self.bot.virtual_to_real_screen(*point, info)
+        if x is None or y is None or self._stopped():
+            return False
+        return self.bot._human_click(x, y, button='right') is not False and self._wait(0.4)
 
     def _run(self):
-        started = time.monotonic()
-        self._set_move('shift', True)
-        self._set_move('w', True)
-        try:
-            while time.monotonic() - started < self.run_seconds and not self._stopped():
-                time.sleep(0.1)
-        finally:
-            self._set_move('w', False)
-            self._set_move('shift', False)
-        self._wait(BRAKE_SECONDS)
+        return (run_with_obstacles(self.bot, self._set_move, self.run_seconds)
+                and self._wait(BRAKE_SECONDS) and not self._stopped())

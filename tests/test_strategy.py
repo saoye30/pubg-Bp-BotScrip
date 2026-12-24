@@ -110,7 +110,7 @@ class PreStartClickTests(unittest.TestCase):
     def test_normal_mode_clicks_use_original_coordinates(self):
         clicks = pre_start_clicks(StrategySettings())
         self.assertEqual(clicks, [
-            ('普通模式', (804, 106)), ('第三人称', (153, 628)),
+            ('第三人称', (153, 628)),
             ('单四模式', (364, 679)), ('地图切换', (387, 732))])
 
     def test_normal_can_pick_team_when_not_party(self):
@@ -123,11 +123,11 @@ class PreStartClickTests(unittest.TestCase):
 
     def test_competitive_clicks_first_person_and_ranked_team(self):
         clicks = pre_start_clicks(StrategySettings(normal_mode=False, competitive_mode=True, perspective='第一人称'))
-        self.assertEqual(clicks, [('竞技模式', (949, 106)), ('第一人称', (327, 680)), ('单四模式', (368, 735))])
+        self.assertEqual(clicks, [('第一人称', (327, 680)), ('单四模式', (368, 735))])
 
-    def test_arcade_clicks_only_mode(self):
+    def test_arcade_has_no_fixed_clicks(self):
         clicks = pre_start_clicks(StrategySettings(normal_mode=False, arcade_mode=True))
-        self.assertEqual(clicks, [('街机模式', (1094, 106))])
+        self.assertEqual(clicks, [])
 
 
 class SettingsTests(unittest.TestCase):
@@ -226,10 +226,15 @@ class PreStartSetupTests(unittest.TestCase):
         bot = Mock()
         bot.strategy = StrategySettings(normal_mode=True)
         bot.check_interrupt.return_value = False
+        bot.mode_vision.detect.return_value.selected = 'normal'
         setup = PreStartSetup(bot)
         info = {'screen_pos': (100, 50), 'border': (4, 30), 'real_client_size': (1920, 1080)}
+        resized = {'screen_pos': (10, 20), 'border': (0, 0), 'real_client_size': (2560, 1440)}
+        bot.capture_game_screen.return_value = (Mock(), resized)
         with patch('core.prestart.time.sleep'):
             self.assertTrue(setup.run(info))
+        _, (x, y) = pre_start_clicks(bot.strategy)[-1]
+        bot._human_click.assert_called_with(10 + int(x * 4 / 3), 20 + int(y * 4 / 3))
         self.assertEqual(bot._human_click.call_count, len(pre_start_clicks(bot.strategy)))
         bot._human_click.reset_mock()
         bot.check_interrupt.return_value = True
@@ -267,10 +272,17 @@ class LobbySideTaskTests(unittest.TestCase):
         bot._daily_runner.maybe_claim.assert_called_once_with()
         bot._prestart.run.assert_called_once()
 
+    def test_transient_resize_during_setup_defers_matchmaking(self):
+        bot = self.make_bot()
+        bot._daily_done_this_match = True
+        bot._prestart.run.return_value = None
+        self.assertFalse(bot._lobby_side_tasks(Mock(), Mock(), '12:00:00'))
+        self.assertFalse(bot._prestart_done)
+
     def test_skipped_daily_and_broken_daily_do_not_block_matchmaking(self):
         bot = self.make_bot()
         bot._daily_runner.maybe_claim.return_value = 'skipped'
-        bot._prestart.run.return_value = False
+        bot._prestart_done = True
         self.assertTrue(bot._lobby_side_tasks(None, None, '12:00:00'))
         self.assertFalse(bot._daily_done_this_match)
         bot._daily_runner.maybe_claim.side_effect = RuntimeError('ocr down')

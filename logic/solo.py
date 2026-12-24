@@ -2,10 +2,13 @@
 import time
 
 import cv2
+import win32api
 import win32con
 import win32gui
 
 from core.inventory import CALIBER, read_inventory
+
+ROOM_STAY_SECONDS = 45.0
 
 
 def cursor_visible():
@@ -36,6 +39,96 @@ def _same_item(before, after, item):
     return min(a.std(), b.std()) > 8 and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .78
 
 
+def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
+    """只点 OCR 确认的附近物品行；不拖动、不插值、不盲点空槽。"""
+    previous = None
+    for step in range(6):
+        if not wait(.55 if not step else .32) or not active() or not cursor_visible():
+            return None
+        frame, info = bot.capture_game_screen()
+        inv = read_inventory(frame)
+        if not inv or not info or not active() or not cursor_visible():
+            return None
+        item = inv.next_item() if solo else min(inv.nearby, key=lambda row: row.y, default=None)
+        if solo and previous and previous.name in CALIBER and not inv.equipped:
+            return None
+        if (not item or step == 5 or (previous and previous.name == item.name
+                                     and abs(previous.y - item.y) <= 8)):
+            return inv.equipped
+        point = bot.virtual_to_real_screen(item.x, item.y, info)
+        if None in point:
+            return None
+        if win32gui.GetCursorPos() != point:
+            if hover:
+                if not bot.human_move_cursor(*point) or not wait(.18) or not active() or not cursor_visible():
+                    return None
+            else:
+                win32api.SetCursorPos(point)
+        fresh, current = bot.capture_game_screen()
+        if info != current or not _same_item(frame, fresh, item):
+            return inv.equipped
+        with bot._input_lock:
+            if not active() or not cursor_visible() or win32gui.GetCursorPos() != point:
+                return None
+            bot.human_click(move=False, button='right')
+        previous = item
+        print(f'背包：右键拾取 {item.name}')
+    return None
+
+
+class RoomInventory:
+    """只管理本次守房主动打开且已核实的背包，不把其它菜单当背包。"""
+    def __init__(self, started_at=None):
+        self.started_at = time.monotonic() if started_at is None else started_at
+        self.owned = False
+        self.next_open = 0.
+        self.attempts = 0
+        self.checked = False
+
+    def expired(self, now):
+        return now - self.started_at >= ROOM_STAY_SECONDS
+
+    def hold(self, bot, frame, now, *, solo, check_circle):
+        def active():
+            return bot._ground_input_allowed() and not bot.check_interrupt()
+
+        if not active():
+            return True
+        if not cursor_visible():
+            self.owned = False
+            if now < self.next_open:
+                return True
+            if check_circle:
+                return False
+            if self.attempts < 2:
+                self.attempts += 1
+                bot._ground_press('tab')
+                self.owned = True
+                self.next_open = now + 1.5
+            return True
+        if self.owned and self.checked:
+            self.attempts = 0
+        if not self.owned or (self.checked and not check_circle):
+            return True
+        if now < self.next_open - 1.05:
+            return True
+        inventory = read_inventory(frame)
+        if inventory is None or not active() or not cursor_visible():
+            self.next_open = now + 1.8
+            return True
+        self.attempts = 0
+        if check_circle:
+            bot._ground_press('tab')
+            self.owned = False
+            self.attempts = 0
+            self.next_open = now + .45
+            return True
+        self.checked = True
+        print('守房：背包已确认，开始检查附近物品；守房期间保持打开。')
+        pickup_nearby(bot, active, bot._wait_while_running, solo=solo, hover=True)
+        return True
+
+
 class SoloPlay:
     def __init__(self, bot, observer):
         self.bot = bot
@@ -62,46 +155,16 @@ class SoloPlay:
             return True
 
     def _inventory(self):
-        # 每次点击后重新识别。背包已满、物品行未变化时不重复点击。
-        previous_item = None
-        for step in range(6):
-            if not self._wait(.55 if not step else .32):
-                return None
-            if not cursor_visible():
-                print('单排：未看到背包光标，请检查背包键位及界面。')
-                return None
-            frame, info = self.bot.capture_game_screen()
-            inv = read_inventory(frame)
-            if not self.active() or not cursor_visible():
-                return None
-            if not inv:
-                print('单排：未读到背包标题，请检查界面布局及 Windows 中文 OCR。')
-                return None
-            item = inv.next_item()
-            if previous_item and previous_item.name in CALIBER and not inv.equipped:
-                return None
-            if not item or step == 5 or item == previous_item:
-                return inv.equipped
-            fresh, current = self.bot.capture_game_screen()
-            if not info or info != current or not _same_item(frame, fresh, item):
-                return inv.equipped
-            x, y = self.bot.virtual_to_real_screen(item.x, item.y, current)
-            if not self.active() or not cursor_visible():
-                return None
-            self.bot.human_move_cursor(x, y)
-            with self.bot._input_lock:
-                if not self.active() or not cursor_visible():
-                    return None
-                self.bot.human_click(move=False, button='right')
-            previous_item = item
-            print(f'单排：尝试拾取 {item.name}')
-        return None
+        return pickup_nearby(self.bot, self.active, self._wait, solo=True)
 
     def loot(self):
         self.previous = self.weapon = None
         self.shots = 0
-        if not self.active() or cursor_visible() or not self._tap('tab'):
+        if not self.active() or cursor_visible():
             return
+        if not self._tap('tab'):
+            return
+        print('背包：已按背包键，检查可拾取物和主武器。')
         try:
             equipped = self._inventory()
         finally:

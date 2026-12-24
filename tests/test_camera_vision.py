@@ -51,6 +51,29 @@ class VisionTests(unittest.TestCase):
         self.frame = np.zeros((240, 400, 3), dtype=np.uint8)
         self.template = np.random.default_rng(42).integers(0, 256, (14, 12, 3), dtype=np.uint8)
 
+    def test_map_requires_both_legend_and_stat_when_clock_missing(self):
+        from core.task_plan import REFERENCE
+        directory = REFERENCE/'client_files'/'images'
+        legend, stat = [self.bot._load_img(directory/f'地图打开-{label}.png')
+                        for label in ('特殊空投补给箱', '淘汰')]
+        if not (directory/'地图打开-特殊空投补给箱.png').exists():
+            self.skipTest('optional map templates unavailable')
+        self.assertIsNotNone(legend)
+        self.assertIsNotNone(stat)
+        self.frame[10:10+stat.shape[0], 30:30+stat.shape[1]] = stat
+        self.assertFalse(self.bot.find_image(self.frame, 'naozhong')[0])
+        self.frame[80:80+legend.shape[0], 100:100+legend.shape[1]] = legend
+        self.assertTrue(self.bot.find_image(self.frame, 'naozhong')[0])
+        self.frame[:70] = 0
+        self.assertFalse(self.bot.find_image(self.frame, 'naozhong')[0])
+
+    def test_clock_match_does_not_need_optional_templates(self):
+        self.bot.naozhong_template = self.template
+        self.frame[100:114, 200:212] = self.template
+        with patch.object(self.bot, '_map_labels') as fallback:
+            self.assertTrue(self.bot.find_image(self.frame, 'naozhong')[0])
+            fallback.assert_not_called()
+
     def test_roi_and_periodic_full_frame(self):
         self.bot._next_full_f = float('inf')
         self.frame[100:114, 200:212] = self.template

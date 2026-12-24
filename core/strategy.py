@@ -23,6 +23,7 @@ from core.task_plan import BEIJING
 # ---------------------------------------------------------------------------
 # 选项表（与原版 UI 下挂列表一致）
 # ---------------------------------------------------------------------------
+TRAINING_AREAS = ('就近房屋', '城镇房区', '训练仓库', '码头', '加油站', '赛车场', '不自动标点')
 GAME_MODES = ('normal', 'competitive', 'arcade')
 GAME_MODE_LABELS = {'normal': '普通模式', 'competitive': '竞技模式', 'arcade': '街机模式'}
 
@@ -61,7 +62,6 @@ TEAM_PLAY_MODE_TO_ENGINE = {'单人模式': '单人', '单双模式': '单双', 
 
 # 原版 pre_start_click_points（1920×1080 虚拟客户区坐标）
 PRE_START_CLICK_POINTS = {
-    'mode_normal': (804, 106), 'mode_ranked': (949, 106), 'mode_arcade': (1094, 106),
     'normal_third_person': (153, 628), 'normal_first_person': (325, 628),
     'normal_solo_squad': (373, 683), 'normal_map_switch': (387, 732),
     'ranked_third_person': (154, 680), 'ranked_first_person': (327, 680),
@@ -186,19 +186,16 @@ def game_mode_value(settings):
 
 
 def pre_start_clicks(settings):
-    """生成大厅开局前要点击的坐标序列（标签, (x, y)），按原版顺序。"""
+    """顶部模式确认后才执行的模式内选项；模式标签通过图像定位。"""
     clicks = []
     if settings.arcade_mode:
-        clicks.append(('街机模式', PRE_START_CLICK_POINTS['mode_arcade']))
         return clicks
     if settings.competitive_mode:
-        clicks.append(('竞技模式', PRE_START_CLICK_POINTS['mode_ranked']))
         clicks.append(('第一人称' if settings.perspective == '第一人称' else '第三人称',
                        PRE_START_CLICK_POINTS['ranked_first_person' if settings.perspective == '第一人称'
                                             else 'ranked_third_person']))
         clicks.append(('单四模式', PRE_START_CLICK_POINTS['ranked_solo_squad']))
         return clicks
-    clicks.append(('普通模式', PRE_START_CLICK_POINTS['mode_normal']))
     if settings.perspective == '第一人称':
         clicks.append(('第一人称', PRE_START_CLICK_POINTS['normal_first_person']))
     else:
@@ -269,6 +266,7 @@ class StrategySettings:
     # 跑圈循环（原版 circle_loop_enabled 默认开）与资源点连走（默认关闭，开启后空包/强制补点才生效）
     circle_loop: bool = True
     resource_walk: bool = False
+    training_area: str = TRAINING_AREAS[0]
 
     def validate(self):
         modes = [self.arcade_mode, self.competitive_mode, self.normal_mode]
@@ -281,6 +279,8 @@ class StrategySettings:
         if not isinstance(self.daily_supply_time, str) or not re.fullmatch(
                 r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', self.daily_supply_time):
             raise ValueError('每日补给时间须为 HH:MM')
+        if self.training_area not in TRAINING_AREAS:
+            raise ValueError('训练岛目标无效')
         if self.region not in REGION_OPTIONS:
             raise ValueError('区服无效')
         if self.perspective not in PERSPECTIVE_OPTIONS:
@@ -309,11 +309,12 @@ class StrategySettings:
         return self
 
     @property
+    def mode_key(self):
+        return next((name for name in GAME_MODES if getattr(self, f'{name}_mode')), 'normal')
+
+    @property
     def mode_label(self):
-        for name in GAME_MODES:
-            if getattr(self, f'{name}_mode'):
-                return GAME_MODE_LABELS[name]
-        return GAME_MODE_LABELS['normal']
+        return GAME_MODE_LABELS[self.mode_key]
 
     @property
     def resource_fallback_mode(self):

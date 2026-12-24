@@ -81,6 +81,53 @@ class ResourceWalkerTests(unittest.TestCase):
         with patch('core.resource_walker.time.sleep'), patch('core.resource_walker.time.monotonic', return_value=50.0):
             self.assertFalse(walker.tick(50.0))
 
+        bot._human_key_hold.assert_not_called()
+
+    def test_landing_point_excluded_and_map_opened_only_once(self):
+        bot = self.make_bot()
+        walker = ResourceWalker(bot, interval=0, run_seconds=0)
+        walker.mark_executed(2)
+        self.assertTrue(walker.tick())
+        self.assertEqual(walker.executed, {2, 3})
+        self.assertEqual(bot._human_key_hold.call_count, 2)  # 一开一关
+        bot.capture_game_screen.assert_called_once()
+
+    def test_no_position_does_not_choose_a_point_near_origin(self):
+        bot = self.make_bot()
+        walker = ResourceWalker(bot, interval=0, run_seconds=0)
+        with patch('core.resource_walker.find_player_centroid', return_value=None):
+            self.assertFalse(walker.tick())
+        self.assertEqual(bot._human_key_hold.call_count, 2)
+        bot._human_click.assert_not_called()
+        self.assertFalse(walker.executed)
+
+    def test_failed_mark_or_alignment_does_not_run_or_consume_point(self):
+        for failure in ('coords', 'click', 'compass'):
+            with self.subTest(failure=failure):
+                bot = self.make_bot()
+                if failure == 'coords':
+                    bot.virtual_to_real_screen.side_effect = lambda *args: (None, None)
+                elif failure == 'click':
+                    bot._human_click.return_value = False
+                else:
+                    bot.compass_align.return_value = False
+                walker = ResourceWalker(bot, interval=0, run_seconds=0)
+                self.assertFalse(walker.tick())
+                bot._set_ground_key.assert_not_called()
+                self.assertFalse(walker.executed)
+
+    def test_interrupted_run_releases_movement_without_consuming_point(self):
+        bot = self.make_bot()
+        def interrupt(key, state):
+            if key == 'w' and state:
+                bot.check_interrupt.return_value = True
+        bot._set_ground_key.side_effect = interrupt
+        walker = ResourceWalker(bot, interval=0)
+        self.assertFalse(walker.tick())
+        bot._set_ground_key.assert_any_call('w', False)
+        bot._set_ground_key.assert_any_call('shift', False)
+        self.assertFalse(walker.executed)
+
     def test_empty_only_requires_empty_inventory(self):
         bot = self.make_bot()
         bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=True,

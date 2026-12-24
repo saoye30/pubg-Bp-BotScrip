@@ -69,6 +69,9 @@ class SoloTests(unittest.TestCase):
         self.bot.check_interrupt = Mock(return_value=False)
         self.bot.human_key_tap = Mock(return_value=(True, True))
         self.bot.human_move_cursor = Mock()
+        self.position = (0, 0)
+        self.snap = self.enterContext(patch('win32api.SetCursorPos', side_effect=lambda pt: setattr(self, 'position', pt)))
+        self.enterContext(patch('win32gui.GetCursorPos', side_effect=lambda: self.position))
         self.bot.rotate_mouse_raw = Mock()
         self.bot.observer = Mock()
         self.bot.observer.stop = threading.Event()
@@ -136,7 +139,8 @@ class SoloTests(unittest.TestCase):
         self.tick(10, self.center)
         self.stop.side_effect = lambda: setattr(self.focus, 'return_value', 99)
         self.tick(10.1, self.center)
-        self.assertFalse(self.bot.running)
+        self.assertTrue(self.bot.running)
+        self.assertTrue(self.bot.is_paused)
         self.mouse.assert_not_called()
 
     def test_pause_even_if_resumed_invalidates_old_frames(self):
@@ -169,7 +173,8 @@ class SoloTests(unittest.TestCase):
         with patch('logic.solo.read_inventory', side_effect=invs):
             self.play.loot()
         self.assertEqual(self.play.weapon, equipped)
-        self.assertEqual(self.bot.human_move_cursor.call_args_list, [call(80, 86), call(80, 106)])
+        self.bot.human_move_cursor.assert_not_called()
+        self.assertEqual(self.snap.call_args_list, [call((80, 86)), call((80, 106))])
         self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('2'), call('r')])
         self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
                          [win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP]*2)
@@ -181,9 +186,53 @@ class SoloTests(unittest.TestCase):
         drink = Inventory(None, (Item('能量饮料', 150, 200),))
         with patch('logic.solo.read_inventory', side_effect=[meds, drink, drink]):
             self.play.loot()
-        self.assertEqual(self.bot.human_move_cursor.call_count, 2)
+        self.bot.human_move_cursor.assert_not_called()
+        self.assertEqual(self.snap.call_count, 2)
         self.assertIsNone(self.play.weapon)
         self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_room_bag_stays_open_and_ignores_unowned_cursor(self):
+        from logic.solo import RoomInventory
+        bot = Mock()
+        bot.check_interrupt.return_value = False
+        room = RoomInventory()
+        with patch('logic.solo.cursor_visible', return_value=True) as visible, \
+                patch('logic.solo.read_inventory', return_value=Inventory(None, ())), \
+                patch('logic.solo.pickup_nearby') as pickup:
+            room.hold(bot, None, 0, solo=True, check_circle=False)
+            bot._ground_press.assert_not_called()
+            visible.return_value = False
+            room.hold(bot, None, 1, solo=True, check_circle=False)
+            visible.return_value = True
+            for now in (1.7, 2., 5., 9.):
+                room.hold(bot, None, now, solo=True, check_circle=False)
+            bot._ground_press.assert_called_once_with('tab')
+            pickup.assert_called_once()
+            self.assertTrue(pickup.call_args.kwargs['hover'])
+            room.hold(bot, None, 10, solo=True, check_circle=True)
+            self.assertEqual(bot._ground_press.call_count, 2)
+            visible.return_value = False
+            self.assertFalse(room.hold(bot, None, 11, solo=True, check_circle=True))
+            room.hold(bot, None, 12, solo=True, check_circle=False)
+            self.assertEqual(bot._ground_press.call_count, 3)
+
+    def test_room_stay_timer_expires_after_fixed_interval(self):
+        from logic.solo import ROOM_STAY_SECONDS, RoomInventory
+        room = RoomInventory(started_at=100.0)
+        self.assertFalse(room.expired(100.0 + ROOM_STAY_SECONDS - .01))
+        self.assertTrue(room.expired(100.0 + ROOM_STAY_SECONDS))
+
+    def test_regular_loot_reuses_same_position_without_sliding_or_blind_repeats(self):
+        from logic.solo import pickup_nearby
+        self.setup_inventory()
+        self.cursor.side_effect = None
+        self.cursor.return_value = True
+        rows = [Inventory(None, (Item(name, 150, 160),)) for name in ('急救包', '绷带', '绷带')]
+        with patch('logic.solo.read_inventory', side_effect=rows):
+            pickup_nearby(self.bot, lambda: True, lambda delay: True)
+        self.bot.human_move_cursor.assert_not_called()
+        self.snap.assert_called_once_with((80, 86))
+        self.assertEqual(self.mouse.call_count, 4)
 
     def test_changed_row_no_right_click_or_false_weapon(self):
         frame, info = self.setup_inventory()
@@ -270,3 +319,45 @@ class SoloTests(unittest.TestCase):
         self.assertEqual(down.call_args_list, [call('w'), call('shift')])
         self.assertEqual(up.call_args_list, [call('w', _pause=False), call('shift', _pause=False)])
         self.mouse.assert_not_called()
+
+    def test_training_inventory_retry_compass_run_and_confirmed_fire(self):
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._observe_frame = Mock()
+        bot.yolo_model = None
+        bot._interaction_score = Mock(return_value=0.)
+        bot.find_target_on_compass = Mock(return_value=500)
+        bot._load_img = Mock(return_value=None)
+        bot.handle_endgame = Mock(side_effect=[False] * 6 + [True])
+        bot._circle_runner, bot._resource_walker, bot._damage_runner = Mock(), Mock(), Mock()
+        frame = np.zeros((800, 1000, 3), dtype=np.uint8)
+        # 每次循环取帧前推进时钟，避免把换弹等待误算为识别延迟。
+        moments = iter([10., 11., 12.1, 15.3, 15.4, 15.5, 15.6])
+        def advance():
+            self.clock.return_value = next(moments)
+            return False
+        bot.check_interrupt.side_effect = advance
+        bot.capture_game_screen = Mock(return_value=(frame, {}))
+        observer = bot.observer
+        observer.detect.side_effect = [[], [self.center], [self.center]]
+        def inventory(play):
+            self.cursor.return_value = True
+            return ('1', 'M416') if self.clock.return_value > 12 else None
+        def tap(key):
+            self.cursor.return_value = False
+            return True, True
+        bot.human_key_tap.side_effect = tap
+        with patch('logic.bot.cursor_visible', return_value=False), \
+                patch('logic.bot.pydirectinput.keyDown', return_value=True) as down, \
+                patch('logic.bot.pydirectinput.keyUp', return_value=True) as up, \
+                patch.object(SoloPlay, 'active', return_value=True), \
+                patch.object(SoloPlay, '_inventory', autospec=True, side_effect=inventory) as inspect:
+            bot.start_auto_run(training=True)
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(bot.human_key_tap.call_args_list, [call('tab')] * 4 + [call('1'), call('r')])
+        down.assert_any_call('w')
+        up.assert_any_call('w', _pause=False)
+        self.assertEqual([c.args[0] for c in self.mouse.call_args_list],
+                         [win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP])
+        for runner in (bot._circle_runner, bot._resource_walker, bot._damage_runner):
+            runner.tick.assert_not_called()

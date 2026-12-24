@@ -19,6 +19,8 @@ import tempfile
 import cv2
 import numpy as np
 
+from core.display import screen_point
+
 BEIJING = timezone(timedelta(hours=8))
 DEFAULT_STATE_PATH = Path(__file__).resolve().parent.parent / 'daily_supply_state.json'
 
@@ -92,13 +94,7 @@ class DailySupplyRunner:
     def _click_virtual(self, info, x, y, label=''):
         if info is None:
             return False
-        win_x, win_y = info['screen_pos']
-        bor_x, bor_y = info['border']
-        real_w, real_h = info['real_client_size']
-        sx = int(win_x + bor_x + x * real_w / 1920.0)
-        sy = int(win_y + bor_y + y * real_h / 1080.0)
-        self.bot._human_click(sx, sy)
-        return True
+        return self.bot._human_click(*screen_point(info, x, y)) is not False
 
     def _wait(self, seconds):
         return self.bot._wait_while_running(seconds)

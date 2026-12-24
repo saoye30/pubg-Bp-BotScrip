@@ -43,6 +43,29 @@ class CircleRunnerTests(unittest.TestCase):
         bot.compass_align.assert_called_once()
         self.assertEqual(runner.outside, 0)
 
+    def test_shelter_waits_then_marks_safe_house_without_running_into_door(self):
+        bot = self.make_bot(map_frame())
+        bot.target_points = [dict(kind='house', x=540, y=525), dict(kind='bp', x=630, y=545),
+                             dict(kind='house', x=910, y=860)]
+        bot.strategy = StrategySettings(circle_entry_mode='三阶段反跑')
+        runner = CircleRunner(bot)
+        self.assertFalse(runner.tick(100, shelter=True))
+        self.assertFalse(runner.tick(103, shelter=True))
+        self.assertTrue(runner.tick(109, shelter=True))
+        bot.virtual_to_real_screen.assert_called_once_with(964., 525., bot.capture_game_screen.return_value[1])
+        bot._ground_press.assert_not_called()
+        bot._set_ground_key.assert_not_called()
+        bot.compass_align.assert_not_called()
+
+    def test_shelter_does_not_leave_with_ambiguous_player(self):
+        frame = map_frame()
+        cv2.circle(frame, (1270, 870), 9, (0, 230, 230), -1)
+        bot = self.make_bot(frame)
+        runner = CircleRunner(bot)
+        self.assertFalse(runner.tick(50, shelter=True))
+        self.assertFalse(runner.tick(65, shelter=True))
+        bot._human_click.assert_not_called()
+
     def test_player_inside_waits_without_actions(self):
         frame = map_frame(player=(964, 540))
         bot = self.make_bot(frame)
@@ -65,6 +88,16 @@ class CircleRunnerTests(unittest.TestCase):
         with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=1.0):
             self.assertFalse(runner.tick(1.0))
         bot.compass_align.assert_not_called()
+
+    def test_slow_map_check_still_leaves_full_cooldown(self):
+        bot = self.make_bot(map_frame())
+        runner = CircleRunner(bot)
+        with patch.object(runner, '_check_circle', return_value=False) as check, \
+                patch('core.circle_runner.time.monotonic', side_effect=[100, 111]):
+            self.assertFalse(runner.tick(100))
+            self.assertEqual(runner.next_check, 119)
+            self.assertFalse(runner.tick(118))
+            check.assert_called_once_with(bot.strategy, False)
 
     def test_interval_guard(self):
         bot = self.make_bot(map_frame())

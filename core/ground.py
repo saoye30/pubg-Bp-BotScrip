@@ -1,4 +1,6 @@
 """地面视觉：交互提示和短程避障，不读取游戏内部状态。"""
+import time
+
 import cv2
 import numpy as np
 
@@ -54,57 +56,65 @@ class DoorPrompt:
 
 
 class DoorEntry:
-    """逐帧处理门口动作，不凭一次 F 推断人物在室内或门已关闭。"""
-    def __init__(self, now, *, pushed=False, approaching=False):
+    """开门与穿门分开验证。关门提示在门两侧都会出现，不能据此断言已入室。"""
+    def __init__(self, now, *, pushed=False, approaching=False, inspecting=False):
         self.phase = 'opening' if pushed else 'confirm_open'
-        self.approaching = approaching
-        self.deadline = now + .9
-        self.confirmations = self.turns = self.attempts = 0
+        self.approaching = approaching or pushed
+        self.deadline = now + 1.2
+        self.before = None
+        self.inside_frames = int(inspecting)
+        if inspecting:
+            self.phase = 'inspect'
+        self.started = None
+        self.turns = 0
         self.next_turn = now
 
-    def update(self, prompt, now):
-        if self.phase == 'confirm_open':
-            if prompt != 'close' or now > self.deadline:
-                return 'cancel'
-            if not self.approaching:
-                # 启动时已经站在敞开的门旁，不要再往门外走。
-                self.phase = 'seek'
-                self.confirmations = 1
-        if self.phase == 'opening' and prompt == 'push':
-            return 'retry' if now >= self.deadline else 'wait'
+    @staticmethod
+    def _sides(frame):
+        gray = cv2.cvtColor(cv2.resize(frame, (240, 135), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        return gray[42:98, 24:76], gray[42:98, 160:210]
+
+    def update(self, prompt, now, frame):
+        from core.buildings import indoors
+        if self.phase == 'inspect' and now >= self.deadline:
+            return 'retry'
+        if self.phase == 'opening':
+            if now > self.deadline:
+                return 'retry'
+            if prompt != 'close':
+                return 'wait'
+        if self.phase == 'confirm_open' and (prompt != 'close' or now > self.deadline):
+            return 'cancel'
         if self.phase in ('opening', 'confirm_open'):
-            self.phase, self.deadline = 'cross', now + .85
+            if not self.approaching:
+                # 启动时可能已在敞开的门旁。不要朝外走，也不自动关门。
+                self.phase, self.deadline = 'inspect', now + .8
+            else:
+                self.phase, self.started = 'cross', now
+                self.before = self._sides(frame)
+                return 'walk'
         if self.phase == 'cross':
             if prompt == 'push':
                 return 'retry'
-            if now < self.deadline:
+            elapsed = now - self.started
+            if elapsed < .55:
                 return 'walk'
-            self.phase, self.deadline = 'seek', now + 2.6
-            self.next_turn = now + .15
-        if self.phase == 'closing':
-            if prompt == 'push':
-                return 'closed'
-            if now < self.deadline:
-                return 'wait'
-            if prompt != 'close' or self.attempts >= 2:
-                return 'loot'
-            self.phase, self.deadline = 'seek', now + .6
-        if now >= self.deadline:
-            return 'loot'
-        if prompt == 'close':
-            self.confirmations += 1
-            if self.confirmations >= 2:
-                self.attempts += 1
-                self.confirmations = 0
-                self.phase, self.deadline = 'closing', now + .85
-                return 'close'
-            return 'wait'
-        self.confirmations = 0
-        if prompt == 'push':
-            return 'closed'
-        if self.turns < 4 and now >= self.next_turn:
+            sides = self._sides(frame)
+            scores = [_match(a, b[2:-2, 2:-2]) for a, b in zip(sides, self.before)
+                      if min(a.std(), b.std()) > 5]
+            moved = bool(scores) and min(scores) < .92
+            if not moved:
+                return 'walk' if elapsed < 1.05 else 'blocked'
+            if elapsed < 1.20 and not indoors(frame):
+                return 'walk'
+            self.phase, self.deadline = 'inspect', now + 2.0
+            self.next_turn = now + .32
+        self.inside_frames = self.inside_frames + 1 if indoors(frame) else 0
+        if self.inside_frames >= 2:
+            return 'inside'
+        if not self.inside_frames and self.approaching and now >= self.next_turn and self.turns < 3:
+            self.next_turn = now + .45
             self.turns += 1
-            self.next_turn = now + .42
             return 'turn'
         return 'wait'
 
@@ -128,7 +138,7 @@ def detour_side(gray):
 
 
 class LocalRoute:
-    """在持续前进时监测左右背景，卡住先翻越，仍受阻时比较两侧走廊。"""
+    """在持续前进时监测左右背景，卡住先保持前进尝试翻越，仍受阻再后退横移。"""
     def __init__(self):
         self.reset()
 
@@ -136,13 +146,25 @@ class LocalRoute:
         self.previous = None
         self.sample_at = self.not_before = self.until = 0.
         self.still = self.attempt = 0
+        self.vaulted = False
         self.side = None
+        self.backing = False
 
     def update(self, frame, now, forward):
         if not forward:
             self.reset()
             return None
         if now < self.until:
+            return 'back' if self.backing else self.side
+        if self.backing:
+            # 不要先恢复 W；在退开的位置重新比较通路，直接横移。
+            self.backing = False
+            if self.attempt == 1:
+                gray = cv2.cvtColor(cv2.resize(frame, (240, 135), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+                self.side = detour_side(gray)
+            else:
+                self.side = 'd' if self.side == 'a' else 'a'
+            self.until = now + (.85 if self.attempt == 1 else 1.5)
             return self.side
         if self.until:
             self.until = 0.
@@ -164,22 +186,87 @@ class LocalRoute:
             self.still = 0
             if scores and max(scores) < .60:
                 self.attempt = 0
+                self.vaulted = False
             return None
         self.still += 1
         if self.still < 4:
             return None
         self.still = 0
         self.previous = None
-        self.attempt += 1
-        if self.attempt == 1:
-            self.not_before = now + 1.1
+        if not self.vaulted:
+            self.vaulted = True
+            self.not_before = now + .9
             return 'vault'
-        if self.attempt > 3:
+        self.attempt += 1
+        if self.attempt > 2:
             self.reset()
             return 'blocked'
-        if self.attempt == 2:
-            self.side = detour_side(gray)
-        else:
-            self.side = 'd' if self.side == 'a' else 'a'
-        self.until = now + (.75 if self.attempt == 2 else 1.4)
-        return self.side
+        self.backing = True
+        self.until = now + .85
+        return 'back'
+
+
+class ShelterExit:
+    """仅在确认需要转移后寻门。见到开门后的提示才迈过门槛。"""
+    def __init__(self, now):
+        self.deadline = now + 6
+        self.next_turn = now
+        self.last = None
+        self.pressed = False
+        self.walk_until = None
+
+    def update(self, prompt, now):
+        if self.walk_until is not None:
+            if prompt == 'push':
+                return 'retry'
+            return 'walk' if now < self.walk_until else 'outside'
+        if now >= self.deadline:
+            return 'retry'
+        stable = prompt is not None and self.last == prompt
+        self.last = prompt
+        if stable and prompt == 'close':
+            self.walk_until = now + 1.25
+            return 'walk'
+        if stable and prompt == 'push' and not self.pressed:
+            self.pressed = True
+            return 'open'
+        if prompt is None and not self.pressed and now >= self.next_turn:
+            self.next_turn = now + .48
+            return 'turn'
+        return 'wait'
+
+
+def run_with_obstacles(bot, move, seconds):
+    """跑圈、资源补点的定时跑段与地面导航使用同一避障顺序。"""
+    if bot.check_interrupt() or not bot._ground_input_allowed():
+        return False
+    route = LocalRoute()
+    started = time.monotonic()
+    held = {'shift', 'w'}
+    try:
+        move('shift', True)
+        move('w', True)
+        while time.monotonic() - started < seconds:
+            if bot.check_interrupt() or not bot._ground_input_allowed():
+                return False
+            frame, _ = bot.capture_game_screen()
+            if frame is None or not bot._ground_input_allowed() or bot.check_interrupt():
+                return False
+            action = route.update(frame, time.monotonic(), True)
+            if action == 'blocked':
+                return False
+            if action == 'vault':
+                bot._ground_press('space')
+            elif action in ('back', 'a', 'd', 'resume'):
+                desired = {'shift', 'w'} if action == 'resume' else {'s' if action == 'back' else action}
+                for key in held - desired:
+                    move(key, False)
+                for key in desired - held:
+                    held.add(key)
+                    move(key, True)
+                held = desired
+            time.sleep(.12)
+        return not bot.check_interrupt()
+    finally:
+        for key in held:
+            move(key, False)

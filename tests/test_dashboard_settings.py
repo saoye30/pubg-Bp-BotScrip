@@ -54,15 +54,17 @@ class DashboardSettingsTests(unittest.TestCase):
             self.assertIn('上局 BP：未确认', self.app._bp_hint.get())
             self.assertIn('2 / 8', self.app._bp_hint.get())
 
-    def test_resolution_follows_client_without_writing_settings(self):
-        with patch('main.locate_settings', return_value=None), patch('main.apply_pubg_settings') as write, \
+    def test_fixed_display_profile_is_read_only_in_settings(self):
+        with patch('main.locate_settings', return_value=None), patch('main.AutoGameSession') as session, \
                 patch.object(self.app, '_build_hotkeys_page'):
             self.app.open_settings()
-            write.assert_not_called()
+            session.assert_not_called()
         labels = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Label)]
-        self.assertTrue(any('分辨率自动跟随' in label for label in labels))
         self.assertIn('简体中文 · 色盲模式关闭 · 大厅和游戏内上限 60 FPS', labels)
+        self.assertTrue(any('1920×1080' in label and '100%' in label and '无边框' in label and '窗口化' in label
+                            for label in labels))
         buttons = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Button)]
+        self.assertNotIn('应用渲染比例', buttons)
         self.assertFalse(any('1080p' in title or '2K+' in title for title in buttons))
 
     def test_mode_selection_and_fallback_follow_last_click(self):

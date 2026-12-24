@@ -2,8 +2,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from core.pubg_settings import apply_settings, candidate_paths, read_values
+from core.pubg_settings import apply_settings, candidate_paths, display_size, read_values
 
 SAMPLE = """[/Script/Engine.GameUserSettings]
 ResolutionSizeX=1280
@@ -20,6 +22,20 @@ InGameCustomFrameRateLimit=90.000000
 
 
 class PubgSettingsTests(unittest.TestCase):
+    def test_display_detection_uses_physical_pixels_and_existing_game_monitor(self):
+        with patch('win32api.EnumDisplaySettings', return_value=SimpleNamespace(PelsWidth=3840, PelsHeight=2160)) as query, \
+                patch('core.display.find_pubg_window', return_value=123) as find, \
+                patch('win32api.MonitorFromWindow', return_value=456), \
+                patch('win32api.GetMonitorInfo', return_value={'Device': 'secondary'}):
+            self.assertEqual(display_size(), (3840, 2160))
+            find.assert_not_called()
+            self.assertIsNone(query.call_args.args[0])
+            self.assertEqual(display_size(running=True), (3840, 2160))
+            self.assertEqual(query.call_args.args[0], 'secondary')
+            query.return_value.PelsWidth = 0
+            with self.assertRaises(RuntimeError):
+                display_size()
+
     def test_locate_candidates_use_windows_config_roots(self):
         paths = candidate_paths(r'C:\Users\test\AppData\Local')
         self.assertEqual(len(paths), 3)

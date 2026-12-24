@@ -39,7 +39,8 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 from config import Config
 from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
-from core.pubg_settings import FIXED_DESCRIPTION, AutoGameSession, apply_settings as apply_pubg_settings, game_running, locate_settings, read_values as read_pubg_values
+from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession,
+                                game_running, locate_settings, read_values as read_pubg_values)
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
                             DAMAGE_MODE_OPTIONS, PERSPECTIVE_OPTIONS, TEAM_PLAY_MODE_OPTIONS,
                             TRAINING_AREAS, StrategySettings,
@@ -726,7 +727,6 @@ class DashboardApp:
             self._button(env, "开始检测", check_environment, accent=True).grid(row=2, column=0, sticky="w", padx=18, pady=14)
 
             path_var = self._pubg_path_var = tk.StringVar()
-            scale_var = tk.StringVar(value="100")
             result_var = tk.StringVar(value="F10 / F8 启动前自动备份并应用固定设置，停止后恢复。")
             def load_config():
                 try:
@@ -736,11 +736,13 @@ class DashboardApp:
                         return
                     path_var.set(str(path))
                     values = read_pubg_values(path)
-                    scale_var.set(str(round(float(values.get('ScreenScale', '100')))))
                     if path.with_suffix('.ini.afk-backup').exists():
                         result_var.set('有旧备份：要保留当前设置请选「归档旧备份」；要回到备份时的设置请选「恢复任务备份」。')
                     else:
-                        result_var.set("已读取当前配置（只读）。")
+                        width, height = values.get('ResolutionSizeX', '—'), values.get('ResolutionSizeY', '—')
+                        mode = {'0': '全屏', '1': '无边框', '2': '窗口化'}.get(values.get('FullscreenMode'), '未知模式')
+                        scale = values.get('ScreenScale', '—').removesuffix('.000000')
+                        result_var.set(f'当前文件（只读）：{width}×{height} · {mode} · 渲染比例 {scale}%')
                 except (OSError, ValueError) as exc:
                     result_var.set(f"读取失败：{exc}")
             def browse_config():
@@ -756,8 +758,9 @@ class DashboardApp:
             self._label(pubg, FIXED_DESCRIPTION, 10, self.TEXT).grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
             self._label(pubg, "F10 / F8 启动前自动备份，停止任务或退出控制台后恢复。", 9, self.MUTED).grid(
                 row=5, column=0, columnspan=3, sticky="w", padx=16, pady=8)
-            self._label(pubg, "渲染比例 %", 10, self.MUTED).grid(row=2, column=0, sticky="w", padx=16, pady=10)
-            tk.Spinbox(pubg, from_=50, to=200, increment=5, textvariable=scale_var, width=8, font=self._font(10)).grid(row=2, column=1, sticky="w", padx=8, pady=10)
+            self._label(pubg, "任务画面", 10, self.MUTED).grid(row=2, column=0, sticky="w", padx=16, pady=10)
+            self._label(pubg, DISPLAY_DESCRIPTION, 10, self.TEXT).grid(row=2, column=1, columnspan=2, sticky="w", padx=8)
+
             def restore_afk():
                 try:
                     if self.started_at:
@@ -784,24 +787,11 @@ class DashboardApp:
                 except Exception as exc:
                     messagebox.showerror('无法归档旧备份', str(exc), parent=self.root)
 
-            def apply_config():
-                try:
-                    if self.started_at:
-                        raise RuntimeError('请先停止任务。')
-                    path = locate_settings(path_var.get().strip() or None)
-                    if not path:
-                        raise FileNotFoundError("找不到有效的 PUBG 配置文件。")
-                    backup = apply_pubg_settings(path, scale=int(scale_var.get()))
-                    result_var.set(f"已应用渲染比例；原始备份：{backup}")
-                except Exception as exc:
-                    messagebox.showerror("无法应用 PUBG 配置", str(exc), parent=self.root)
             buttons = tk.Frame(pubg, bg=self.BG)
             buttons.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=12)
             self._button(buttons, "读取当前", load_config).pack(side="left", padx=4)
             self._button(buttons, "恢复任务备份", restore_afk).pack(side="left", padx=4)
             self._button(buttons, "归档旧备份", archive_afk).pack(side="left", padx=4)
-            self._button(buttons, "应用渲染比例", apply_config, accent=True).pack(side="left", padx=4)
-            self._label(buttons, "分辨率自动跟随游戏窗口，无需应用或重启", 9, self.MUTED).pack(side="left", padx=12)
             self._label(pubg, textvariable=result_var, size=9, color=self.MUTED, wraplength=760, justify="left").grid(row=4, column=0, columnspan=3, sticky="w", padx=18, pady=8)
             load_config()
             self._settings_built = True

@@ -19,6 +19,7 @@ class AutoGameSessionTests(unittest.TestCase):
         self.old = self.path.with_suffix('.ini.codex-backup')
         self.old.write_bytes(b'manual')
         self.enterContext(patch('builtins.print'))
+        self.screen = self.enterContext(patch('core.pubg_settings.display_size', return_value=(1920, 1080)))
         self.running = self.enterContext(patch('core.pubg_settings.game_running', return_value=False))
         self.proc = self.enterContext(patch('psutil.Process')).return_value
         self.proc.pid = 728
@@ -39,12 +40,63 @@ class AutoGameSessionTests(unittest.TestCase):
         for value in (b'CultureName=zh-CN', b'ColorBlindType=0', b'LobbyFrameRateLimitType=Fixed_60',
                       b'InGameFrameRateLimitType=Customizable', b'InGameCustomFrameRateLimit=60.000000',
                       b'FrameRateLimit=60.000000', b'bUseInGameSmoothedFrameRate=False',
-                      b'ResolutionSizeX=2560', b'ScreenScale=93.0'):
+                      b'ResolutionSizeX=1920', b'ResolutionSizeY=1080', b'ScreenScale=100.000000',
+                      b'LastUserConfirmedResolutionSizeX=1920', b'LastUserConfirmedResolutionSizeY=1080',
+                      b'FullscreenMode=1', b'LastConfirmedFullscreenMode=1', b'sg.ResolutionQuality=100.000000'):
             self.assertIn(value, raw.split(b'\r\n'))
-        self.assertTrue(raw.endswith(b'[Other]\r\nCultureName=keep\r\n'))
+        self.assertIn(b'[Other]\r\nCultureName=keep\r\n', raw)
         self.session.finish()
         self.session.finish()
         self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_monitor_changes_between_tasks_and_each_task_restores_the_original(self):
+        self.session.finish()
+        for size, mode in [((2560, 1440), '2'), ((3840, 2160), '2'), ((1920, 1200), '2'),
+                           ((1366, 768), '2'), ((1920, 1080), '1')]:
+            with self.subTest(size=size):
+                self.screen.return_value = size
+                session = AutoGameSession(self.path)
+                session.begin()
+                raw = self.path.read_bytes()
+                self.assertIn(f'FullscreenMode={mode}'.encode(), raw.splitlines())
+                self.assertIn(f'LastConfirmedFullscreenMode={mode}'.encode(), raw.splitlines())
+                self.assertIn(b'ResolutionSizeX=1920', raw.splitlines())
+                self.assertIn(b'ResolutionSizeY=1080', raw.splitlines())
+                self.assertEqual(fixed_config(raw, size), raw)
+                session.finish()
+                self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_display_detection_failure_does_not_publish_backup(self):
+        self.session.finish()
+        self.screen.side_effect = RuntimeError('display unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'display unavailable'):
+            AutoGameSession(self.path).begin()
+        self.assertFalse(self.session.backup.exists())
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_running_game_with_wrong_window_mode_is_not_rewritten(self):
+        borderless = self.path.read_bytes()
+        self.session.finish()
+        self.path.write_bytes(borderless)
+        self.running.return_value = True
+        self.screen.return_value = (2560, 1440)
+        with self.assertRaisesRegex(RuntimeError, '退出 PUBG'):
+            AutoGameSession(self.path).begin()
+        self.screen.assert_called_with(running=True)
+        self.assertEqual(self.path.read_bytes(), borderless)
+        self.assertFalse(self.session.backup.exists())
+
+    def test_scale_and_resolution_are_section_scoped(self):
+        raw = (b'[/Script/Engine.GameUserSettings]\nResolutionSizeY=720\n'
+               b'[ScalabilityGroups]\nsg.ResolutionQuality = 85 ; scale\nsg.ShadowQuality=2\n'
+               b'[/Script/TslGame.TslGameUserSettings]\nScreenScale=70\nFullscreenMode=0\n'
+               b'[Other]\nResolutionSizeX=800\nScreenScale=77\nsg.ResolutionQuality=65')
+        result = fixed_config(raw, (2560, 1440))
+        self.assertIn(b'ResolutionSizeY=1080\n[ScalabilityGroups]', result)
+        self.assertIn(b'sg.ResolutionQuality = 100.000000 ; scale\nsg.ShadowQuality=2', result)
+        self.assertIn(b'ScreenScale=100.000000\nFullscreenMode=2', result)
+        self.assertTrue(result.endswith(raw[raw.index(b'[Other]'):]))
+        self.assertEqual(fixed_config(result, (2560, 1440)), result)
 
     def test_running_game_rejects_changes_before_writing(self):
         prepared = self.path.read_bytes()

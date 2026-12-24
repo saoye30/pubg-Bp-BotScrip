@@ -9,6 +9,9 @@ import tempfile
 
 
 FIXED_FPS = 60
+FIXED_SIZE = (1920, 1080)
+FIXED_SCALE = '100.000000'
+DISPLAY_DESCRIPTION = '1920×1080 · 渲染比例 100% · 同分辨率无边框，其他分辨率窗口化'
 FIXED_DESCRIPTION = f'简体中文 · 色盲模式关闭 · 大厅和游戏内上限 {FIXED_FPS} FPS'
 _FIXED = {
     'CultureName': 'zh-CN',
@@ -22,40 +25,90 @@ _FIXED = {
 _GAME_SECTION = '/script/tslgame.tslgameusersettings'
 
 
-def fixed_config(original: bytes) -> bytes:
-    """Patch only the PUBG user section; preserve BOM, unrelated bytes and line endings."""
+def display_size(*, running=False) -> tuple[int, int]:
+    """Use the game's monitor when available, otherwise the primary display, in physical pixels."""
+    import win32api
+    import win32con
+    try:
+        device = None
+        if running:
+            from core.display import find_pubg_window
+            hwnd = find_pubg_window()
+            if hwnd:
+                monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+                device = win32api.GetMonitorInfo(monitor)['Device']
+        mode = win32api.EnumDisplaySettings(device, win32con.ENUM_CURRENT_SETTINGS)
+        if mode.PelsWidth <= 0 or mode.PelsHeight <= 0:
+            raise ValueError('无效的屏幕尺寸')
+        return mode.PelsWidth, mode.PelsHeight
+    except (win32api.error, KeyError, ValueError) as exc:
+        raise RuntimeError('无法检测显示器分辨率，未修改游戏配置。') from exc
+
+
+def _display_values(size):
+    width, height = map(str, FIXED_SIZE)
+    mode = '1' if size == FIXED_SIZE else '2'  # UE: WindowedFullscreen / Windowed
+    return {
+        'ResolutionSizeX': width, 'ResolutionSizeY': height,
+        'LastUserConfirmedResolutionSizeX': width, 'LastUserConfirmedResolutionSizeY': height,
+        'FullscreenMode': mode, 'LastConfirmedFullscreenMode': mode,
+        'PreferredFullscreenMode': '1',  # UE stores only the preferred fullscreen variant here.
+    }
+
+
+_HEADER = re.compile(r'^\s*\[([^\]]+)\]')
+_SETTING = re.compile(r'([ \t]*([\w.]+)[ \t]*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?')
+
+
+def _patch_section(lines, start, end, values, newline, *, add_missing=True):
+    keys = {key.casefold(): key for key in values}
+    seen = set()
+    for i in range(start + 1, end):
+        match = _SETTING.fullmatch(lines[i])
+        if not match or not (key := keys.get(match[2].casefold())):
+            continue
+        seen.add(key)
+        expected = values[key]
+        if match[3].casefold() == expected.casefold():
+            continue
+        if expected.endswith('.000000') and re.fullmatch(rf"{expected.removesuffix('.000000')}(?:\.0+)?", match[3]):
+            continue
+        lines[i] = match[1] + expected + match[4] + (match[5] or '')
+    if add_missing:
+        missing = [f'{k}={v}{newline}' for k, v in values.items() if k not in seen]
+        if missing and not lines[end - 1].endswith('\n'):
+            lines[end - 1] += newline
+        lines[end:end] = missing
+
+
+def fixed_config(original: bytes, size: tuple[int, int] = FIXED_SIZE) -> bytes:
+    """Build the temporary profile without querying the desktop or writing files."""
     text = original.decode('utf-8-sig')
     if '\x00' in text:
         raise ValueError('不支持此配置编码，未修改文件。')
     lines = text.splitlines(keepends=True)
-    headers = [(i, m[1].casefold()) for i, line in enumerate(lines)
-               if (m := re.match(r'^\s*\[([^\]]+)\]', line))]
-    starts = [i for i, name in headers if name == _GAME_SECTION]
-    if len(starts) != 1:
+    headers = [(i, m[1].casefold()) for i, line in enumerate(lines) if (m := _HEADER.match(line))]
+    sections = [name for _, name in headers]
+    if sections.count(_GAME_SECTION) != 1 or sections.count('scalabilitygroups') > 1:
         raise ValueError('PUBG 配置区段缺失或重复，未修改文件。')
-    start = starts[0]
-    end = next((i for i, _ in headers if i > start), len(lines))
     newline = '\r\n' if '\r\n' in text else '\n'
-    keys = {key.casefold(): key for key in _FIXED}
-    seen = set()
-    for i in range(start + 1, end):
-        match = re.fullmatch(r'([ \t]*([\w]+)[ \t]*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?', lines[i])
-        if not match or not (key := keys.get(match[2].casefold())):
-            continue
-        seen.add(key)
-        value = match[3]
-        expected = _FIXED[key]
-        if value.casefold() == expected.casefold():
-            continue
-        if key in ('FrameRateLimit', 'InGameCustomFrameRateLimit') and re.fullmatch(
-                rf'{FIXED_FPS}(?:\.0+)?', value):
-            continue
-        lines[i] = match[1] + expected + match[4] + (match[5] or '')
-    missing = [f'{k}={v}{newline}' for k, v in _FIXED.items() if k not in seen]
-    if missing:
-        if not lines[end - 1].endswith('\n'):
-            lines[end - 1] += newline
-        lines[end:end] = missing
+    display = _display_values(size)
+    quality = {'sg.ResolutionQuality': FIXED_SCALE}
+    # Work backwards so inserting keys never invalidates the remaining section offsets.
+    end = len(lines)
+    for start, name in reversed(headers):
+        if name == _GAME_SECTION:
+            _patch_section(lines, start, end, {**_FIXED, **display, 'ScreenScale': FIXED_SCALE}, newline)
+        elif name == 'scalabilitygroups':
+            _patch_section(lines, start, end, quality, newline)
+        elif name == '/script/engine.gameusersettings':
+            # Some profiles also store resolution keys in the base engine section.
+            _patch_section(lines, start, end, display, newline, add_missing=False)
+        end = start
+    if 'scalabilitygroups' not in sections:
+        if not lines[-1].endswith('\n'):
+            lines[-1] += newline
+        lines.extend([f'[ScalabilityGroups]{newline}', f'sg.ResolutionQuality={FIXED_SCALE}{newline}'])
     encoding = 'utf-8-sig' if original.startswith(b'\xef\xbb\xbf') else 'utf-8'
     return ''.join(lines).encode(encoding)
 
@@ -100,7 +153,7 @@ def game_running() -> bool:
 
 def read_values(path: str | Path) -> dict[str, str]:
     text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
-    wanted = (*_FIXED, 'ScreenScale', 'ResolutionSizeX', 'ResolutionSizeY', 'FullscreenMode')
+    wanted = (*_FIXED, 'ScreenScale', 'sg.ResolutionQuality', *_display_values(FIXED_SIZE))
     values = {}
     for key in wanted:
         found = re.findall(rf'(?m)^\s*{re.escape(key)}\s*=\s*([^\r\n;]+)', text)
@@ -143,12 +196,7 @@ def apply_settings(path: str | Path, *, fps: int | None = None, scale: int | Non
     if scale is not None:
         text = _replace_key(text, 'ScreenScale', f'{scale}.000000')
     if preset is not None:
-        mode = '1' if preset == '1080p_borderless' else '2'
-        for key, value in (('ResolutionSizeX', '1920'), ('ResolutionSizeY', '1080'),
-                           ('LastUserConfirmedResolutionSizeX', '1920'),
-                           ('LastUserConfirmedResolutionSizeY', '1080'),
-                           ('FullscreenMode', mode), ('LastConfirmedFullscreenMode', '2'),
-                           ('PreferredFullscreenMode', '1')):
+        for key, value in _display_values(FIXED_SIZE if preset == '1080p_borderless' else None).items():
             text = _replace_key(text, key, value)
     # Explicit opt-in only. Keep one timestamp-free backup beside the config before replacing it.
     backup = target.with_suffix(target.suffix + '.codex-backup')
@@ -188,10 +236,13 @@ class AutoGameSession:
         if backup.exists() or backup.is_symlink():
             raise RuntimeError(f'存在未恢复的任务备份，请完全退出 PUBG 后在设置中恢复或归档：{backup}')
         original = path.read_bytes()
-        prepared = fixed_config(original)
+        self.already_running = game_running()
+        size = display_size(running=self.already_running)
+        prepared = fixed_config(original, size)
+        mode = '无边框' if size == FIXED_SIZE else '窗口化'
+        print(f'显示器 {size[0]}×{size[1]}，任务画面：1920×1080 · {mode} · 渲染比例 100%。')
         if not read_values(path) or path.read_bytes() != original:
             raise RuntimeError('配置不可识别或正在变化，未启动任务。')
-        self.already_running = game_running()
         if self.already_running and prepared != original:
             raise RuntimeError('请先完全退出 PUBG 再启动任务，运行中的游戏无法加载固定配置。')
         # If the game was already configured, there is no temporary change to undo.

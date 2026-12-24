@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """打伤害模块回归：模型输出解析、NMS、选靶与瞄准几何，不启动游戏。"""
+import threading
+from unittest.mock import Mock, patch
 import unittest
 from pathlib import Path
 
 import numpy as np
 
 from core.damage_mode import (BODY_AIM_OFFSET, CLASS_BODY, CLASS_HEAD, CONF_THRESHOLD, Detection,
+                              DamageRunner,
                               OnnxHeadBodyDetector, aim_point, dedupe, parse_yolo_output, select_target)
 
 MODEL = Path(__file__).resolve().parent.parent / 'models' / 'v26.onnx'
@@ -82,6 +85,55 @@ class SelectTests(unittest.TestCase):
 
 
 @unittest.skipUnless(MODEL.is_file(), 'v26.onnx not bundled')
+class DamageRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = Mock(is_paused=False, _pause_generation=0, _input_lock=threading.RLock())
+        self.bot.strategy.damage_mode = '是'
+        self.bot.check_interrupt.return_value = False
+        self.bot._ground_input_allowed.return_value = True
+        self.detector = Mock()
+        self.detector.detect.return_value = [det(CLASS_HEAD, 40, 40, 60, 60)]
+        self.runner = DamageRunner(self.bot, self.detector)
+        self.frame = np.zeros((100, 100, 3), np.uint8)
+        self.clock = self.enterContext(patch('core.damage_mode.time.monotonic', return_value=10.1))
+        self.cursor = self.enterContext(patch('logic.solo.cursor_visible', return_value=False))
+
+    def test_inference_cannot_reuse_frame_after_pause_and_resume(self):
+        def detect(frame):
+            self.bot._pause_generation += 1
+            return [det(CLASS_HEAD, 40, 40, 60, 60)]
+        self.detector.detect.side_effect = detect
+        self.assertFalse(self.runner.tick(10., self.frame))
+        self.assertTrue(self.runner.discard_frame)
+        self.bot.human_click.assert_not_called()
+
+    def test_expired_frame_leaves_cooldown_for_navigation(self):
+        self.clock.return_value = 11.
+        self.assertFalse(self.runner.tick(10., self.frame))
+        self.assertTrue(self.runner.discard_frame)
+        self.assertFalse(self.runner.tick(11.1, self.frame))
+        self.assertFalse(self.runner.discard_frame)
+        self.detector.detect.assert_called_once()
+        self.bot.human_click.assert_not_called()
+
+    def test_cursor_opened_during_detection_cancels_action(self):
+        self.cursor.side_effect = [False, True]
+        self.assertFalse(self.runner.tick(10., self.frame))
+        self.bot.human_click.assert_not_called()
+        self.bot.rotate_mouse_raw.assert_not_called()
+
+    def test_current_frame_can_act_but_cancelled_click_does_not_count(self):
+        self.assertTrue(self.runner.tick(10., self.frame))
+        self.bot.human_click.assert_called_once_with(move=False)
+        self.clock.return_value = 11.
+        self.bot.human_click.return_value = False
+        self.assertFalse(self.runner.tick(11., self.frame))
+        self.assertEqual(self.runner.shots, 1)
+        self.runner.reset()
+        self.assertEqual(self.runner.shots, 0)
+        self.assertIsNone(self.runner.target)
+
+
 class ModelSmokeTests(unittest.TestCase):
     def test_detector_runs_on_blank_frame_without_crash(self):
         detector = OnnxHeadBodyDetector(MODEL)

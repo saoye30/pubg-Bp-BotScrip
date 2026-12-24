@@ -69,27 +69,6 @@ class LobbyModeTests(unittest.TestCase):
                         if selected != target:
                             self.assertEqual(tabs.switch_to(target), (target, (self.centers[target], 105)))
 
-    def test_review_discards_pre_navigation_frame_before_match(self):
-        bot = self.bot
-        bot.find_image.return_value = True, .97, (220, 963)
-        bot._allow_match.side_effect = [None, True]
-        bot._lobby_side_tasks.return_value = False
-        stale, fresh = self.lobby('normal'), self.lobby('normal')
-        self.run_frames([stale, fresh], 2)
-        bot._lobby_side_tasks.assert_called_once()
-        self.assertIs(bot._lobby_side_tasks.call_args.args[0], fresh)
-        self.assertEqual(bot._allow_match.call_count, 2)
-
-    def test_start_after_standalone_review_returns_from_history(self):
-        frame = np.zeros((1080, 1920, 3), np.uint8)
-        self.bot.history_vision = Mock()
-        self.bot.history_vision.detect.return_value = {'history': (860, 92)}
-        self.bot._return_from_history = Mock(return_value=True)
-        self.run_frames([frame], 1)
-        self.bot._return_from_history.assert_called_once_with()
-        self.bot._lobby_side_tasks.assert_not_called()
-        self.bot.human_click.assert_not_called()
-
     def test_training_to_normal_click_once_then_wait_for_start(self):
         self.run_frames([self.lobby('training'), self.lobby('training', 'normal'), self.lobby('normal')], 2)
         self.bot.human_click.assert_called_once_with(move=False)
@@ -106,16 +85,6 @@ class LobbyModeTests(unittest.TestCase):
         self.run_frames([self.training_card(), self.training_card('normal')], 2)
         self.bot.human_click.assert_not_called()
         self.bot._human_click.assert_not_called()
-
-    def test_training_card_opens_career_even_if_play_label_is_not_visible(self):
-        frame = self.training_card()
-        frame[7:31, 750:794] = self.bot._load_img('career_tab.png')
-        self.bot._review_active = Mock(return_value=True)
-        with patch('core.screen_ocr.read_words', return_value=([], [])), patch('core.history.read_words', return_value=([], [])):
-            self.assertEqual(self.bot._review_tab(frame, self.info), ('career', (772, 19)))
-            self.assertIsNone(self.bot._review_tab(frame, self.info, back=True))
-            frame[946:982, 220:290] = 0
-            self.assertIsNone(self.bot._review_tab(frame, self.info))
 
     def test_queue_on_hover_cancels_mode_change(self):
         with patch('core.screen_ocr.read_words', side_effect=[([], []), ([('取消匹配', 120, 80, 160, 25)], [])]):

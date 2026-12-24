@@ -132,8 +132,7 @@ class DashboardApp:
         self._last_overlay_post = 0.0
         self.cue_var = tk.StringVar(value='')
         self._last_cue_log = 0.0
-        self.damage_var = tk.StringVar(value="—  /  —  /  —  /  —  /  —")
-        self.damage_hint = tk.StringVar(value="每 5 局至少 1 局有伤害 · ? 未识别")
+        self.damage_var = tk.StringVar(value="BP —    ·    伤害 —")
         # 任务计划是已保存地图的唯一来源；两个页面共用一份待保存的选择。
         self._bp_map = tk.StringVar(value=self.plan.map_name)
         self.strategy = replace(load_strategy(), map_name=self._bp_map.get())
@@ -321,12 +320,10 @@ class DashboardApp:
 
         tip = self._frame(right, self.PANEL_2)
         tip.grid(row=5, column=0, sticky="ew", pady=(10, 0))
-        self._label(tip, "本组伤害 · 按对局顺序", 10, self.TEXT, "bold").pack(anchor="w", padx=14, pady=(10, 3))
-        self._label(tip, textvariable=self.damage_var, size=10, color=self.CYAN, weight="bold").pack(anchor="w", padx=14)
-        self._label(tip, textvariable=self.damage_hint, size=9, color=self.MUTED).pack(anchor="w", padx=14, pady=3)
-        self.review_btn = self._button(tip, "自动复核战绩", self.review_damage)
-        self.review_btn.configure(pady=5)
-        self.review_btn.pack(fill="x", padx=14, pady=(2, 8))
+        self._label(tip, "挂机累计", 10, self.TEXT, "bold").pack(anchor="w", padx=14, pady=(10, 3))
+        self._label(tip, textvariable=self.damage_var, size=10, color=self.CYAN, weight="bold",
+                    justify="left", wraplength=220).pack(anchor="w", padx=14)
+        self._label(tip, self.BP_TIP, 9, self.MUTED, justify="left").pack(anchor="w", padx=14, pady=(5, 9))
 
         self._set_buttons(False)
         self._details_built = self._stats_built = self._settings_built = False
@@ -638,12 +635,12 @@ class DashboardApp:
     def open_stats(self):
         if not self._stats_built:
             page = self.stats_page
-            for col in range(3):
+            for col in range(4):
                 page.columnconfigure(col, weight=1, uniform="stats")
-            self._label(page, "数据总览", 18, self.TEXT, "bold").grid(row=0, column=0, columnspan=3, sticky="w", padx=22, pady=(18, 3))
-            self._label(page, "运行时间为本次任务时长。对局和 BP 在返回大厅后累计，重启后保留。", 9, self.MUTED).grid(row=1, column=0, columnspan=3, sticky="w", padx=22, pady=(0, 14))
+            self._label(page, "数据总览", 18, self.TEXT, "bold").grid(row=0, column=0, columnspan=4, sticky="w", padx=22, pady=(18, 3))
+            self._label(page, "运行时间为本次任务时长。挂机对局、BP 和伤害在返回大厅后累计，重启后保留。", 9, self.MUTED).grid(row=1, column=0, columnspan=4, sticky="w", padx=22, pady=(0, 14))
             self._stats_values = []
-            for i, (title, color) in enumerate((("运行时间", self.BLUE), ("累计对局", self.CYAN), ("累计 BP", self.AMBER))):
+            for i, (title, color) in enumerate((("运行时间", self.BLUE), ("累计对局", self.CYAN), ("累计 BP", self.AMBER), ("累计伤害", self.GREEN))):
                 card = self._frame(page, self.PANEL)
                 card.grid(row=2, column=i, sticky="nsew", padx=8, pady=7, ipady=12)
                 self._label(card, title, 10, self.MUTED, "bold").pack(pady=(9, 5))
@@ -651,7 +648,10 @@ class DashboardApp:
                 self._label(card, textvariable=value, size=20, color=color, weight="bold").pack(pady=(0, 9))
                 self._stats_values.append(value)
             self._bp_hint = tk.StringVar()
-            self._label(page, textvariable=self._bp_hint, size=9, color=self.MUTED).grid(row=3, column=0, columnspan=3, sticky="w", padx=22, pady=10)
+            self._label(page, textvariable=self._bp_hint, size=9, color=self.MUTED).grid(row=3, column=0, columnspan=4, sticky="w", padx=22, pady=10)
+            self._damage_hint = tk.StringVar()
+            self._label(page, textvariable=self._damage_hint, size=9, color=self.MUTED).grid(row=4, column=0, columnspan=4, sticky="w", padx=22)
+            self._label(page, self.BP_TIP, 10, self.AMBER, justify="left").grid(row=5, column=0, columnspan=4, sticky="w", padx=22, pady=20)
             self._stats_built = True
         self.main_tabs.select(self.stats_page)
         if not getattr(self, "_stats_timer_started", False):
@@ -666,11 +666,15 @@ class DashboardApp:
         self._stats_values[0].set(self.runtime_var.get())
         self._stats_values[1].set(str(state.total_matches) if state else '—')
         self._stats_values[2].set(f'{state.total_bp:,}' if state and state.bp_matches else '—')
+        self._stats_values[3].set(f'{state.total_damage:,}' if state and state.damage_matches else '—')
         if not state or not state.total_matches:
+            self._damage_hint.set('未确认的伤害不计入累计值')
             self._bp_hint.set('等待首局结算 · 仅累计连续两帧确认的 BP 收益')
         else:
             last = '未确认' if state.last_bp is None else f'+{state.last_bp:,}'
             self._bp_hint.set(f'上局 BP：{last}   ·   已确认 {state.bp_matches} / {state.total_matches} 局   ·   未确认的收益不计入累计值')
+            damage = '未确认' if state.last_damage is None else f'{state.last_damage:,}'
+            self._damage_hint.set(f'上局伤害：{damage}   ·   已确认 {state.damage_matches} / {state.total_matches} 局   ·   未确认的伤害不计入累计值')
         self.root.after(1000, self._refresh_stats_page)
 
     def open_settings(self):
@@ -1111,20 +1115,18 @@ class DashboardApp:
         if hasattr(self, '_training_solo'):
             self._training_solo.configure(state=state)
         self.start_btn.configure(state=state)
-        self.review_btn.configure(state=state)
+
+    BP_TIP = ("获取 BP 的经验提示（以结算为准）\n"
+              "10:00–17:00：每局需拾取物品。\n"
+              "夜间：每 5 局至少 1 局需造成伤害。")
 
     def _refresh_damage(self):
         if self.controller is None:
-            return False
+            return
         state = self.controller.damage_gate.state
-        self.damage_var.set(state.summary)
-        if state.blocked:
-            self.damage_hint.set("待复核 · F10 自动检查战绩")
-        elif any(state.rounds):
-            self.damage_hint.set("本组已达标 · ? 未识别 · … 进行中")
-        else:
-            self.damage_hint.set("每 5 局至少 1 局有伤害 · ? 未识别")
-        return state.blocked
+        bp = f'{state.total_bp:,}' if state.bp_matches else '—'
+        damage = f'{state.total_damage:,}' if state.damage_matches else '—'
+        self.damage_var.set(f'BP {bp}    ·    伤害 {damage}')
 
     def _start_initialize(self):
         self._append_log("正在初始化视觉控制器…")
@@ -1160,10 +1162,7 @@ class DashboardApp:
         if self.closing:
             return
         self._set_buttons(True)
-        if self._refresh_damage():
-            self._set_status("匹配已锁定", "按 F10 自动复核，达标后继续", self.AMBER)
-            self._append_log("上组 5 局未确认伤害，自动匹配已锁定。")
-            return
+        self._refresh_damage()
         self._set_status("已就绪", "按 F8 启动靶场，或选择运行模式", self.GREEN)
         self._append_log("控制器已就绪，可以开始运行。")
 
@@ -1371,9 +1370,6 @@ class DashboardApp:
         self.worker = threading.Thread(target=run_target, daemon=False)
         self.worker.start()
 
-    def review_damage(self):
-        self._launch_worker("复核战绩", self.controller.review_damage)
-
     def _auto_mode_detail(self):
         return f"自动切换至{self.strategy.mode_label}，再匹配、跳伞和寻点"
 
@@ -1408,12 +1404,6 @@ class DashboardApp:
         bot = self.controller
         if not bot.running:
             return
-
-        # 先在现有窗口复核，失败时不接管进程、不备份配置、不关闭游戏。
-        gate = getattr(bot, 'damage_gate', None)
-        if gate is not None and gate.state.blocked is True:
-            if not bot.review_damage(resume=True) or gate.state.blocked or not bot.running:
-                return
 
         self._run_game_session(bot.run)
 
@@ -1529,11 +1519,9 @@ class DashboardApp:
         self.control_actions.grid_remove()
         self._set_buttons(bool(self.controller))
         if not self.closing:
-            blocked = self._refresh_damage()
+            self._refresh_damage()
             if failed:
                 self._set_status("任务失败", "请查看下方日志", self.RED)
-            elif blocked:
-                self._set_status("匹配已锁定", "按 F10 自动复核，达标后继续", self.AMBER)
             else:
                 self._set_status("已停止", "可以再次选择运行模式", self.MUTED)
             self.mode_label.configure(text="尚未选择运行模式")
@@ -1563,8 +1551,30 @@ class DashboardApp:
         self.root.destroy()
 
 
+def create_root():
+    """Retry only transient Tcl/Tk script loading failures, before creating app state."""
+    try:
+        return tk.Tk()
+    except tk.TclError as exc:
+        reason = str(exc).casefold()
+        if not any(marker in reason for marker in ("can't find a usable init.tcl", "can't find a usable tk.tcl",
+                                                   "couldn't read file")) or '.tcl' not in reason:
+            raise
+    # Release any partially initialized interpreter before one fresh attempt.
+    import gc
+    gc.collect()
+    time.sleep(0.1)
+    return tk.Tk()
+
+
 def main():
-    root = tk.Tk()
+    try:
+        root = create_root()
+    except tk.TclError as exc:
+        # A Tk messagebox would try to create the same unavailable interpreter again.
+        ctypes.windll.user32.MessageBoxW(None, f"无法初始化 Tcl/Tk，请检查 Python 的 Tcl/Tk 安装。\n{exc}",
+                                        "控制台启动失败", 0x10)
+        raise
     try:
         DashboardApp(root)
         root.mainloop()

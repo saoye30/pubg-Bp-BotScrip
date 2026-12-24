@@ -48,9 +48,7 @@ from core.display import map_view, screen_point
 from core.buildings import facade, indoors
 from core.ground import DoorEntry, DoorPrompt, LocalRoute, ShelterExit
 from core.landing_map import HouseRoute, LandingMap
-from core.damage import (DamageGate, HistoryPageMissing, HistoryScrollRequired,
-                         read_match_history, read_settlement)
-from core.history import HistoryVision
+from core.damage import DamageGate, read_settlement
 from core.observer import Observer
 from core.daily_supply import DailySupplyGate, DailySupplyRunner
 from core.circle_runner import CircleRunner
@@ -526,190 +524,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         if not self._ground_input_allowed():
             return unknown
         return tuple(a if a == b else None for a, b in zip(first, second))
-
-    @cached_property
-    def history_vision(self):
-        return HistoryVision(self._load_img)
-
-    def _review_active(self):
-        return (self.running and not self.is_paused and not getattr(self, 'stop_after_match', False)
-                and self._game_in_foreground())
-
-    def _review_lobby_tabs(self, frame, info):
-        tabs = self.mode_vision.detect(frame, info)
-        if (tabs and not tabs.selected and 'training' in tabs.points and len(tabs.points) >= 2
-                and max(y for _, y in tabs.points.values()) - min(y for _, y in tabs.points.values()) <= 6
-                and self.training_vision.training_card(frame, info)):
-            # 训练卡片是独立证据；缩放或悬停时下划线可能消失，不能点紫色开始。
-            return LobbyTabs('training', tabs.points)
-        return tabs
-
-    def _review_lobby_idle(self, frame, info, *, require_tabs=False):
-        state = self._lobby_button(frame)[0]
-        if state == 'waiting':
-            return False
-        if state in ('start', 'ready') and not require_tabs:
-            return True
-        tabs = self._review_lobby_tabs(frame, info)
-        if not tabs or not tabs.selected:
-            return False
-        return state in ('start', 'ready') or (tabs.selected == 'training'
-                and bool(self.training_vision.training_card(frame, info)))
-
-    def _review_tab(self, frame, info, *, back=False):
-        if not self._review_active():
-            return None
-        points = self.history_vision.detect(frame, info)
-        if 'history' in points:
-            key = 'play' if back else 'history'
-            if key not in points:
-                return None
-        elif not back and 'career' in points:
-            if not self._review_lobby_idle(frame, info, require_tabs='play' not in points):
-                return None
-            key = 'career'
-        else:
-            return None
-        return key, points[key]
-
-    def _scroll_history(self, info, anchor):
-        """鼠标移入列表后重新验证表头与滚动状态，不向未知页面滚动。"""
-        point = screen_point(info, *anchor)
-        if not self._review_active():
-            return False
-        win32api.SetCursorPos(point)
-        if not self._wait_while_running(.12) or not self._review_active():
-            return False
-        frame, current = self.capture_game_screen()
-        if frame is None or info != current:
-            return False
-        try:
-            read_match_history(frame)
-        except HistoryScrollRequired as exc:
-            if math.dist(anchor, exc.point) > 8:
-                return False
-            with self._input_lock:
-                if not self._review_active() or math.dist(point, win32gui.GetCursorPos()) > 5:
-                    return False
-                win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, 120 * 16, 0)
-        except ValueError:
-            return False
-        return True
-
-    def _read_recent_matches(self):
-        clicks = {}
-        scrolls = 0
-        sample = None
-        reason = '未确认大厅或比赛记录'
-        for attempt in range(16):
-            if attempt and not self._wait_while_running(.4):
-                return None
-            if not self._review_active():
-                return None
-            frame, info = self.capture_game_screen()
-            if frame is None or not info:
-                reason = '无法截取 PUBG 客户区'
-                continue
-            if self.close_activity_popup(frame, info):
-                sample = None
-                continue
-            try:
-                readings = read_match_history(frame)
-            except HistoryPageMissing as exc:
-                reason = str(exc)
-                sample = None
-                action = self._review_tab(frame, info)
-                if not action or ('history' in clicks and action[0] != 'history'):
-                    continue
-                # 点击不是切页回执。相同页面连续保留至少三轮才允许复核后补点。
-                count, last = clicks.get(action[0], (0, -3))
-                if count >= 3 or attempt - last < 3:
-                    continue
-                if self._click_verified_action(action, info, self._review_tab, direct=True):
-                    clicks[action[0]] = count + 1, attempt
-                    print(f'自动复核：进入「{HistoryVision.labels[action[0]]}」。')
-                continue
-            except HistoryScrollRequired as exc:
-                reason = str(exc)
-                sample = None
-                if scrolls >= 3:
-                    break
-                scrolls += 1
-                print('自动复核：正在将比赛记录滚回顶部。')
-                self._scroll_history(info, exc.point)
-                continue
-            except ValueError as exc:
-                reason = str(exc)
-                sample = None
-                continue
-            if not self._review_active():
-                return None
-            if sample is None:
-                sample = info, readings
-                continue
-            if sample != (info, readings):
-                reason = '两次读取的窗口或伤害不一致'
-                break
-            return readings
-        print(f'自动复核未通过：{reason}，未修改记录。')
-        return None
-
-    def _return_from_history(self):
-        # 只允许点击战绩页顶栏「开始游戏」，匹配按钮由正常大厅循环重新确认。
-        def resolve(frame, info):
-            return self._review_tab(frame, info, back=True)
-
-        clicks, last_click = 0, -4
-        for attempt in range(12):
-            if not self._wait_while_running(.35) or not self._review_active():
-                return False
-            frame, info = self.capture_game_screen()
-            if frame is None or not info:
-                continue
-            tabs = self._review_lobby_tabs(frame, info)
-            if tabs and tabs.selected and self._review_lobby_idle(frame, info):
-                return self._review_active()
-            if clicks < 3 and attempt - last_click >= 4:
-                action = resolve(frame, info)
-                if action and self._click_verified_action(action, info, resolve, direct=True):
-                    clicks += 1
-                    last_click = attempt
-        print('自动复核：未确认返回空闲大厅，不发起匹配。')
-        return False
-
-    def review_damage(self, *, resume=False):
-        """单独复核停在战绩页；挂机复核通过后先回大厅，再交还匹配循环。"""
-        hwnd = self.find_pubg_window()
-        if not hwnd:
-            print('自动复核：未找到正在运行的 PUBG 窗口，未开始匹配。')
-            return False
-        if getattr(self, '_tracking_damage', False) and hwnd != self.pubg_hwnd:
-            return False
-        self.pubg_hwnd = hwnd
-        if win32gui.GetForegroundWindow() != hwnd and not self.bring_pubg_to_front():
-            print('自动复核：无法将 PUBG 切到前台。')
-            return False
-        if self.pubg_hwnd != hwnd or not self._review_active():
-            return False
-        print('自动复核：正在定位「战绩 → 比赛记录」。')
-        readings = self._read_recent_matches()
-        if readings is None or not self._review_active():
-            return False
-        summary = ' / '.join('?' if n is None else str(n) for n in readings)
-        print(f'比赛记录 · 最近 5 场伤害（新 → 旧）：{summary}')
-        positive = max((n for n in readings if n is not None), default=0)
-        if not positive:
-            print('部分伤害未识别，未确认正伤害。' if None in readings else '最近 5 场伤害均为 0。')
-            return False
-        if resume and not self._return_from_history():
-            return False
-        if not self._review_active():
-            return False
-        if self.damage_gate.review(positive):
-            print('战绩复核通过，已解除匹配限制。')
-        else:
-            print('当前未锁定，不修改本组记录。')
-        return not self.damage_gate.state.blocked
 
     def _scan_endgame(self, bottom_half):
         # 工作线程只读画面、返回候选名称，绝不发送输入。
@@ -1700,6 +1514,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 resource_walker.reset()
                 resource_walker.mark_executed(getattr(self, 'current_target_id', None))
             damage_runner = None if training else getattr(self, '_damage_runner', None)
+            use_damage_mode = damage_runner is not None and damage_runner.enabled()
+            if use_damage_mode:
+                damage_runner.reset()
             # 单排会立即开背包检查武器，不能在此之前插入无条件左键。
             self._landing_pending = not (training or single) and getattr(self, 'landing_click', False)
             self._landing_map_open = self._landing_map_down = False
@@ -1834,6 +1651,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         and (navigating_ground or bot_state == 'AFK') and not cursor_visible()):
                     try:
                         if circle_runner.tick(captured_at, shelter=bot_state == 'AFK'):
+                            if resource_walker is not None:
+                                resource_walker.next_check = max(resource_walker.next_check, circle_runner.next_check)
                             houses = None  # 导航权已交给新的标点
                             stop_all()
                             if bot_state == 'AFK':
@@ -1844,11 +1663,21 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             continue
                     except Exception as exc:
                         print(f'跑圈流程异常，已跳过本轮：{exc}')
-                        circle_runner.next_check = captured_at + circle_runner.interval
+                        stop_all()
+                        continue
+                    if circle_runner.screen_changed:
+                        # 即使没有标点，开关地图后本轮地面帧也已失效。
+                        stop_all()
+                        if solo:
+                            solo.previous = None
+                        continue
 
                 # 补点：地面阶段按间隔走下一个未执行的资源点（空包/强制补点）。
                 following_house = houses is not None and (houses.active or houses.remaining > 0)
-                if not following_house and navigating_ground and resource_walker is not None and not cursor_visible():
+                # 第一次圈外读数到复查期间，补点不能覆盖进圈方向。
+                outside = circle_runner is not None and circle_runner.outside > 0
+                if (not following_house and not outside and navigating_ground
+                        and resource_walker is not None and not cursor_visible()):
                     try:
                         if resource_walker.tick(captured_at):
                             houses = None  # 导航权已交给新的标点
@@ -1859,12 +1688,24 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             continue
                     except Exception as exc:
                         print(f'补点流程异常，已跳过本轮：{exc}')
-                        resource_walker.next_check = captured_at + resource_walker.interval
+                        stop_all()
+                        continue
+                    if resource_walker.screen_changed:
+                        stop_all()
+                        if solo:
+                            solo.previous = None
+                        continue
 
                 # 打伤害：开启后在安全空档按间隔扫描目标并点射。
-                if navigating_ground and damage_runner is not None and not cursor_visible():
+                # 单排先确认武器并等换弹结束；两种战斗流程不能交替点射。
+                armed = not single or (solo and solo.weapon and captured_at >= solo.next_fire)
+                if navigating_ground and use_damage_mode and armed and not cursor_visible():
                     try:
-                        if damage_runner.tick(captured_at, game_img):
+                        acted = damage_runner.tick(captured_at, game_img)
+                        if damage_runner.discard_frame:
+                            stop_all()
+                            continue
+                        if acted:
                             stop_all()
                             entry = None
                             bot_state = 'COMPASS_RUSH'
@@ -1872,7 +1713,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             continue
                     except Exception as exc:
                         print(f'打伤害流程异常，已跳过本轮：{exc}')
-                        damage_runner.next_scan = captured_at + damage_runner.scan_interval
+                        damage_runner.next_scan = time.monotonic() + damage_runner.scan_interval
+                        stop_all()
+                        continue
 
                 if self._landing_pending and bot_state == 'ITEM_PICKUP':
                     self._landing_pending = False
@@ -1993,7 +1836,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         print('靶场：首次未确认主武器，重新检查背包（2/2）。')
                         solo.loot()
                         continue
-                    elif bot_state == 'COMPASS_RUSH' and (solo.weapon or self.observe_enabled) and captured_at >= next_detection:
+                    elif (bot_state == 'COMPASS_RUSH' and captured_at >= next_detection
+                          and (self.observe_enabled or (solo.weapon and not use_damage_mode))):
                         people = observer.detect(game_img, captured_at)
                         if not solo.active():
                             continue
@@ -2009,7 +1853,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         if training and solo.weapon and captured_at >= next_status:
                             print(f'靶场：已确认 {solo.weapon[1]}，本帧人物候选 {len(people)}；需连续确认并对准才点射。')
                             next_status = captured_at + 4
-                        if solo.engage(people, game_img.shape, captured_at, stop_all):
+                        if not use_damage_mode and solo.engage(people, game_img.shape, captured_at, stop_all):
                             time.sleep(.025)
                             continue
                 h, w = game_img.shape[:2]
@@ -2715,29 +2559,16 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             return False
         return self._human_click(*screen_point(info, *pos)) is not False
 
-    def _allow_match(self, *, auto_review=False):
-        """True 可用本帧，False 停止，None 表示复核已切页、必须重取大厅帧。"""
-        gate = self.damage_gate
-        if not gate.state.active:
-            return not gate.state.blocked
-        allowed = gate.finish()
-        if getattr(self, 'stop_after_match', False):
-            print('定时停止：已回到大厅，不再开始下一局。')
-            self.request_stop()
-            return False
-        if allowed:
-            return True
-        if auto_review and self.review_damage(resume=True) and not gate.state.blocked:
-            return None
-        print('本组 5 局未确认正伤害，已停止匹配。')
-        self.request_stop()
-        return False
+    def _allow_match(self):
+        if self.damage_gate.state.active:
+            self.damage_gate.finish()
+            if getattr(self, 'stop_after_match', False):
+                print('定时停止：已回到大厅，不再开始下一局。')
+                self.request_stop()
+                return False
+        return True
 
     def run(self):
-        # 控制台在创建挂机会话前复核；其它入口不能绕过锁定或重复结算。
-        if self.damage_gate.state.blocked:
-            print('本组 5 局未确认正伤害，按 F10 自动复核。')
-            return
         self._tracking_damage = True
         self._match_requested = False
         try:
@@ -2852,14 +2683,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     f_start, c_start, pos_start = state in ('start', 'ready'), score, position
                 if f_start or tabs or mode_attempts or mode_waits:
                     if f_start or (tabs and tabs.selected):
-                        allowed = self._allow_match(auto_review=True)
-                        if allowed is None:
-                            matched_from_lobby = self._match_requested = False
-                            lobby_state = None
-                            match_attempts = mode_attempts = mode_waits = 0
-                            watchdog_timer = time.monotonic()
-                            continue
-                        if not allowed:
+                        if not self._allow_match():
                             break
                     if not tabs or tabs.selected != target:
                         self._prestart_done = False
@@ -2892,11 +2716,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             break
                         continue
                 if not f_start and not matched_from_lobby:
-                    # 单独复核后可能仍停在战绩页。只在确认双层导航时返回大厅。
-                    if not f_load and 'history' in self.history_vision.detect(game_img, window_info, ocr=False):
-                        if not self._return_from_history():
-                            break
-                        continue
                     if not self._wait_while_running(.5):
                         break
                     continue

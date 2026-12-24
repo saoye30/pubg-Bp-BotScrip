@@ -1,4 +1,5 @@
 """单排地面流程。只消费本帧人物框，武器状态不跨局、不跨暂停。"""
+from dataclasses import replace
 import time
 
 import cv2
@@ -41,7 +42,8 @@ def _same_item(before, after, item):
 
 def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
     """只点 OCR 确认的附近物品行；不拖动、不插值、不盲点空槽。"""
-    previous = None
+    attempted = []
+    generation = getattr(bot, '_pause_generation', 0)
     for step in range(6):
         if not wait(.55 if not step else .32) or not active() or not cursor_visible():
             return None
@@ -49,11 +51,19 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
         inv = read_inventory(frame)
         if not inv or not info or not active() or not cursor_visible():
             return None
-        item = inv.next_item() if solo else min(inv.nearby, key=lambda row: row.y, default=None)
-        if solo and previous and previous.name in CALIBER and not inv.equipped:
+        if generation != getattr(bot, '_pause_generation', 0):
             return None
-        if (not item or step == 5 or (previous and previous.name == item.name
-                                     and abs(previous.y - item.y) <= 8)):
+        if solo and attempted and attempted[-1].name in CALIBER and not inv.equipped:
+            return None  # 尚未确认装备，不继续换枪或拿错口径。
+        if step == 5:
+            return inv.equipped
+        # 同一行未消失时跳过它，别让满包或拾取失败挡住后面的物品。
+        # 只在本次开包内记忆；同一位置换了物品仍可正常拾取。
+        remaining = tuple(row for row in inv.nearby if not any(
+            row.name == old.name and abs(row.y - old.y) <= 8 for old in attempted))
+        item = (replace(inv, nearby=remaining).next_item() if solo else
+                min(remaining, key=lambda row: row.y, default=None))
+        if not item:
             return inv.equipped
         point = bot.virtual_to_real_screen(item.x, item.y, info)
         if None in point:
@@ -68,10 +78,11 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
         if info != current or not _same_item(frame, fresh, item):
             return inv.equipped
         with bot._input_lock:
-            if not active() or not cursor_visible() or win32gui.GetCursorPos() != point:
+            if (not active() or not cursor_visible() or win32gui.GetCursorPos() != point
+                    or generation != getattr(bot, '_pause_generation', 0)):
                 return None
             bot.human_click(move=False, button='right')
-        previous = item
+        attempted.append(item)
         print(f'背包：右键拾取 {item.name}')
     return None
 

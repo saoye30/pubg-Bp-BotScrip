@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from core.strategy import StrategySettings
 from core.task_plan import TaskPlan, apply_profile, load_plan, save_plan
-from main import DashboardApp
+from main import DashboardApp, create_root
 
 
 def children(parent):
@@ -18,14 +18,51 @@ def children(parent):
         yield from children(child)
 
 
+class TkStartupTests(unittest.TestCase):
+    def test_retry_only_script_read_errors_and_propagate_persistent_failure(self):
+        ready = object()
+        for message in ("Can't find a usable init.tcl", "Can't find a usable tk.tcl",
+                        'couldn\'t read file "tcl8.6/auto.tcl"'):
+            with self.subTest(message=message), patch('main.time.sleep'), patch('gc.collect'), \
+                    patch('main.tk.Tk', side_effect=[tk.TclError(message), ready]) as factory:
+                self.assertIs(create_root(), ready)
+                self.assertEqual(factory.call_count, 2)
+        with patch('main.time.sleep'), patch('gc.collect'), \
+                patch('main.tk.Tk', side_effect=tk.TclError("Can't find a usable tk.tcl")) as factory:
+            with self.assertRaisesRegex(tk.TclError, 'tk.tcl'):
+                create_root()
+            self.assertEqual(factory.call_count, 2)
+
+    def test_other_tk_errors_are_not_retried(self):
+        with patch('main.tk.Tk', side_effect=tk.TclError('no display')) as factory:
+            with self.assertRaisesRegex(tk.TclError, 'no display'):
+                create_root()
+            factory.assert_called_once_with()
+
+    def test_failed_startup_does_not_depend_on_a_tk_error_dialog(self):
+        from main import main
+        with patch('main.create_root', side_effect=tk.TclError('missing tk.tcl')), \
+                patch('main.ctypes.windll.user32.MessageBoxW') as dialog, patch('main.DashboardApp') as app:
+            with self.assertRaises(tk.TclError):
+                main()
+            dialog.assert_called_once()
+            app.assert_not_called()
+
+
 class DashboardSettingsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Keep one interpreter, as in production. A broken Tk install must fail the suite.
+        cls.interpreter = create_root()
+        cls.interpreter.withdraw()
+        cls.addClassCleanup(cls.interpreter.destroy)
+
     def setUp(self):
-        try:
-            root = tk.Tk()
-        except tk.TclError as exc:
-            self.skipTest(str(exc))
+        root = tk.Toplevel(self.interpreter)
         root.withdraw()
         self.addCleanup(root.destroy)
+        # The tests drive callbacks explicitly; never leave timers on the shared interpreter.
+        self.enterContext(patch.object(root, 'after'))
         points = [dict(map=name, point_type='house' if name == '萨诺' else 'bp',
                        point_id=1, x=600+i, y=320, priority=0)
                   for i, name in enumerate(('艾伦格', '米拉玛', '荣都', '萨诺', '泰戈', '维寒迪'))]
@@ -44,15 +81,22 @@ class DashboardSettingsTests(unittest.TestCase):
         with patch.object(self.app.root, 'after'):
             self.app.open_stats()
             self.assertEqual(self.app._stats_values[2].get(), '—')
+            self.assertEqual(self.app._stats_values[3].get(), '—')
             gate.state = DamageState(total_matches=6, bp_matches=1, last_bp=0)
             self.app._refresh_stats_page()
             self.assertEqual(self.app._stats_values[2].get(), '0')
             self.assertIn('+0', self.app._bp_hint.get())
-            gate.state = DamageState(total_matches=8, bp_matches=2, total_bp=1234)
+            gate.state = DamageState(total_matches=8, bp_matches=2, total_bp=1234,
+                                     damage_matches=3, total_damage=1080, last_damage=0)
             self.app._refresh_stats_page()
             self.assertEqual(self.app._stats_values[2].get(), '1,234')
             self.assertIn('上局 BP：未确认', self.app._bp_hint.get())
             self.assertIn('2 / 8', self.app._bp_hint.get())
+            self.assertEqual(self.app._stats_values[3].get(), '1,080')
+            self.assertIn('上局伤害：0', self.app._damage_hint.get())
+            self.assertIn('3 / 8', self.app._damage_hint.get())
+            self.app._refresh_damage()
+            self.assertIn('1,080', self.app.damage_var.get())
 
     def test_fixed_display_profile_is_read_only_in_settings(self):
         with patch('main.locate_settings', return_value=None), patch('main.AutoGameSession') as session, \
@@ -169,8 +213,8 @@ class DashboardSettingsTests(unittest.TestCase):
     def test_f10_and_mode_selection_do_not_interrupt_or_queue_after_training(self):
         app = self.app
         app.controller = Mock(keybinds={}, running=True)
-        app.controller.damage_gate.state.blocked = False
-        app.controller.damage_gate.state.rounds = ()
+        from core.damage import DamageState
+        app.controller.damage_gate.state = DamageState()
         with patch('main.threading.Thread'), patch('core.keybinds.load'):
             app.start_test()
         app.worker.is_alive.return_value = False
@@ -202,7 +246,6 @@ class DashboardSettingsTests(unittest.TestCase):
     def test_f8_switches_detail_page_and_reports_only_training_settings(self):
         app = self.app
         app.controller = Mock()
-        app.controller.damage_gate.state.blocked = False
         app.strategy = StrategySettings(training_area='城镇房区')
         app.solo_var.set(True)
         app.observe_var.set(False)

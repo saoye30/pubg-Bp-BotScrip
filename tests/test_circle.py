@@ -41,6 +41,13 @@ class SafeZoneDetectionTests(unittest.TestCase):
         self.assertAlmostEqual(point[1], 660, delta=3)
         self.assertIsNone(find_player_centroid(map_frame()))
 
+    def test_large_hollow_marker_is_not_player_and_multiple_players_are_ambiguous(self):
+        frame = map_frame(player=(1180, 660))
+        cv2.circle(frame, (940, 540), 15, (0, 230, 230), 3)
+        self.assertEqual(find_player_centroid(frame), (1180, 660))
+        cv2.circle(frame, (1100, 520), 7, (0, 230, 230), -1)
+        self.assertIsNone(find_player_centroid(frame))
+
     def test_map_roi_is_original(self):
         self.assertEqual(MAP_ROI, (424, 0, 1080, 1080))
 

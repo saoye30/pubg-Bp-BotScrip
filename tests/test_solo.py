@@ -191,6 +191,24 @@ class SoloTests(unittest.TestCase):
         self.assertIsNone(self.play.weapon)
         self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
 
+    def test_unavailable_supply_does_not_block_next_eligible_row(self):
+        self.setup_inventory()
+        rows = Inventory(None, (Item('急救包', 150, 160), Item('5.56', 150, 180),
+                                Item('绷带', 150, 200)))
+        with patch('logic.solo.read_inventory', return_value=rows):
+            self.play.loot()
+        self.assertEqual(self.snap.call_args_list, [call((80, 86)), call((80, 106))])
+        self.assertEqual(self.mouse.call_count, 4)
+
+    def test_pause_during_inventory_ocr_discards_row(self):
+        self.setup_inventory()
+        def paused(_):
+            self.bot._pause_generation = 1
+            return Inventory(None, (Item('绷带', 150, 160),))
+        with patch('logic.solo.read_inventory', side_effect=paused):
+            self.play.loot()
+        self.mouse.assert_not_called()
+
     def test_room_bag_stays_open_and_ignores_unowned_cursor(self):
         from logic.solo import RoomInventory
         bot = Mock()

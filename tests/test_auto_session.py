@@ -255,31 +255,19 @@ class AutoGameSessionTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b'other game')
         self.assertTrue(self.session.backup.exists())
 
-    def test_blocked_damage_group_does_not_launch_or_close_pubg(self):
+    def test_cancelled_f10_does_not_launch_session(self):
         app = DashboardApp.__new__(DashboardApp)
-        bot = app.controller = Mock(running=True)
-        bot.damage_gate.state.blocked = True
-
+        app.controller = Mock(running=False)
         with patch('main.AutoGameSession') as session:
             app._run_auto_session()
-
-        bot.review_damage.assert_called_once_with(resume=True)
         session.assert_not_called()
-        bot.run.assert_not_called()
-        bot.request_stop.assert_not_called()
 
-    def test_f10_reviews_locked_group_before_starting_session(self):
+    def test_f10_starts_session_without_review(self):
         app = DashboardApp.__new__(DashboardApp)
         bot = app.controller = Mock(running=True)
-        bot.damage_gate.state.blocked = True
         with patch('main.AutoGameSession') as session:
-            def review(*, resume):
-                self.assertTrue(resume)
-                session.assert_not_called()
-                bot.damage_gate.state.blocked = False
-                return True
-            bot.review_damage.side_effect = review
             app._run_auto_session()
+        bot.review_damage.assert_not_called()
         bot.run.assert_called_once_with()
         session.return_value.begin.assert_called_once_with()
         session.return_value.finish.assert_called_once_with()

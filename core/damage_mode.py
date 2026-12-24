@@ -34,6 +34,7 @@ INPUT_SIZE = 320
 CONF_THRESHOLD = 0.6
 NMS_IOU = 0.6
 SCAN_INTERVAL = 0.5
+MAX_FRAME_AGE = 0.32
 SHOT_INTERVAL = 0.3
 RELOAD_TIMEOUT = 7.0
 RELOAD_EVERY = 15
@@ -199,9 +200,9 @@ class DamageRunner:
         self.target = None
         self.head_frames = 0
         self.last_attack = 0.0
-        self._aim = None
+        self.discard_frame = False
 
-    def _enabled(self):
+    def enabled(self):
         strategy = getattr(self.bot, 'strategy', None)
         return strategy is not None and getattr(strategy, 'damage_mode', '否') == '是'
 
@@ -218,7 +219,8 @@ class DamageRunner:
     def tick(self, now=None, frame=None):
         """地面主循环调用；返回 True 表示本帧对对局进行了（移动/开火）操作。"""
         now = time.monotonic() if now is None else now
-        if not self._enabled() or now < self.next_scan or self._stopped():
+        self.discard_frame = False
+        if not self.enabled() or now < self.next_scan or self._stopped():
             return False
         self.next_scan = now + self.scan_interval
         if self.bot._ground_input_allowed() is False or self.bot.is_paused:
@@ -226,11 +228,26 @@ class DamageRunner:
         from logic.solo import cursor_visible
         if cursor_visible():
             return False
+        generation = getattr(self.bot, '_pause_generation', 0)
         if frame is None:
             frame, _ = self.bot.capture_game_screen()
         if frame is None:
             return False
         detections = self._detector().detect(frame)
+        # 推理期间可能已失焦、进菜单，或经历了一次暂停再恢复。旧帧不补发输入。
+        with self.bot._input_lock:
+            finished = time.monotonic()
+            if (not 0 <= finished - now <= MAX_FRAME_AGE or self._stopped()
+                    or generation != getattr(self.bot, '_pause_generation', 0)
+                    or not self.bot._ground_input_allowed() or cursor_visible()):
+                self.target = None
+                self.head_frames = 0
+                self.discard_frame = True
+                self.next_scan = finished + self.scan_interval
+                return False
+            return self._engage(frame, detections, finished)
+
+    def _engage(self, frame, detections, now):
         cx, cy = frame.shape[1] / 2.0, frame.shape[0] / 2.0
         target = select_target(detections, (cx, cy), frame.shape[1], frame.shape[0],
                                previous=self.target, head_frames=self.head_frames)
@@ -256,17 +273,20 @@ class DamageRunner:
         if now < self.next_shot:
             return True
         if self.shots and self.shots % RELOAD_EVERY == 0:
-            self.bot._human_key('r')
+            self.bot.human_key_tap('r')
             self.shots = 0
             self.next_shot = now + RELOAD_TIMEOUT
             return True
-        self.bot.human_click(move=False)
+        if self.bot.human_click(move=False) is False:
+            return False
         self.shots += 1
         self.next_shot = now + self.shot_interval
         self.last_attack = time.monotonic()
         return True
 
     def reset(self):
+        self.discard_frame = False
+        self.last_attack = 0.0
         self.target = None
         self.head_frames = 0
         self.shots = 0

@@ -99,6 +99,19 @@ class CircleRunnerTests(unittest.TestCase):
             self.assertFalse(runner.tick(118))
             check.assert_called_once_with(bot.strategy, False)
 
+    def test_recognition_failure_closes_verified_map_and_clears_confirmation(self):
+        bot = self.make_bot(map_frame())
+        runner = CircleRunner(bot)
+        runner.outside = 1
+        with patch('core.circle_runner.map_view', side_effect=ValueError('invalid map')):
+            with self.assertRaises(ValueError):
+                runner.tick(100.)
+        self.assertEqual(bot._human_key_hold.call_count, 2)
+        self.assertEqual(runner.outside, 0)
+        self.assertTrue(runner.screen_changed)
+        self.assertFalse(runner.tick(101.))
+        self.assertFalse(runner.screen_changed)
+
     def test_interval_guard(self):
         bot = self.make_bot(map_frame())
         runner = CircleRunner(bot, interval=2.0)

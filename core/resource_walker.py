@@ -36,6 +36,7 @@ class ResourceWalker:
         self.bot = bot
         self.interval = interval
         self.run_seconds = run_seconds
+        self.screen_changed = False
         self.next_check = 0.0
         self.executed = set()
         self.last_target = None
@@ -108,6 +109,7 @@ class ResourceWalker:
     def tick(self, now=None):
         """由地面主循环定期调用；返回 True 表示本轮执行了去下一个资源点的动作。"""
         now = time.monotonic() if now is None else now
+        self.screen_changed = False
         if now < self.next_check:
             return False
         strategy = getattr(self.bot, 'strategy', None)
@@ -116,12 +118,19 @@ class ResourceWalker:
         mode = strategy.resource_fallback_mode
         if mode == RESOURCE_FALLBACK_OFF:
             return False
-        self.next_check = now + self.interval
+        started = time.monotonic()
+        try:
+            return self._check_points(mode)
+        finally:
+            self.next_check = now + (time.monotonic() - started) + self.interval
+
+    def _check_points(self, mode):
         if self._stopped():
             return False
         points = list(getattr(self.bot, 'target_points', None) or [])
         if not any(p['id'] not in self.executed for p in points):
             return False
+        self.screen_changed = True
         empty = mode == RESOURCE_FALLBACK_EMPTY_ONLY
         if empty and self.inventory_empty() is not True:
             return False

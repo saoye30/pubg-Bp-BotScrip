@@ -128,6 +128,20 @@ class ResourceWalkerTests(unittest.TestCase):
         bot._set_ground_key.assert_any_call('shift', False)
         self.assertFalse(walker.executed)
 
+    def test_cooldown_begins_after_slow_inventory_check(self):
+        bot = self.make_bot()
+        bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=True,
+                                        force_resource_fallback=False)
+        walker = ResourceWalker(bot, interval=3)
+        walker.inventory_empty = Mock(return_value=False)
+        with patch('core.resource_walker.time.monotonic', side_effect=[50., 57.]):
+            self.assertFalse(walker.tick(50.))
+            self.assertTrue(walker.screen_changed)
+            self.assertEqual(walker.next_check, 60.)
+            self.assertFalse(walker.tick(59.))
+            self.assertFalse(walker.screen_changed)
+        walker.inventory_empty.assert_called_once()
+
     def test_empty_only_requires_empty_inventory(self):
         bot = self.make_bot()
         bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=True,

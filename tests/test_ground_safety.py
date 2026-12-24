@@ -313,12 +313,38 @@ class GroundSafetyTests(unittest.TestCase):
     def test_close_house_walks_and_resource_fallback_does_not_steal_pin(self):
         from core.landing_map import House
         self.bot.initial_target_coords = (440, 510)
-        self.bot._resource_walker = Mock()
+        self.bot._resource_walker = Mock(screen_changed=False)
         with patch('logic.bot.LandingMap.remark', return_value=House((580, 621), (470, 530), 82)):
             self.run_frames([0, 1, 2, 3, 4, 5], training=False, compass=[960]*6, distances=[45, 43, 39, 38, 37, 35])
         self.bot._resource_walker.tick.assert_not_called()
         self.down.assert_any_call('w')
         self.assertNotIn(call('shift'), self.down.call_args_list)
+
+    def test_map_change_discards_ground_frame_and_pending_circle_blocks_new_pin(self):
+        bot = self.bot
+        circle = bot._circle_runner = Mock()
+        def check(*args, **kwargs):
+            circle.screen_changed = circle.tick.call_count == 1
+            circle.outside = 1
+            return False
+        circle.tick.side_effect = check
+        bot._resource_walker = Mock(screen_changed=False)
+        bot._damage_runner = Mock(discard_frame=False)
+        bot._damage_runner.tick.return_value = False
+        self.run_frames([0, .1], training=False, compass=[960])
+        bot._resource_walker.tick.assert_not_called()
+        bot._damage_runner.tick.assert_called_once()
+        self.assertEqual(bot.find_target_on_compass.call_count, 1)
+
+    def test_inventory_change_discards_old_frame_even_when_no_resource_selected(self):
+        bot = self.bot
+        bot._resource_walker = Mock(screen_changed=True)
+        bot._resource_walker.tick.return_value = False
+        bot._damage_runner = Mock()
+        self.run_frames([0], training=False)
+        bot._resource_walker.tick.assert_called_once()
+        bot._damage_runner.tick.assert_not_called()
+        bot.find_target_on_compass.assert_not_called()
 
     def test_training_ignores_previous_jump(self):
         self.bot.initial_target_coords = (500, 500)
@@ -362,9 +388,9 @@ class GroundSafetyTests(unittest.TestCase):
     def test_confirmed_room_waits_for_circle_not_resource_or_motion(self):
         bot = self.bot
         bot.strategy = Mock(circle_loop=True, circle_entry_mode='持续进圈')
-        bot._circle_runner = Mock()
+        bot._circle_runner = Mock(screen_changed=False)
         bot._circle_runner.tick.return_value = False
-        bot._resource_walker = Mock()
+        bot._resource_walker = Mock(screen_changed=False)
         bot._resource_walker.tick.return_value = False
         with patch('logic.bot.indoors', return_value=True), patch('core.buildings.indoors', return_value=True), \
                 patch('logic.solo.cursor_visible', return_value=False):

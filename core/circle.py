@@ -2,7 +2,7 @@
 """跑毒/安全区进入策略（按原版 ops.circle + flow.phases._phase_circle_safe_zone_loop 复刻）。
 
 复刻的是"决策层"：
-- 从大地图截图里找安全区白圈（RANSAC 圆拟合）和玩家黄点（最大黄块质心）；
+- 从大地图截图里找安全区白圈（RANSAC 圆拟合）和玩家黄点（唯一实心图标）；
 - 判定玩家在圈内/圈外；
 - 按「进圈方式 / 进圈标点」算出进圈终点（毒圈边 0.85R / 毒圈中点 0.3R；反跑用 1.6R）；
 - 阶段与暂停规则：原地等死不跑，持续进圈随时跑，N 阶段反跑只在对应阶段反跑。
@@ -16,6 +16,7 @@ import math
 import cv2
 import numpy as np
 
+from core.map_vision import player_position
 from core.strategy import (CIRCLE_ENTRY_MODE_TO_REVERSE_PHASES, CIRCLE_TARGET_MODE_OPTIONS,
                            normalize_circle_entry_mode, normalize_circle_target_mode)
 
@@ -24,8 +25,6 @@ MAP_ROI = (424, 0, 1080, 1080)          # 大地图渲染区域 x, y, w, h
 WHITE_RGB_LO, WHITE_RGB_HI = 222, 254   # 白圈像素范围（排除纯白 255 的文字）
 BLUE_HSV_LOWER = (95, 60, 30)           # 地图蓝色示意区
 BLUE_HSV_UPPER = (135, 255, 255)
-YELLOW_HSV_LOWER = (18, 80, 120)
-YELLOW_HSV_UPPER = (40, 255, 255)
 MIN_RADIUS, MAX_RADIUS = 2, 540
 TARGET_RADIUS_RATIO = 0.85              # 毒圈边
 CENTER_TARGET_RADIUS_RATIO = 0.3        # 毒圈中点
@@ -167,30 +166,14 @@ def _ransac_circle(points, min_radius, max_radius, offset=(0, 0), *, iterations=
     return Circle(cx + ox, cy + oy, r)
 
 
-def find_player_centroid(frame, roi=MAP_ROI, *, hsv_lo=YELLOW_HSV_LOWER, hsv_hi=YELLOW_HSV_UPPER,
-                         min_area=6, max_area=4000):
-    """地图上玩家黄点：最大黄色连通块质心（虚拟客户区坐标），失败返回 None。"""
-    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+def find_player_centroid(frame, roi=MAP_ROI):
+    """只认唯一玩家圆点（含贴连队号），不能把更大的空心黄标当成玩家。"""
+    if not isinstance(frame, np.ndarray) or not frame.size:
         return None
     x, y, w, h = (int(v) for v in roi)
     patch = frame[y:y + h, x:x + w]
-    if patch.size == 0:
-        return None
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, hsv_lo, hsv_hi)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    best = None
-    for idx in range(1, count):
-        area = stats[idx, cv2.CC_STAT_AREA]
-        if not (min_area <= area <= max_area):
-            continue
-        if best is None or area > best[0]:
-            best = (area, centroids[idx][0], centroids[idx][1])
-    if best is None:
-        return None
-    return (float(best[1]) + x, float(best[2]) + y)
+    local = player_position(patch) if patch.size else None
+    return (x + local[0], y + local[1]) if local is not None else None
 
 
 def entry_target_point(circle: Circle, mode_label, target_mode_label='毒圈边'):

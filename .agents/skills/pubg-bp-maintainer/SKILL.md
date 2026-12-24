@@ -1,6 +1,6 @@
 ---
 name: pubg-bp-maintainer
-description: 维护 pubg-Bp-BotScrip 仓库。用于排查启动、Tk 控制台、任务运行和配置恢复报错，修复回归，新增或移除功能与设置，重构、优化、补测试、审查改动和同步项目说明。仅用于本项目，不用于一般游戏问答或其他仓库。
+description: 维护 pubg-Bp-BotScrip 仓库。用于排查启动、Tk 控制台、任务运行和配置恢复报错，修复回归，新增或移除功能与设置，重构、优化、补测试、审查改动、同步项目说明，以及按用户要求提交 Git 并推送到 GitHub。仅用于本项目，不用于一般游戏问答或其他仓库。
 ---
 
 # PUBG BP 项目维护
@@ -57,6 +57,12 @@ description: 维护 pubg-Bp-BotScrip 仓库。用于排查启动、Tk 控制台�
 
 [测试脚本](scripts/run_tests.py) 将子进程的 `LOCALAPPDATA` 和 YOLO 配置重定向到临时目录，不能隔离所有文件或系统操作。保留 `tests/conftest.py` 的隔离措施；路径指向仓库或用户目录时，测试需显式改用 `tmp_path` 或模拟对象。`stats` 中的 `ModelSmokeTests` 可能加载本机模型，运行前检查依赖。分组只是起点，检查实际断言，新增测试文件时同步分组。`all` 直接发现整个 `tests/`。
 
-先跑最窄的用例，再跑受影响的组。共享任务生命周期、配置写入、跨模块改动或准备发布时跑 `all`。检查 `git diff --check`、相关差异及新增文件。未经明确要求不提交、不推送；获授权时只选本次文件或变更块，不用 `git add .`。
+先跑最窄的用例，再跑受影响的组。共享任务生命周期、配置写入、跨模块改动或准备发布时跑 `all`。检查 `git diff --check`、相关差异及新增文件。
+
+## 提交到 GitHub
+
+- 本仓库中，用户说「提交」「提交 Git」或「提交到 GitHub」时，默认完成本地提交并推送到 GitHub 的 `origin/main`，不能只做本地提交。明确要求「仅本地」或「不推送」时按其要求执行。未要求提交或推送时不自动执行。
+- 只在 `main` 上提交，只推送 `main`。先核对当前分支、`origin` 的推送目标和待推送提交；若不在 `main`、目标不符、存在无关提交或远端分叉，先停下说明，不强推。只暂存本次文件或变更块，检查暂存差异，不用 `git add .`。已有本地提交无需重复提交。
+- 使用 `git push --no-follow-tags origin refs/heads/main:refs/heads/main`，不推送其他分支或标签。推送后用 `git ls-remote origin refs/heads/main` 与 `git rev-parse main` 核对哈希；一致才报告 GitHub 已同步，否则说明失败或未验证的原因。
 
 用中文简述结果、实际运行的检查及未覆盖风险。标明失败或跳过原因，不把模拟测试通过当作实机验证。

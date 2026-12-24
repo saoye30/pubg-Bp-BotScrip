@@ -149,6 +149,72 @@ class DashboardSettingsTests(unittest.TestCase):
             save.assert_not_called()
         self.assertEqual(app.main_tabs.select(), str(app.home_page))
 
+    def test_game_exit_prompt_is_topmost_and_only_ok_confirms_even_when_closing(self):
+        import win32con
+        app = self.app
+        with patch('main.ctypes.windll.user32.MessageBoxW') as prompt:
+            for app.closing in (False, True):
+                for result in (win32con.IDCANCEL, 0, win32con.IDOK):
+                    prompt.return_value = result
+                    self.assertIs(app._confirm_game_exit(), result == win32con.IDOK)
+                    _, message, title, flags = prompt.call_args.args
+                    self.assertIn('退出 PUBG', title)
+                    self.assertIn('取消', message)
+                    self.assertTrue(flags & win32con.MB_TOPMOST)
+                    self.assertEqual(flags & win32con.MB_TYPEMASK, win32con.MB_OKCANCEL)
+                    self.assertEqual(flags & win32con.MB_DEFMASK, win32con.MB_DEFBUTTON2)
+
+    def test_cancelled_exit_pins_recovery_notice_without_masking_task_error(self):
+        from core.pubg_settings import GameExitCancelled
+        app = self.app
+        app.controller = Mock(running=True)
+        with patch('main.AutoGameSession') as factory, patch('builtins.print'):
+            session = factory.return_value
+            session.path = Path('selected') / 'GameUserSettings.ini'
+            session.finish.side_effect = GameExitCancelled('未确认退出 PUBG，已保留配置备份。')
+            with self.assertRaisesRegex(RuntimeError, '任务异常'):
+                app._run_game_session(Mock(side_effect=RuntimeError('任务异常')))
+        app._drain_logs()
+        self.assertIs(app._pending_restores[session.path], session)
+        self.assertEqual(app.recovery_banner.winfo_manager(), 'pack')
+        self.assertIn('未确认退出 PUBG', app.recovery_label.cget('text'))
+
+    def test_running_game_config_notice_is_pinned_until_retry_for_both_modes(self):
+        from core.damage import DamageState
+        from core.pubg_settings import fixed_config
+        app = self.app
+        app.controller = Mock()
+        app.controller.damage_gate.state = DamageState()
+        path = Path(self.enterContext(TemporaryDirectory())) / 'GameUserSettings.ini'
+        original = b'[/Script/TslGame.TslGameUserSettings]\nResolutionSizeX=2560\n'
+        path.write_bytes(original)
+        app._pubg_path_var = tk.StringVar(app.root, value=str(path))
+        self.enterContext(patch('core.keybinds.load'))
+        self.enterContext(patch('core.screen_ocr.close_ocr'))
+        self.enterContext(patch('core.pubg_settings.game_running', return_value=True))
+        self.enterContext(patch('core.pubg_settings.display_size', return_value=(1920, 1080)))
+
+        def run(start):
+            start()
+            app.worker.join(timeout=5)
+            self.assertFalse(app.worker.is_alive())
+            app._drain_logs()
+
+        for start in (app.start_test, app.start_auto):
+            run(start)
+            widgets = app.root.pack_slaves()
+            self.assertLess(widgets.index(app.startup_notice), widgets.index(app.main_tabs))
+            self.assertIn('请先完全退出 PUBG 再启动任务，运行中的游戏无法加载固定配置。',
+                          app.startup_notice.cget('text'))
+            self.assertFalse(app.recovery_banner.winfo_manager())
+            self.assertEqual(path.read_bytes(), original)
+        self.assertNotIn('Traceback', app.log_text.get('1.0', 'end'))
+        app.controller.run.assert_not_called()
+        path.write_bytes(fixed_config(original, (1920, 1080)))
+        run(app.start_auto)
+        app.controller.run.assert_called_once_with()
+        self.assertFalse(app.startup_notice.winfo_manager())
+
     def test_recovery_notice_survives_log_rotation_and_opens_the_affected_profile(self):
         from core.pubg_settings import AutoGameSession
         app = self.app

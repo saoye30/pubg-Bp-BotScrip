@@ -1,6 +1,7 @@
 """Read-only diagnostics and guarded edits for PUBG GameUserSettings.ini."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from hashlib import sha256
@@ -217,8 +218,16 @@ def apply_settings(path: str | Path, *, fps: int | None = None, scale: int | Non
     return backup
 
 
+class GameExitRequiredError(RuntimeError):
+    """运行中的游戏无法加载任务所需的固定配置。"""
+
+
 class ProfileRecoveryError(RuntimeError):
     """旧备份尚未安全恢复；保持两份文件不变，交给用户处理。"""
+
+
+class GameExitCancelled(ProfileRecoveryError):
+    """用户选择保留游戏，推迟恢复配置。"""
 
 
 @contextmanager
@@ -247,6 +256,7 @@ class AutoGameSession:
         self.owns_backup = False
         self.already_running = False
         self.launched = False
+        self.confirm_exit: Callable[[], bool] | None = None
         self._lease = ExitStack()
 
     def _checked_path(self):
@@ -313,7 +323,7 @@ class AutoGameSession:
         if not read_values(path) or path.read_bytes() != original:
             raise RuntimeError('配置不可识别或正在变化，未启动任务。')
         if self.already_running and prepared != original:
-            raise RuntimeError('请先完全退出 PUBG 再启动任务，运行中的游戏无法加载固定配置。')
+            raise GameExitRequiredError('请先完全退出 PUBG 再启动任务，运行中的游戏无法加载固定配置。')
         # If the game was already configured, there is no temporary change to undo.
         if self.already_running:
             print(f'PUBG 已运行，磁盘配置符合要求，未写入：{FIXED_DESCRIPTION}。')
@@ -387,23 +397,36 @@ class AutoGameSession:
         self.process = proc
         self.hwnd = hwnd
 
-    def _close_game(self):
-        import psutil
-        import win32con
+    def _close_target_running(self):
         import win32gui
         import win32process
         proc = self.process
         if not proc.is_running():
-            return
+            return False
         if (not win32gui.IsWindow(self.hwnd) or win32process.GetWindowThreadProcessId(self.hwnd)[1] != proc.pid
                 or proc.name().casefold() != 'tslgame.exe' or not proc.is_running()):
             raise RuntimeError('无法确认原游戏窗口，未关闭其他窗口。')
-        print('任务结束：已请求正常关闭 PUBG，等待进程退出（最多 30 秒）。')
+        return True
+
+    def _close_game(self):
+        import psutil
+        import win32con
+        import win32gui
+        if not self._close_target_running():
+            return monotonic() + 30
+        if self.confirm_exit is None or self.confirm_exit() is not True:
+            raise GameExitCancelled('未确认退出 PUBG，已保留配置备份。请完全退出游戏后再恢复配置。')
+        # 等待用户确认不占用进程退出时间；弹窗期间窗口可能已关闭或被复用。
+        deadline = monotonic() + 30
+        if not self._close_target_running():
+            return deadline
         win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
+        print('任务结束：已请求正常关闭 PUBG，等待进程退出（最多 30 秒）。')
         try:
-            proc.wait(timeout=30)
+            self.process.wait(timeout=30)
         except psutil.TimeoutExpired as exc:
             raise RuntimeError('PUBG 尚未退出，请确认游戏退出提示。') from exc
+        return deadline
 
     def finish(self):
         if not self.owns_backup:
@@ -411,8 +434,7 @@ class AutoGameSession:
         try:
             deadline = None
             if self.launched and self.process is not None:
-                deadline = monotonic() + 30
-                self._close_game()
+                deadline = self._close_game()
             # 窗口进程退出后，其他同名进程可能仍在收尾。共用 30 秒，不关闭其他进程。
             while game_running():
                 remaining = deadline - monotonic() if deadline is not None else 0
@@ -427,6 +449,8 @@ class AutoGameSession:
                 raise RuntimeError('未接管游戏，配置被其他程序修改。')
             os.replace(self.backup, self.path)
             print('任务结束：已恢复启动前的 PUBG 设置。')
+        except GameExitCancelled:
+            raise
         except Exception as exc:
             raise ProfileRecoveryError(f'{exc} 未恢复配置，备份保留在：{self.backup}。退出控制台或下次启动时将再次安全检查。') from exc
         finally:

@@ -39,7 +39,8 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 from config import Config
 from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
-from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession, ProfileRecoveryError,
+from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession,
+                                GameExitCancelled, GameExitRequiredError, ProfileRecoveryError,
                                 game_running, locate_settings, read_values as read_pubg_values)
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
                             DAMAGE_MODE_OPTIONS, PERSPECTIVE_OPTIONS, TEAM_PLAY_MODE_OPTIONS,
@@ -230,6 +231,10 @@ class DashboardApp:
         self._label(top, textvariable=self.status_detail_var, size=9, color=self.MUTED).pack(side="right", padx=16)
 
         # 独立于日志和运行状态，初始化结束、切换标签时也不会被覆盖。
+        self.startup_notice = self._label(self.root, size=9, color=self.AMBER, weight='bold',
+                                          anchor='w', padx=14, pady=8, wraplength=820, justify='left',
+                                          highlightthickness=1, highlightbackground=self.AMBER)
+        self.startup_notice.configure(bg=self.PANEL_2)
         self._recovery_path = None
         notice = self.recovery_banner = tk.Frame(self.root, bg=self.PANEL_2, highlightthickness=1,
                                                  highlightbackground=self.AMBER)
@@ -1434,6 +1439,7 @@ class DashboardApp:
         self.controller.running = True
         self.controller.is_paused = False
         self.started_at = time.time()
+        self.startup_notice.pack_forget()
         self.mode_label.configure(text=title)
         self._set_status("运行中", title, self.CYAN)
         self.control_actions.grid()
@@ -1444,6 +1450,7 @@ class DashboardApp:
 
         def run_target():
             failed = False
+            startup_notice = None
             watch = threading.Event()
 
             def watch_focus_and_bag():
@@ -1462,6 +1469,10 @@ class DashboardApp:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                     watcher.start()
                     target()
+            except GameExitRequiredError as exc:
+                failed = True
+                startup_notice = str(exc)
+                out.write(startup_notice)
             except ProfileRecoveryError as exc:
                 failed = True
                 out.write(str(exc))
@@ -1480,7 +1491,7 @@ class DashboardApp:
                     with contextlib.suppress(Exception):
                         self.controller.toggle_desktop_icons(show=True)
                 if not self.closing:
-                    self.events.put(lambda: self._run_finished(failed))
+                    self.events.put(lambda: self._run_finished(failed, startup_notice))
 
         self.worker = threading.Thread(target=run_target, daemon=False)
         self.worker.start()
@@ -1522,12 +1533,26 @@ class DashboardApp:
 
         self._run_game_session(bot.run)
 
+    @staticmethod
+    def _confirm_game_exit():
+        # 仅让原生确认框置顶，不操作 Tk；关闭控制台期间也无需等待主线程处理事件。
+        import win32con
+        flags = (win32con.MB_OKCANCEL | win32con.MB_ICONWARNING | win32con.MB_DEFBUTTON2
+                 | win32con.MB_TOPMOST | win32con.MB_SETFOREGROUND)
+        result = ctypes.windll.user32.MessageBoxW(
+            None, '任务已停止。是否退出本次任务启动的 PUBG？\n\n'
+                  '确定：请求关闭游戏，退出后恢复原配置。\n'
+                  '取消：保持游戏运行，保留配置备份。',
+            '确认退出 PUBG', flags)
+        return result == win32con.IDOK
+
     def _run_game_session(self, action):
         bot = self.controller
         if not bot.running:
             return
         path = getattr(self, '_session_path', None)
         session = AutoGameSession(path) if path else AutoGameSession()
+        session.confirm_exit = self._confirm_game_exit
         session.begin()
         if getattr(self, '_recovery_path', None) is not None:
             self.events.put(lambda path=session.path: self._clear_recovery_notice(path))
@@ -1544,10 +1569,14 @@ class DashboardApp:
             finally:
                 try:
                     session.finish()
-                except ProfileRecoveryError:
-                    # 只记录收尾失败的本次会话。关闭控制台时不能再次发送 WM_CLOSE。
+                except ProfileRecoveryError as exc:
+                    # 退出控制台时只重查备份，不再次请求关闭游戏。
                     self._pending_restores[session.path] = session
-                    raise
+                    if not isinstance(exc, GameExitCancelled):
+                        raise
+                    # 取消退出不是任务故障，也不能掩盖原任务抛出的异常。
+                    print(str(exc))
+                    self.events.put(lambda path=session.path, msg=str(exc): self._show_recovery_notice(path, msg))
 
     def _poll_hotkeys(self):
         # Tk 主线程处理按下沿：按住不重复触发，初始化和收尾期间不能启动新任务。
@@ -1630,7 +1659,7 @@ class DashboardApp:
             self.controller.request_stop()
             self._set_status("正在停止", "等待 PUBG 退出并恢复设置" if getattr(self.controller, "game_session", None) else "等待当前动作安全释放", self.AMBER)
 
-    def _run_finished(self, failed=False):
+    def _run_finished(self, failed=False, startup_notice=None):
         if self.yolo_overlay is not None:
             self.yolo_overlay.hide()
         self.stopping = False
@@ -1644,7 +1673,11 @@ class DashboardApp:
         self._set_buttons(bool(self.controller))
         if not self.closing:
             self._refresh_damage()
-            if failed:
+            if startup_notice:
+                self.startup_notice.configure(text=f'⚠  {startup_notice}')
+                self.startup_notice.pack(before=self.main_tabs, fill='x', padx=24, pady=(0, 8))
+                self._set_status("未启动", "请完全退出 PUBG 后重试", self.AMBER)
+            elif failed:
                 self._set_status("任务失败", "请查看下方日志", self.RED)
             else:
                 self._set_status("已停止", "可以再次选择运行模式", self.MUTED)

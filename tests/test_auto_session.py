@@ -26,8 +26,9 @@ class AutoGameSessionTests(unittest.TestCase):
         self.proc.name.return_value = 'TslGame.exe'
         self.proc.is_running.return_value = True
         self.window = self.enterContext(patch('win32process.GetWindowThreadProcessId', return_value=(11, 728)))
-        self.enterContext(patch('win32gui.IsWindow', return_value=True))
+        self.is_window = self.enterContext(patch('win32gui.IsWindow', return_value=True))
         self.close = self.enterContext(patch('win32gui.PostMessage'))
+        self.confirm = Mock(return_value=True)
         self.session = AutoGameSession(self.path)
         self.session.begin()
         self.session.launched = True  # 模拟 Steam 启动成功。
@@ -110,7 +111,9 @@ class AutoGameSessionTests(unittest.TestCase):
         active = AutoGameSession(self.path)
         active.begin()
         active.attach(81)
+        active.confirm_exit = self.confirm
         active.finish()
+        self.confirm.assert_not_called()
         self.close.assert_not_called()
         self.assertFalse(self.session.backup.exists())
 
@@ -209,6 +212,7 @@ class AutoGameSessionTests(unittest.TestCase):
     def test_dashboard_close_rechecks_failed_session_without_sending_another_close(self):
         self.session.finish()
         app = DashboardApp.__new__(DashboardApp)
+        app._confirm_game_exit = self.confirm
         app.controller = Mock(running=True)
         app._session_path = self.path
         app._pending_restores = {}
@@ -224,6 +228,7 @@ class AutoGameSessionTests(unittest.TestCase):
         self.assertIn(self.path, app._pending_restores)
         self.assertTrue(self.session.backup.exists())
         app._finish_close()
+        self.confirm.assert_called_once_with()
         self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertFalse(self.session.backup.exists())
@@ -238,6 +243,7 @@ class AutoGameSessionTests(unittest.TestCase):
 
     def test_f8_cancellation_uses_same_profile_and_cleanup(self):
         app = DashboardApp.__new__(DashboardApp)
+        app._confirm_game_exit = self.confirm
         bot = app.controller = Mock(running=True)
         app._launch_worker = lambda title, action: action()
         bot.enter_training.return_value = False
@@ -272,9 +278,11 @@ class AutoGameSessionTests(unittest.TestCase):
     def test_does_not_close_independently_started_game(self):
         self.session.launched = False
         self.session.attach(81)
+        self.session.confirm_exit = self.confirm
         self.running.return_value = True
         with self.assertRaisesRegex(RuntimeError, '仍有 PUBG'):
             self.session.finish()
+        self.confirm.assert_not_called()
         self.close.assert_not_called()
         self.assertEqual(self.session.backup.read_bytes(), self.original)
 
@@ -311,31 +319,112 @@ class AutoGameSessionTests(unittest.TestCase):
 
     def test_normal_exit_restores_after_process_exits_and_preserves_manual_backup(self):
         self.session.attach(81)
+        self.session.confirm_exit = self.confirm
+        def confirm():
+            self.close.assert_not_called()
+            return True
+        self.confirm.side_effect = confirm
         self.path.write_bytes(b'changed')
         def on_wait(timeout):
             self.assertEqual(self.path.read_bytes(), b'changed')
             self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
         self.proc.wait.side_effect = on_wait
         self.session.finish()
+        self.confirm.assert_called_once_with()
         self.proc.wait.assert_called_once_with(timeout=30)
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertEqual(self.old.read_bytes(), b'manual')
         self.assertFalse(self.session.backup.exists())
 
+    def assert_exit_blocked(self):
+        current = self.path.read_bytes()
+        with self.assertRaises(ProfileRecoveryError):
+            self.session.finish()
+        self.close.assert_not_called()
+        self.proc.wait.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), current)
+        self.assertEqual(self.session.backup.read_bytes(), self.original)
+
+    def test_exit_without_confirmation_callback_is_denied_by_default(self):
+        self.session.attach(81)
+        self.assertIsNone(self.session.confirm_exit)
+        self.assert_exit_blocked()
+
+    def test_cancelled_exit_keeps_current_settings_and_backup(self):
+        self.session.attach(81)
+        self.session.confirm_exit = self.confirm
+        self.confirm.return_value = False
+        self.path.write_bytes(b'game still running')
+        self.assert_exit_blocked()
+        self.confirm.assert_called_once_with()
+
+    def test_truthy_non_boolean_does_not_authorize_exit(self):
+        self.session.attach(81)
+        self.session.confirm_exit = self.confirm
+        self.confirm.return_value = 1  # 等于 True，但不是明确的布尔确认。
+        self.assert_exit_blocked()
+        self.confirm.assert_called_once_with()
+
+    def test_already_exited_process_restores_without_confirmation(self):
+        self.session.attach(81)
+        self.session.confirm_exit = self.confirm
+        self.proc.is_running.return_value = False
+        self.session.finish()
+        self.confirm.assert_not_called()
+        self.close.assert_not_called()
+        self.proc.wait.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+
+    def test_process_exiting_during_confirmation_is_not_signalled(self):
+        self.session.attach(81)
+        def confirm():
+            self.proc.is_running.return_value = False
+            return True
+        self.confirm.side_effect = confirm
+        self.session.confirm_exit = self.confirm
+        self.session.finish()
+        self.confirm.assert_called_once_with()
+        self.close.assert_not_called()
+        self.proc.wait.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertFalse(self.session.backup.exists())
+
+    def test_invalid_window_is_not_offered_for_confirmation(self):
+        self.session.attach(81)
+        self.session.confirm_exit = self.confirm
+        self.is_window.return_value = False
+        self.assert_exit_blocked()
+        self.confirm.assert_not_called()
+
+    def test_window_owner_changed_during_confirmation_is_never_closed(self):
+        self.session.attach(81)
+        def confirm():
+            self.window.return_value = (11, 999)
+            return True
+        self.confirm.side_effect = confirm
+        self.session.confirm_exit = self.confirm
+        self.assert_exit_blocked()
+        self.confirm.assert_called_once_with()
+
     def test_different_window_owner_is_never_closed(self):
         self.session.attach(81)
+        self.session.confirm_exit = self.confirm
         self.window.return_value = (11, 999)
         with self.assertRaises(RuntimeError):
             self.session.finish()
+        self.confirm.assert_not_called()
         self.close.assert_not_called()
         self.assertEqual(self.session.backup.read_bytes(), self.original)
 
     def test_pending_backup_cannot_be_overwritten_or_restored_while_running(self):
         self.session.attach(81)
+        self.session.confirm_exit = self.confirm
         self.path.write_bytes(b'new')
         self.proc.wait.side_effect = psutil.TimeoutExpired(30)
         with self.assertRaises(RuntimeError):
             self.session.finish()
+        self.proc.wait.assert_called_once_with(timeout=30)
         self.running.return_value = True
         other = AutoGameSession(self.path)
         with self.assertRaises(RuntimeError):
@@ -348,12 +437,15 @@ class AutoGameSessionTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.original)
 
     def test_cancel_before_attaching_does_not_signal_game(self):
+        self.session.confirm_exit = self.confirm
         self.session.finish()
+        self.confirm.assert_not_called()
         self.close.assert_not_called()
         self.assertFalse(self.session.backup.exists())
 
     def test_remaining_game_processes_can_exit_before_restore(self):
         self.session.attach(81)
+        self.session.confirm_exit = self.confirm
         self.running.side_effect = [True, True, False]
         self.path.write_bytes(b'finishing')
         with patch('core.pubg_settings.monotonic', side_effect=[0, 4, 4.25]), \
@@ -369,9 +461,17 @@ class AutoGameSessionTests(unittest.TestCase):
         self.session.attach(81)
         self.running.return_value = True
         self.path.write_bytes(b'other game')
-        with patch('core.pubg_settings.monotonic', side_effect=[0, 29.875, 30]), \
+        with patch('core.pubg_settings.monotonic', return_value=0) as clock, \
                 patch('core.pubg_settings.sleep') as sleep, self.assertRaisesRegex(RuntimeError, '仍有 PUBG 进程'):
+            def confirm():
+                clock.return_value = 60  # 用户考虑的时间不占用进程退出的 30 秒。
+                return True
+            def wait(timeout):
+                clock.side_effect = [89.875, 90]
+            self.session.confirm_exit = confirm
+            self.proc.wait.side_effect = wait
             self.session.finish()
+        self.proc.wait.assert_called_once_with(timeout=30)
         sleep.assert_called_once_with(.125)
         self.close.assert_called_once_with(81, win32con.WM_CLOSE, 0, 0)
         self.assertEqual(self.path.read_bytes(), b'other game')
@@ -386,8 +486,11 @@ class AutoGameSessionTests(unittest.TestCase):
 
     def test_f10_starts_session_without_review(self):
         app = DashboardApp.__new__(DashboardApp)
+        app._confirm_game_exit = self.confirm
         bot = app.controller = Mock(running=True)
         with patch('main.AutoGameSession') as session:
+            active = session.return_value
+            active.begin.side_effect = lambda: self.assertIs(active.confirm_exit, self.confirm)
             app._run_auto_session()
         bot.review_damage.assert_not_called()
         bot.run.assert_called_once_with()
@@ -396,6 +499,7 @@ class AutoGameSessionTests(unittest.TestCase):
 
     def test_worker_exception_still_releases_input_before_session_cleanup(self):
         app = DashboardApp.__new__(DashboardApp)
+        app._confirm_game_exit = self.confirm
         bot = app.controller = Mock(running=True)
         bot.run.side_effect = RuntimeError('error')
         with patch('main.AutoGameSession') as session:

@@ -41,12 +41,11 @@ from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
 from core.pubg_settings import AutoGameSession, apply_settings as apply_pubg_settings, game_running, locate_settings, read_values as read_pubg_values
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
-                            JUMP_MODE_LABELS, KEEP_ITEMS_OPTIONS, NO_EXPERIENCE_POINT_OPTIONS,
-                            PERSPECTIVE_OPTIONS, PICKUP_MODE_OPTIONS, REGION_OPTIONS,
-                            TEAM_PLAY_MODE_OPTIONS, LOOK_AT_SKY_OPTIONS, TRAINING_AREAS, StrategySettings,
+                            DAMAGE_MODE_OPTIONS, PERSPECTIVE_OPTIONS, TEAM_PLAY_MODE_OPTIONS,
+                            TRAINING_AREAS, StrategySettings,
                             load_strategy, save_strategy)
-from core.task_plan import (BEIJING, MAP_CODES, POINT_LABELS, REFERENCE, TaskPlan, apply_profile,
-                            load_plan, preview, profiles, read_template, save_plan)
+from core.task_plan import (BEIJING, MAP_CODES, POINT_LABELS, TaskPlan, apply_profile,
+                            load_plan, preview, profiles, read_points, save_plan)
 
 
 class _QueueWriter:
@@ -112,9 +111,9 @@ class DashboardApp:
             self.plan, self.points = load_plan()
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.plan, self.points = TaskPlan(), []
-            self.log_queue.put(f'任务配置读取失败，定时已关闭，请重新载入模板：{exc}')
+            self.log_queue.put(f'任务配置读取失败，定时已关闭，请重新载入点位：{exc}')
         if not self.points:
-            self.log_queue.put('未找到有效的地图点位；自动寻点不可用，请检查本地模板资源。')
+            self.log_queue.put('未找到有效的地图点位；自动寻点不可用，请检查地图点库。')
         self._update_plan_hint()
 
         self.status_var = tk.StringVar(value="准备中")
@@ -464,8 +463,7 @@ class DashboardApp:
         adv_row = tk.Frame(adv, bg=self.PANEL)
         adv_row.pack(anchor="w", padx=12, pady=(0, 4))
         for field, title in (("daily_supply", "每日补给领取"), ("empty_inventory_fallback", "空包补点"),
-                             ("force_resource_fallback", "强制补点"), ("team_mode", "组队"),
-                             ("team_is_leader", "我是队长"), ("circle_loop", "自动跑圈"),
+                             ("force_resource_fallback", "强制补点"), ("circle_loop", "自动跑圈"),
                              ("resource_walk", "资源点连走")):
             var = tk.BooleanVar(value=getattr(s, field))
             self._detail_vars[field] = var
@@ -482,8 +480,7 @@ class DashboardApp:
                  bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat",
                  bd=0).pack(side="left", padx=8, ipady=3)
         self._label(time_row, "HH:MM（北京时间）", 8, self.MUTED).pack(side="left")
-        self._label(adv, "组队信息仅保存设置，不会自动邀请或加入队伍。"
-                          "自动跑圈只使用进圈方式/进圈标点；阶段识别缺失时反跑会等待，不盲跑。"
+        self._label(adv, "自动跑圈只使用进圈方式/进圈标点；阶段识别缺失时反跑会等待，不盲跑。"
                           "资源点连走需单独开启，开启后空包/强制补点才会在大地图标出下一个点位。",
                     8, self.MUTED, wraplength=860, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
 
@@ -494,16 +491,10 @@ class DashboardApp:
         grid = tk.Frame(strat, bg=self.PANEL)
         grid.pack(anchor="w", padx=12, pady=(0, 6))
         rows = (
-            ("region", "区服选择", list(REGION_OPTIONS)),
             ("map_name", "地图", ()),
             ("perspective", "人称选择", list(PERSPECTIVE_OPTIONS)),
-            ("look_at_sky", "抬头看天", list(LOOK_AT_SKY_OPTIONS)),
-            ("jump_mode", "跳伞模式", [JUMP_MODE_LABELS[k] for k in JUMP_MODE_LABELS]),
             ("team_play_mode", "队伍选择", list(TEAM_PLAY_MODE_OPTIONS)),
-            ("pickup_mode", "拾取模式", list(PICKUP_MODE_OPTIONS)),
-            ("no_experience_point_action", "没有经验点位时", list(NO_EXPERIENCE_POINT_OPTIONS)),
-            ("keep_items_mode", "保留物品", list(KEEP_ITEMS_OPTIONS)),
-            ("damage_mode", "打伤害", list(LOOK_AT_SKY_OPTIONS)),
+            ("damage_mode", "打伤害", list(DAMAGE_MODE_OPTIONS)),
             ("circle_entry_mode", "进圈方式", list(CIRCLE_ENTRY_MODE_OPTIONS)),
             ("circle_target_mode", "进圈标点", list(CIRCLE_TARGET_MODE_OPTIONS)),
         )
@@ -511,10 +502,7 @@ class DashboardApp:
             col = (i % 2) * 2
             row = i // 2
             self._label(grid, title, 9, self.MUTED).grid(row=row, column=col, sticky="w", padx=(6, 8), pady=5)
-            if field == "jump_mode":
-                current = JUMP_MODE_LABELS.get(s.jump_mode, JUMP_MODE_LABELS["normal"])
-            else:
-                current = getattr(s, field)
+            current = getattr(s, field)
             var = self._bp_map if field == "map_name" else tk.StringVar(value=current)
             self._detail_vars[field] = var
             combo = ttk.Combobox(grid, textvariable=var, state="readonly", values=options, width=16,
@@ -557,7 +545,7 @@ class DashboardApp:
         self._map_choice.configure(values=names, state='readonly' if names else 'disabled')
         counts = '、'.join(f'{name} {len(groups[name + " · BP"])}' for name in names)
         missing = '、'.join(name for name in MAP_CODES if name not in names)
-        text = f'地图点位：{counts}。' if names else '未载入地图点位，请在任务计划中重新载入模板。'
+        text = f'地图点位：{counts}。' if names else '未载入地图点位，请在任务计划中重新载入点位。'
         if names and missing:
             text += f'{missing}暂无可用点位。'
         self._map_summary.configure(text=text + '与任务计划共用选择，游戏内地图需手动选择。')
@@ -568,7 +556,7 @@ class DashboardApp:
         training = self.run_mode_var.get() == 'test'
         self.details_context.set('细节设置 · 靶场测试' if training else '细节设置 · 全自动挂机')
         self._details_intro.configure(text='训练岛使用独立地图，保存训练目标不会更改全自动地图。' if training else
-                                      '仅普通模式且未组队时可自选队伍。保存后下次启动生效。')
+                                      '仅普通模式可自选队伍。保存后下次启动生效。')
         visible, hidden = (self._training_details, self._auto_details) if training else (
             self._auto_details, self._training_details)
         hidden.pack_forget()
@@ -586,10 +574,7 @@ class DashboardApp:
             # 手动切换时采用新选择；读取旧配置时仍以空包优先。
             clear = "empty_inventory_fallback" if changed == "force_resource_fallback" else "force_resource_fallback"
             vars_[clear].set(False)
-        team = vars_["team_mode"].get()
-        if not team:
-            vars_["team_is_leader"].set(False)
-        locked = team or not vars_["normal_mode"].get()
+        locked = not vars_["normal_mode"].get()
         if locked:
             vars_["team_play_mode"].set("单四模式")
         self._team_choice.configure(state='disabled' if locked else 'readonly')
@@ -599,10 +584,6 @@ class DashboardApp:
         if self.run_mode_var.get() == 'test':
             return replace(self.strategy, training_area=vars_['training_area'].get()).validate()
         data = {field: vars_[field].get() for field in vars_ if field in StrategySettings.__dataclass_fields__}
-        # 下拉里「跳伞模式」显示中文，存英文枚举
-        label_to_mode = {v: k for k, v in JUMP_MODE_LABELS.items()}
-        if data.get("jump_mode") in label_to_mode:
-            data["jump_mode"] = label_to_mode[data["jump_mode"]]
         data['training_area'] = self.strategy.training_area
         return StrategySettings(**data).validate()
 
@@ -611,7 +592,7 @@ class DashboardApp:
             settings = self._collect_details()
             plan = replace(self.plan, profile=f'{settings.map_name} · BP')
             if plan != self.plan and not profiles(self.points).get(plan.profile):
-                raise ValueError('该地图没有可用点位，请先在任务计划中载入并保存模板')
+                raise ValueError('该地图没有可用点位，请先在任务计划中载入并保存点位')
             save_strategy(settings)
             if plan != self.plan:
                 try:
@@ -646,8 +627,6 @@ class DashboardApp:
             if field == 'map_name' or (field == 'training_area') != (self.run_mode_var.get() == 'test'):
                 continue
             value = getattr(defaults, field, None)
-            if field == "jump_mode":
-                value = JUMP_MODE_LABELS[value]
             if value is not None:
                 var.set(value)
         self._sync_detail_toggles()
@@ -931,9 +910,6 @@ class DashboardApp:
         def render(*_):
             name = f'{profile.get()} · BP'
             targets = groups.get(name, [])
-            code = MAP_CODES.get(profile.get())
-            missing = code and [suffix for suffix in ('ai', 'guo')
-                                if not (REFERENCE/'client_files'/'images'/f'{code}-{suffix}.bmp').is_file()]
             try:
                 image = preview(name, targets)
             except OSError as exc:
@@ -947,8 +923,6 @@ class DashboardApp:
                 counts = [f'{label} {sum(t["kind"] == kind for t in targets)}'
                           for kind, label in POINT_LABELS.items() if any(t['kind'] == kind for t in targets)]
                 summary = f'{len(targets)} 个点位  ·  ' + ' / '.join(counts)
-            if missing:
-                summary += f'  ·  缺少 {", ".join(missing)} 图层，显示网格预览'
             caption.configure(text=summary)
 
         profile.trace_add('write', render)
@@ -957,23 +931,20 @@ class DashboardApp:
         def close():
             self.main_tabs.select(self.home_page)
 
-        def reload_template():
+        def reload_points():
             nonlocal points, groups
             try:
-                defaults, imported = read_template(include_extra=True)
+                imported = read_points(include_extra=True)
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                note.configure(text=f'模板读取失败：{exc}')
+                note.configure(text=f'点位读取失败：{exc}')
                 return
             points, groups = imported, profiles(imported)
             names = self._bp_maps(groups)
             picker.configure(values=names)
             if names and profile.get() not in names:
                 profile.set(names[0])
-            for var, value in ((start, defaults.start), (stop, defaults.stop), (grace, defaults.graceMinutes),
-                               (interval, defaults.fireIntervalSec)):
-                var.set(str(value))
             render()
-            note.configure(text=f'已校验模板并载入 {sum(map(len, groups.values()))} 个点位。')
+            note.configure(text=f'已载入 {sum(map(len, groups.values()))} 个点位。')
 
         def save():
             try:
@@ -995,7 +966,7 @@ class DashboardApp:
             self._append_log(f'任务设置已保存：{self.plan_hint.get()}')
             note.configure(text='已保存。定时立即生效，地图和落地操作下次启动生效。', fg=self.GREEN)
 
-        self._button(actions, '重新载入模板', reload_template).grid(row=0, column=1, padx=(0, 8))
+        self._button(actions, '重新载入点位', reload_points).grid(row=0, column=1, padx=(0, 8))
         self._button(actions, '返回控制台', close).grid(row=0, column=2, padx=(0, 8))
         self._button(actions, '保存设置', save, accent=True).grid(row=0, column=3)
 
@@ -1419,7 +1390,7 @@ class DashboardApp:
 
     def start_auto(self):
         if self.controller and not profiles(self.points).get(self.plan.profile):
-            self._append_log(f'无法启动：{self.plan.map_name} 在模板中没有可用点位，请选择其他地图。')
+            self._append_log(f'无法启动：{self.plan.map_name} 没有可用点位，请选择其他地图。')
             self._set_status('缺少地图点位', '请到任务计划中选择有点位的地图', self.AMBER)
             return
         self._launch_worker("全自动挂机", self._run_auto_session)

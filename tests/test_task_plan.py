@@ -5,14 +5,13 @@ import unittest
 from pathlib import Path
 from datetime import datetime, timezone
 
-from PIL import Image
 from unittest.mock import patch
 
 from logic.bot import PUBGSmartMarkerV9
 
 from core.task_plan import (EXTRA_LIBRARY, merge_landmarks, MAP_CODES, MAP_NAMES, MAP_SIZE, OFFSET_X, REFERENCE,
                             TaskPlan, apply_profile, clean_points, load_plan, preview,
-                            discover_reference, profiles, read_template, save_plan)
+                            discover_reference, profiles, read_points, save_plan)
 
 
 class LandmarkTests(unittest.TestCase):
@@ -31,7 +30,7 @@ class LandmarkTests(unittest.TestCase):
             merged = merge_landmarks(source, library)
             self.assertEqual(merge_landmarks(merged, library), merged)
             self.assertEqual(len(source), 1)
-            self.assertTrue(all(p['resource_path_raw'] is None for p in merged))
+            self.assertTrue(all('resource_path_raw' not in p for p in merged))
             plan = TaskPlan(profile='萨诺 · BP')
             config = Path(folder) / 'plan.json'
             save_plan(plan, merged, config)
@@ -44,17 +43,43 @@ class LandmarkTests(unittest.TestCase):
                              [('house', 378, 435), ('toilet', 792, 593)])
             self.assertEqual(len({p['id'] for p in bot.target_points}), 2)
 
+class IndependentPlanTests(unittest.TestCase):
+    def test_saved_plan_does_not_import_missing_maps_or_routes(self):
+        row = dict(map='泰戈', point_type='bp', point_id=1, x=755, y=280, priority=42)
+        plan = TaskPlan(profile='泰戈 · BP', start='08:23', stop='10:45', last_start='2026-12-20')
+        with tempfile.TemporaryDirectory() as folder, patch('core.task_plan._read_library') as read:
+            path = Path(folder) / 'task_plan.json'
+            for rows in ([], [row], [dict(row, resource_path_raw='unused')]):
+                with self.subTest(rows=rows):
+                    path.write_text(json.dumps(dict(plan.__dict__, points=rows)), encoding='utf-8')
+                    before = path.read_bytes()
+                    loaded, points = load_plan(path)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(loaded, plan)
+                    self.assertEqual(points, [row] if rows else [])
+                    save_plan(loaded, points, path)
+                    self.assertNotIn('resource_path_raw', path.read_text(encoding='utf-8'))
+            read.assert_not_called()
+
+    def test_preview_draws_points_without_external_images(self):
+        with patch('core.task_plan.REFERENCE') as root:
+            image = preview('泰戈 · BP', [dict(x=500, y=500, kind='house')])
+            self.assertEqual(image.size, (324, 324))
+            self.assertEqual(image.getpixel((150, 150)), (85, 188, 255))
+            self.assertFalse(root.mock_calls)
+
+
 @unittest.skipUnless((REFERENCE/'launcher_extracted'/'dianwei.json').is_file(),
                      'optional _unpacked reference files are not present')
 class BundledMapTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.plan, cls.points = read_template()
+        cls.plan, cls.points = TaskPlan(), read_points()
         cls.groups = profiles(cls.points)
 
     @unittest.skipUnless(EXTRA_LIBRARY.is_file(), 'optional local landmark library is not present')
     def test_combined_library_has_six_runnable_maps(self):
-        _, points = read_template(include_extra=True)
+        points = read_points(include_extra=True)
         groups = profiles(points)
         self.assertEqual({key: len(rows) for key, rows in groups.items()},
                          {'艾伦格 · BP': 22, '米拉玛 · BP': 25, '荣都 · BP': 25,
@@ -68,9 +93,7 @@ class BundledMapTests(unittest.TestCase):
             root = Path(folder)
             data = root/'local-assets'/'_unpacked'
             (data/'launcher_extracted').mkdir(parents=True)
-            (data/'files'/'定时调度').mkdir(parents=True)
             (data/'launcher_extracted'/'dianwei.json').write_text('{}', encoding='utf-8')
-            (data/'files'/'定时调度'/'config.json').write_text('{}', encoding='utf-8')
             self.assertEqual(discover_reference(root), data)
 
     def test_all_six_prefixes_and_point_counts_match_reference(self):
@@ -86,28 +109,6 @@ class BundledMapTests(unittest.TestCase):
                 adapted = clean_points([dict(row, map=alias)])
                 self.assertEqual(adapted[0]['map'], name)
                 self.assertEqual((adapted[0]['x'], adapted[0]['y']), (row['x'], row['y']))
-            for layer in ('ai', 'guo'):
-                path = REFERENCE/'client_files'/'images'/f'{code}-{layer}.bmp'
-                with Image.open(path) as image:
-                    self.assertEqual((image.format, image.size), ('BMP', (1080, 1080)))
-
-    def test_reference_route_schema_is_validated_and_preserved(self):
-        point = next(p for p in self.points if any(
-            isinstance(step[0], float) for step in json.loads(p['resource_path_raw'])[4]))
-        original = json.loads(point['resource_path_raw'])
-        self.assertEqual(len(original), 7)
-        self.assertIsInstance(original[4], list)
-        self.assertTrue(all(type(value) is int for value in original[5:7]))
-        cleaned = clean_points([point])[0]
-        self.assertEqual(cleaned['resource_path_raw'], point['resource_path_raw'])
-        self.assertEqual(json.loads(cleaned['resource_path_raw']), original)
-        broken = dict(point, resource_path_raw=json.dumps(original[:6]))
-        with self.assertRaises(ValueError):
-            clean_points([broken])
-        broken_route = json.loads(point['resource_path_raw'])
-        broken_route[4][0][0] = 99
-        with self.assertRaises(ValueError):
-            clean_points([dict(point, resource_path_raw=json.dumps(broken_route))])
 
     def test_profiles_preserve_point_coordinates_and_centered_capture_offset(self):
         point = next(p for p in self.points if p['point_type'] == 'bp')
@@ -140,64 +141,6 @@ class BundledMapTests(unittest.TestCase):
                          {'艾伦格 · BP': 16, '米拉玛 · BP': 7, '荣都 · BP': 16,
                           '萨诺 · BP': 0, '泰戈 · BP': 11, '维寒迪 · BP': 8})
         self.assertTrue(all('经验' not in key and '内置' not in key for key in self.groups))
-
-    def test_legacy_plan_restores_matching_routes_without_changing_user_settings(self):
-        rows = [dict(p) for p in self.points]
-        for row in rows:
-            del row['resource_path_raw']
-        rows[0]['priority'] = 42
-        rows[1]['x'] += 1
-        plan = TaskPlan(profile='泰戈 · BP', start='08:23', stop='10:45', last_start='2026-12-20')
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'task_plan.json'
-            path.write_text(json.dumps(dict(plan.__dict__, points=rows)), encoding='utf-8')
-            before = path.read_bytes()
-            loaded, points = load_plan(path)
-            self.assertEqual(before, path.read_bytes())
-            self.assertEqual(loaded, plan)
-            self.assertEqual(points[0], dict(self.points[0], priority=42))
-            self.assertIsNone(points[1]['resource_path_raw'])
-            self.assertEqual(points[2:], self.points[2:])
-            save_plan(loaded, points, path)
-            with patch('core.task_plan.REFERENCE', Path(folder)/'absent'):
-                self.assertEqual(load_plan(path), (plan, points))
-
-    def test_single_map_cache_restores_only_missing_bp_maps(self):
-        point = next(p for p in self.points if p['map'] == '艾伦格' and p['point_type'] == 'bp')
-        custom = dict(point, priority=42)
-        plan = TaskPlan(enabled=True, start='09:45', last_start='2026-12-21')
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'task_plan.json'
-            save_plan(plan, [custom], path)
-            before = path.read_bytes()
-            loaded, points = load_plan(path)
-            self.assertEqual(before, path.read_bytes())
-        self.assertEqual(loaded, plan)
-        self.assertEqual([p for p in points if p['map'] == '艾伦格'], [custom])
-        self.assertEqual([p for p in points if p['map'] != '艾伦格'],
-                         [p for p in self.points if p['map'] != '艾伦格' and p['point_type'] == 'bp'])
-
-    def test_empty_cache_restores_library_but_not_template_switches(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'task_plan.json'
-            path.write_text('{"points": [], "start": "09:45"}', encoding='utf-8')
-            plan, points = load_plan(path)
-        self.assertEqual(plan, TaskPlan(start='09:45'))
-        self.assertEqual(points, self.points)
-
-    def test_invalid_preview_layer_does_not_disable_valid_points(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            for relative in ('files/定时调度/config.json', 'launcher_extracted/dianwei.json'):
-                (root/relative).parent.mkdir(parents=True)
-                (root/relative).write_bytes((REFERENCE/relative).read_bytes())
-            images = root/'client_files'/'images'
-            images.mkdir(parents=True)
-            (images/'alg-ai.bmp').write_bytes(b'broken')
-            plan, points = read_template(root)
-            self.assertEqual(points, self.points)
-            self.assertFalse(plan.enabled or plan.fireEnabled)
-            self.assertEqual(preview(plan.profile, self.groups[plan.profile], root).size, (324, 324))
 
     def test_invalid_saved_profile_recovers_from_reference(self):
         data = dict(self.plan.__dict__, profile='not-a-map', points=self.points)

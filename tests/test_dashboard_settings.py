@@ -27,7 +27,7 @@ class DashboardSettingsTests(unittest.TestCase):
         root.withdraw()
         self.addCleanup(root.destroy)
         points = [dict(map=name, point_type='house' if name == '萨诺' else 'bp',
-                       point_id=1, x=600+i, y=320, priority=0, resource_path_raw=None)
+                       point_id=1, x=600+i, y=320, priority=0)
                   for i, name in enumerate(('艾伦格', '米拉玛', '荣都', '萨诺', '泰戈', '维寒迪'))]
         with patch.object(DashboardApp, '_start_initialize'), patch.object(DashboardApp, '_poll_hotkeys'), \
                 patch('main.load_plan', return_value=(TaskPlan(profile='泰戈 · BP'), points)), \
@@ -75,13 +75,16 @@ class DashboardSettingsTests(unittest.TestCase):
         self.assertFalse(self.app._collect_details().force_resource_fallback)
 
     def test_team_lock_and_reset_preserve_planned_map(self):
-        self.options['组队'].invoke()
-        self.options['我是队长'].invoke()
-        self.assertTrue(self.app._collect_details().team_is_leader)
-        self.assertTrue(self.app._team_choice.instate(['disabled']))
-        self.options['组队'].invoke()
-        self.assertFalse(self.app._collect_details().team_is_leader)
-        self.options['竞技模式'].invoke()
+        retired = {'team_mode', 'team_is_leader', 'pickup_mode', 'no_experience_point_action',
+                   'region', 'look_at_sky', 'jump_mode', 'keep_items_mode'}
+        self.assertTrue(retired.isdisjoint(self.app._detail_vars))
+        self.assertTrue({'组队', '我是队长'}.isdisjoint(self.options))
+        self.app._detail_vars['team_play_mode'].set('单双模式')
+        self.assertEqual(self.app._collect_details().team_play_mode, '单双模式')
+        for mode in ('竞技模式', '街机模式'):
+            self.options[mode].invoke()
+            self.assertTrue(self.app._team_choice.instate(['disabled']))
+            self.assertEqual(self.app._collect_details().team_play_mode, '单四模式')
         self.app._reset_details()
         self.assertTrue(self.app._team_choice.instate(['readonly', '!disabled']))
         self.assertEqual(self.app._collect_details(), StrategySettings(map_name='泰戈'))

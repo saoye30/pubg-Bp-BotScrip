@@ -160,37 +160,6 @@ class VisionMixin:
         except (OSError, cv2.error):
             return None
 
-    def _map_labels(self, screen, threshold):
-        """旧闹钟未命中时，同时核对地图图例和战绩栏，不靠单个通用词判断开图。"""
-        if not hasattr(self, '_map_label_templates'):
-            from core.task_plan import REFERENCE
-            folder = REFERENCE / 'client_files' / 'images'
-            self._map_label_templates = []
-            for name in ('特殊空投补给箱', '淘汰', '助攻'):
-                image = self._load_img(folder / f'地图打开-{name}.png')
-                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image is not None else None
-                # 常量模板在 TM_CCOEFF_NORMED 下会处处满分。
-                self._map_label_templates.append(gray if gray is not None and np.ptp(gray) else None)
-        legend, *stats = self._map_label_templates
-        if legend is None or not any(t is not None for t in stats):
-            return False, 0., None
-        gray = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
-
-        def match(template):
-            if template is None or any(a > b for a, b in zip(template.shape, gray.shape)):
-                return 0., None
-            scores = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-            _, score, _, (x, y) = cv2.minMaxLoc(scores)
-            return score, (x + template.shape[1] // 2, y + template.shape[0] // 2)
-
-        score, center = match(legend)
-        if score >= threshold:
-            for stat in stats:
-                other, _ = match(stat)
-                if other >= threshold:
-                    return True, min(score, other), center
-        return False, 0., None
-
     def loading_visible(self, screen, info):
         template = getattr(self, 'loading_template', None)
         if template is None or screen is None or info is None:
@@ -204,16 +173,6 @@ class VisionMixin:
             return False
 
     def find_image(self, screen, template_name, custom_thresh=None):
-        result = self._find_primary_image(screen, template_name, custom_thresh)
-        if (template_name == 'naozhong' and not result[0] and screen is not None
-                and screen.size and screen.ndim == 3 and screen.shape[2] in (3, 4)
-                and screen.dtype == np.uint8):
-            fallback = self._map_labels(screen, max(.90, custom_thresh or 0.))
-            if fallback[0]:
-                return fallback
-        return result
-
-    def _find_primary_image(self, screen, template_name, custom_thresh):
         # 动态懒加载新增的 confirm2.png
         if template_name == 'confirm2' and not hasattr(self, 'confirm2_template'):
             self.confirm2_template = self._load_img('confirm2.png')

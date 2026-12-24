@@ -12,10 +12,8 @@ from core.strategy import (CIRCLE_ENTRY_MODE_TO_REVERSE_PHASES, CIRCLE_ENTRY_MOD
                            TEAM_PLAY_MODE_OPTIONS, circle_reverse_phases, choose_next_point,
                            default_settings, is_team_mode_forced_squad, load_strategy,
                            normalize_circle_entry_mode, normalize_circle_target_mode,
-                           normalize_jump_mode, normalize_pickup_mode, normalize_team_play_mode,
-                           pre_start_clicks, resolve_circle_entry_mode,
-                           resolve_point_type, resolve_resource_fallback_mode,
-                           resolve_team_mode, save_strategy, team_play_mode_locked)
+                           normalize_team_play_mode, pre_start_clicks, resolve_resource_fallback_mode,
+                           save_strategy, team_play_mode_locked)
 from core.daily_supply import DailySupplyGate, DailySupplyRunner, CLAIM_ROI, CLOSE_ROI
 from core.prestart import PreStartSetup
 
@@ -48,17 +46,6 @@ class CircleRuleTests(unittest.TestCase):
         for raw, expected in cases.items():
             self.assertEqual(normalize_circle_target_mode(raw), expected, raw)
 
-    def test_premium_experience_forces_first_phase_reverse(self):
-        self.assertEqual(resolve_circle_entry_mode('premium', '经验模式', '四阶段反跑'), '一阶段反跑')
-        self.assertEqual(resolve_circle_entry_mode('premium', '经验模式', '原地等死'), '一阶段反跑')
-        self.assertEqual(resolve_circle_entry_mode('premium', '经验模式', None), '一阶段反跑')
-        self.assertEqual(resolve_circle_entry_mode('premium', '仅BP模式', '原地等死'), '原地等死')
-        self.assertEqual(resolve_circle_entry_mode('standard', '经验模式', '四阶段反跑'), '四阶段反跑')
-        self.assertEqual(resolve_point_type('premium', '经验模式'), 'exp')
-        self.assertEqual(resolve_point_type('standard', '经验模式'), 'bp')
-        self.assertEqual(resolve_point_type('premium', '仅BP模式'), 'bp')
-
-
 class FallbackRuleTests(unittest.TestCase):
     def test_empty_fallback_wins_when_both_enabled(self):
         self.assertEqual(resolve_resource_fallback_mode(False, False), 'off')
@@ -80,17 +67,6 @@ class TeamRuleTests(unittest.TestCase):
         self.assertEqual([is_team_mode_forced_squad(n, c) for n in (False, True) for c in (False, True)],
                          [True, True, False, True])
 
-    def test_resolve_team_mode_truth_table(self):
-        # 普通 + 未组队：自选；竞技/街机/组队：强制单四
-        self.assertEqual(resolve_team_mode('单人模式', False, False, True), '单人')
-        self.assertEqual(resolve_team_mode('单双模式', False, False, True), '单双')
-        self.assertEqual(resolve_team_mode('单四模式', False, False, True), '单四')
-        self.assertEqual(resolve_team_mode('单人模式', False, True, True), '单四')
-        self.assertEqual(resolve_team_mode('单人模式', True, False, True), '单四')
-        self.assertEqual(resolve_team_mode('单双模式', False, False, False), '单四')
-        self.assertEqual(resolve_team_mode('单双', False, False, True), '单双')
-        self.assertEqual(resolve_team_mode('', False, False, True), '单四')
-
     def test_team_lock_by_mode(self):
         self.assertFalse(team_play_mode_locked(StrategySettings()))
         self.assertTrue(team_play_mode_locked(StrategySettings(normal_mode=False, competitive_mode=True)))
@@ -100,10 +76,6 @@ class TeamRuleTests(unittest.TestCase):
         self.assertEqual(normalize_team_play_mode('单四'), '单四模式')
         self.assertEqual(normalize_team_play_mode(''), '单四模式')
         self.assertEqual(normalize_team_play_mode(None), '单四模式')
-        self.assertEqual(normalize_jump_mode('高飘'), 'normal')
-        self.assertEqual(normalize_jump_mode('high_glide'), 'high_glide')
-        self.assertEqual(normalize_pickup_mode('经验'), '仅BP模式')
-        self.assertEqual(normalize_pickup_mode('经验模式'), '经验模式')
 
 
 class PreStartClickTests(unittest.TestCase):
@@ -113,13 +85,9 @@ class PreStartClickTests(unittest.TestCase):
             ('第三人称', (153, 628)),
             ('单四模式', (364, 679)), ('地图切换', (387, 732))])
 
-    def test_normal_can_pick_team_when_not_party(self):
+    def test_normal_can_pick_team(self):
         clicks = pre_start_clicks(StrategySettings(team_play_mode='单双模式'))
         self.assertIn(('单双模式', (229, 680)), clicks)
-
-    def test_normal_with_party_forces_squad(self):
-        clicks = pre_start_clicks(StrategySettings(team_mode=True, team_play_mode='单人模式'))
-        self.assertIn(('单四模式', (364, 679)), clicks)
 
     def test_competitive_clicks_first_person_and_ranked_team(self):
         clicks = pre_start_clicks(StrategySettings(normal_mode=False, competitive_mode=True, perspective='第一人称'))
@@ -136,10 +104,8 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(s.normal_mode and not s.competitive_mode and not s.arcade_mode)
         self.assertEqual(s.daily_supply_time, '09:00')
         self.assertTrue(s.daily_supply and s.empty_inventory_fallback and not s.force_resource_fallback)
-        self.assertFalse(s.team_mode)
         self.assertEqual((s.circle_entry_mode, s.circle_target_mode), ('四阶段反跑', '毒圈边'))
         self.assertEqual(s.team_play_mode, '单四模式')
-        self.assertEqual(s.point_type, 'bp')
 
     def test_validate_rejects_bad_values(self):
         with self.assertRaises(ValueError):
@@ -149,14 +115,28 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             StrategySettings(circle_entry_mode='瞎填').validate()
         with self.assertRaises(ValueError):
-            StrategySettings(region='火星').validate()
+            StrategySettings(team_play_mode='无效').validate()
         with self.assertRaises(ValueError):
             StrategySettings(secondary_password='12 34').validate()
+
+    def test_retired_settings_are_ignored_without_resetting_active_options(self):
+        old = dict(team_mode=True, team_is_leader=True, pickup_mode='经验模式',
+                   no_experience_point_action='返回大厅', region='欧服', look_at_sky='是',
+                   jump_mode='high_glide', keep_items_mode='绷带和急救包')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'strategy_settings.json'
+            path.write_text(json.dumps(dict(old, team_play_mode='单双模式', daily_supply_time='15:37')),
+                            encoding='utf-8')
+            settings = load_strategy(path)
+            self.assertEqual(settings, StrategySettings(team_play_mode='单双模式', daily_supply_time='15:37'))
+            self.assertIn(('单双模式', PRE_START_CLICK_POINTS['team_duo']), pre_start_clicks(settings))
+            save_strategy(settings, path)
+            self.assertTrue(old.keys().isdisjoint(json.loads(path.read_text(encoding='utf-8'))))
 
     def test_save_load_roundtrip_and_corrupt_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'strategy_settings.json'
-            s = StrategySettings(competitive_mode=True, normal_mode=False, team_mode=True,
+            s = StrategySettings(competitive_mode=True, normal_mode=False,
                                  team_play_mode='单人模式', circle_entry_mode='五阶段反跑')
             save_strategy(s, path)
             self.assertEqual(load_strategy(path), s)

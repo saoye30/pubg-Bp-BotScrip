@@ -103,7 +103,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.observe_error = ''
         self._monitor_focus = False
         self._pause_generation = 0
-        # 细节设置（模式/补给/补点/组队/进圈等）由控制台在启动前写入
+        # 细节设置（模式/补给/补点/队伍选择/进圈等）由控制台在启动前写入
         self.strategy = StrategySettings()
         self._daily_gate = DailySupplyGate()
         self._daily_runner = DailySupplyRunner(self)

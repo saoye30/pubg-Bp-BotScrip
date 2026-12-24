@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""细节设置与策略规则（按解包引擎的黑盒行为复刻）。
-
-这里的每个归一化/映射函数都对应原版引擎里同名函数的行为：
-- 进圈方式：原地等死/持续进圈/一~五阶段反跑 -> 反跑阶段 元组
-- 进圈标点：毒圈边 / 毒圈中点（含别名归一）
-- 资源回退：空包补点优先于强制补点（两者同时开 -> empty_only）
-- 队伍模式：只有「普通模式 + 未组队」允许自选 单人/单双/单四，其余强制单四
-- 拾取/经验/保留物品/跳伞/抬头看天/视角/区服/地图 等选择项
-界面坐标为 1920×1080 虚拟坐标，与游戏客户区按比例换算。
-"""
+"""控制台策略、参数校验与开局选项。"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
@@ -33,12 +24,7 @@ CIRCLE_TARGET_MODE_OPTIONS = ('毒圈边', '毒圈中点')
 TEAM_PLAY_MODE_OPTIONS = ('单人模式', '单双模式', '单四模式')
 TEAM_PLAY_MODE_DEFAULT = '单四模式'
 PERSPECTIVE_OPTIONS = ('第一人称', '第三人称')
-JUMP_MODE_LABELS = {'normal': '正常跳伞', 'high_glide': '高飘'}
-PICKUP_MODE_OPTIONS = ('仅BP模式', '经验模式')
-NO_EXPERIENCE_POINT_OPTIONS = ('使用BP点位继续', '返回大厅')
-KEEP_ITEMS_OPTIONS = ('仅绷带', '绷带和急救包')
-LOOK_AT_SKY_OPTIONS = ('否', '是')
-REGION_OPTIONS = ('亚服', '东南亚', '欧服', '俄服', '韩服', '其他')
+DAMAGE_MODE_OPTIONS = ('否', '是')
 
 # 与原版引擎一致的常量
 CIRCLE_ENTRY_MODE_TO_REVERSE_PHASES = {
@@ -138,42 +124,6 @@ def team_play_mode_locked(settings):
     return bool(settings.competitive_mode or settings.arcade_mode)
 
 
-def resolve_team_mode(team_play_mode, competitive, party_mode, normal):
-    """原版 _team_mode：仅「普通 + 未组队」允许自选，其余强制单四。"""
-    raw = normalize_team_play_mode(team_play_mode)
-    if normal and not competitive and not party_mode:
-        return TEAM_PLAY_MODE_TO_ENGINE[raw]
-    return '单四'
-
-
-def normalize_jump_mode(raw):
-    return raw if raw in JUMP_MODE_LABELS else 'normal'
-
-
-def normalize_pickup_mode(raw):
-    return raw if raw in PICKUP_MODE_OPTIONS else '仅BP模式'
-
-
-def normalize_keep_items_mode(raw):
-    return raw if raw in KEEP_ITEMS_OPTIONS else '仅绷带'
-
-
-def normalize_no_experience_point_action(raw):
-    return raw if raw in NO_EXPERIENCE_POINT_OPTIONS else '使用BP点位继续'
-
-
-def resolve_point_type(edition, pickup_mode):
-    """只有高级版（premium）+ 经验模式才使用经验点，否则一律 BP 点。"""
-    return 'exp' if edition == 'premium' and pickup_mode == '经验模式' else 'bp'
-
-
-def resolve_circle_entry_mode(edition, pickup_mode, saved_mode):
-    """高级版 + 经验模式固定一阶段反跑；其余保留所选值。"""
-    if edition == 'premium' and pickup_mode == '经验模式':
-        return '一阶段反跑'
-    return normalize_circle_entry_mode(saved_mode)
-
-
 def game_mode_value(settings):
     """模式开关 -> 原版 pre_start_main_mode 取值（普通/竞技/无）。"""
     if settings.arcade_mode:
@@ -200,7 +150,7 @@ def pre_start_clicks(settings):
         clicks.append(('第一人称', PRE_START_CLICK_POINTS['normal_first_person']))
     else:
         clicks.append(('第三人称', PRE_START_CLICK_POINTS['normal_third_person']))
-    forced = is_team_mode_forced_squad(settings.normal_mode, settings.competitive_mode) or settings.team_mode
+    forced = is_team_mode_forced_squad(settings.normal_mode, settings.competitive_mode)
     if forced:
         team = '单四'
     else:
@@ -247,17 +197,9 @@ class StrategySettings:
     daily_supply_time: str = '09:00'
     empty_inventory_fallback: bool = True
     force_resource_fallback: bool = False
-    team_mode: bool = False
-    team_is_leader: bool = False
     # 地图与策略
-    region: str = '亚服'
     map_name: str = '艾伦格'
     perspective: str = '第三人称'
-    look_at_sky: str = '否'
-    jump_mode: str = 'normal'
-    pickup_mode: str = '仅BP模式'
-    no_experience_point_action: str = '使用BP点位继续'
-    keep_items_mode: str = '仅绷带'
     damage_mode: str = '否'
     circle_entry_mode: str = '四阶段反跑'
     circle_target_mode: str = '毒圈边'
@@ -273,7 +215,7 @@ class StrategySettings:
         if any(type(m) is not bool for m in modes) or sum(bool(m) for m in modes) != 1:
             raise ValueError('模式开关必须且只能开启一个（普通/竞技/街机）')
         for name in ('daily_supply', 'empty_inventory_fallback', 'force_resource_fallback',
-                     'team_mode', 'team_is_leader', 'circle_loop', 'resource_walk'):
+                     'circle_loop', 'resource_walk'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f'{name} 必须为布尔值')
         if not isinstance(self.daily_supply_time, str) or not re.fullmatch(
@@ -281,21 +223,9 @@ class StrategySettings:
             raise ValueError('每日补给时间须为 HH:MM')
         if self.training_area not in TRAINING_AREAS:
             raise ValueError('训练岛目标无效')
-        if self.region not in REGION_OPTIONS:
-            raise ValueError('区服无效')
         if self.perspective not in PERSPECTIVE_OPTIONS:
             raise ValueError('人称选择无效')
-        if self.look_at_sky not in LOOK_AT_SKY_OPTIONS:
-            raise ValueError('抬头看天取值无效')
-        if self.jump_mode not in JUMP_MODE_LABELS:
-            raise ValueError('跳伞模式无效')
-        if self.pickup_mode not in PICKUP_MODE_OPTIONS:
-            raise ValueError('拾取模式无效')
-        if self.no_experience_point_action not in NO_EXPERIENCE_POINT_OPTIONS:
-            raise ValueError('无经验点动作无效')
-        if self.keep_items_mode not in KEEP_ITEMS_OPTIONS:
-            raise ValueError('保留物品模式无效')
-        if self.damage_mode not in LOOK_AT_SKY_OPTIONS:
+        if self.damage_mode not in DAMAGE_MODE_OPTIONS:
             raise ValueError('打伤害取值无效')
         if self.circle_entry_mode not in CIRCLE_ENTRY_MODE_OPTIONS:
             raise ValueError('进圈方式无效')
@@ -319,10 +249,6 @@ class StrategySettings:
     @property
     def resource_fallback_mode(self):
         return resolve_resource_fallback_mode(self.empty_inventory_fallback, self.force_resource_fallback)
-
-    @property
-    def point_type(self):
-        return resolve_point_type('standard', self.pickup_mode)
 
     def switcher(self, field, value):
         """返回一个改了某个字段的新设置（模式字段互斥切换）。"""

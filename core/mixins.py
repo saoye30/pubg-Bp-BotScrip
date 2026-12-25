@@ -15,6 +15,7 @@ from config import Config
 from core.camera import camera_steps, play_motion
 from core.display import client_area, content_rect, find_pubg_window, map_to_virtual, match_hud_template, normalize_frame, screen_point
 from core.flight import detect_flight_segment
+from core.window_focus import has_keyboard_focus, request_keyboard_focus
 from core.secondary_password import PasswordMixin
 from core.aim import HumanAim
 from core import humanize
@@ -26,43 +27,56 @@ class WindowMixin:
     find_pubg_window = staticmethod(find_pubg_window)
 
     def bring_pubg_to_front(self):
-        """恢复 PUBG 窗口并请求前台焦点，不跨线程附加输入队列。"""
+        """恢复已核验的游戏窗口，确认前台和键盘焦点，启动时可用 UIA 补一次请求。"""
         hwnd = self.find_pubg_window()
         self.pubg_hwnd = hwnd
         if not hwnd:
             print("暂未找到 PUBG 窗口，可能正在加载或窗口已关闭。")
             return False
 
-        try:
-            if not win32gui.IsWindow(hwnd):
-                return False
-            if win32gui.GetForegroundWindow() == hwnd and not win32gui.IsIconic(hwnd):
+        def active():
+            return self.running and not self.is_paused and win32gui.IsWindow(hwnd)
+
+        def focused():
+            if (active() and win32gui.GetForegroundWindow() == hwnd
+                    and not win32gui.IsIconic(hwnd) and has_keyboard_focus(hwnd)):
                 self._focus_warning_hwnd = None
                 return True
+            return False
 
-            # 只恢复最小化窗口；SW_RESTORE 不会像 TOPMOST 方案那样改变全局置顶状态。
+        try:
+            if not active():
+                return False
+            if focused():
+                return True
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(.12)
+                if focused():
+                    return True
 
-            # Windows 前台锁可能拒绝后台线程抢焦点。直接请求并核验结果，
-            # 不调用 AttachThreadInput（在不同完整性级别/桌面下会触发拒绝访问）。
             for attempt in range(3):
+                if not active():
+                    return False
                 try:
                     win32gui.BringWindowToTop(hwnd)
-                except Exception:
+                except (win32gui.error, OSError):
                     pass
                 try:
                     win32gui.SetForegroundWindow(hwnd)
-                except Exception:
+                except (win32gui.error, OSError):
                     pass
                 time.sleep(.06 if attempt < 2 else .02)
-                if win32gui.GetForegroundWindow() == hwnd:
-                    self._focus_warning_hwnd = None
+                if focused():
                     return True
 
-            if getattr(self, '_focus_warning_hwnd', None) != hwnd:
-                print('⚠️ Windows 暂未允许 PUBG 获取前台焦点。请手动单击游戏窗口后再继续；未启用强制置顶。')
+            # 仅在启动阶段使用备用方式。窗口可能已在加载期间被替换，先重新核验。
+            if not self._monitor_focus and self.find_pubg_window() == hwnd and active():
+                request_keyboard_focus(hwnd)
+                if focused():
+                    return True
+            if active() and getattr(self, '_focus_warning_hwnd', None) != hwnd:
+                print('⚠️ PUBG 尚未获得焦点，正在等待游戏窗口就绪。')
                 self._focus_warning_hwnd = hwnd
             return False
         except Exception as exc:
@@ -446,16 +460,24 @@ class ActionMixin(PasswordMixin):
                 return False
             print('已向 Steam 发送 PUBG 启动请求，等待 TslGame.exe 游戏窗口。')
 
-        # 循环 75 次，每次休息 2 秒，最多 150 秒
+        # 焦点复核时间计入下一轮的 2 秒轮询间隔。
+        poll_delay = 2.
+        focus_check_delay = .35
         for i in range(75):
-            if not self._wait_while_running(2):
+            if not self._wait_while_running(poll_delay):
                 return False
 
-            # 尝试把游戏拉到前台，如果成功说明窗口已经创建出来了
+            poll_delay = 2.
             if self.bring_pubg_to_front():
                 session = getattr(self, 'game_session', None)
                 if session is not None:
                     session.attach(self.pubg_hwnd)
+                # Steam 启动画面切换时可能只短暂获得前台。交接前复核，不触发运行期失焦暂停。
+                poll_delay -= focus_check_delay
+                if not self._wait_while_running(focus_check_delay):
+                    return False
+                if not self._game_in_foreground() or not has_keyboard_focus(self.pubg_hwnd):
+                    continue
                 # 靶场和已有游戏由各自的主循环检查弹窗，不在此处猜测界面。
                 if running or window_only:
                     return self.running

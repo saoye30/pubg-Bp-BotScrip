@@ -3,11 +3,42 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import win32con
 from PIL import Image
 
 from core.display import (ClientArea, client_area, content_rect, describe_window, find_pubg_window,
                           map_to_virtual, map_view, normalize_frame, screen_point)
 from core.mixins import MathMixin, WindowMixin
+from core.window_focus import has_keyboard_focus, request_keyboard_focus
+
+
+class KeyboardFocusTests(unittest.TestCase):
+    def test_keyboard_focus_must_belong_to_the_active_game_or_its_child(self):
+        def query(thread, info):
+            self.assertEqual(thread, 0)
+            info._obj.hwndActive, info._obj.hwndFocus = active, focus
+            return True
+
+        with patch('core.window_focus.ctypes.windll.user32.GetGUIThreadInfo', side_effect=query), \
+                patch('core.window_focus.win32gui.IsChild', side_effect=lambda parent, child: child == 13):
+            for active, focus, expected in [(12, 12, True), (12, 13, True), (12, None, False),
+                                             (12, 99, False), (99, 12, False)]:
+                self.assertEqual(has_keyboard_focus(12), expected)
+
+    def test_uia_releases_node_and_com_when_request_fails(self):
+        def from_handle(hwnd, node):
+            self.assertEqual(hwnd.value, 12)
+            node._obj.value = 17
+            return 0
+
+        with patch('core.window_focus.ctypes.WinDLL') as dll, patch('core.window_focus.pythoncom') as com:
+            uia = dll.return_value
+            uia.UiaNodeFromHandle.side_effect = from_handle
+            uia.UiaSetFocus.side_effect = OSError('unavailable')
+            with self.assertRaises(OSError):
+                request_keyboard_focus(12)
+            uia.UiaNodeRelease.assert_called_once_with(uia.UiaSetFocus.call_args.args[0])
+            com.CoUninitialize.assert_called_once_with()
 
 
 class DisplayTests(unittest.TestCase):
@@ -23,6 +54,10 @@ class DisplayTests(unittest.TestCase):
         self.monitor.return_value = {'Monitor': (0, 0, 1920, 1080), 'Flags': 1}
         self.grab = self.enterContext(patch('core.mixins.ImageGrab.grab'))
         self.bot = WindowMixin()
+        self.bot.running, self.bot.is_paused = True, False
+        self.bot._monitor_focus = False
+        self.has_focus = self.enterContext(patch('core.mixins.has_keyboard_focus', return_value=True))
+        self.focus = self.enterContext(patch('core.mixins.request_keyboard_focus'))
         self.bot.pubg_hwnd, self.bot.MAP_SIZE = 12, 1080
 
     def test_discovery_rejects_dashboard_explorer_and_title_only_matches(self):
@@ -43,6 +78,56 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(find_pubg_window(), 5)
             self.gui.IsWindowVisible.side_effect = lambda h: h != 5
             self.assertEqual(find_pubg_window(), 0)
+
+    def test_startup_falls_back_to_window_focus_without_mouse_input(self):
+        self.bot.find_pubg_window = lambda: 12
+        with patch('core.mixins.win32gui') as gui, patch('core.mixins.time.sleep'), \
+                patch('core.mixins.win32api.mouse_event') as mouse:
+            gui.IsWindow.return_value = True
+            gui.IsIconic.return_value = False
+            gui.GetForegroundWindow.return_value = 99
+            gui.error = OSError
+            gui.SetForegroundWindow.side_effect = OSError('foreground denied')
+            self.focus.side_effect = lambda hwnd: setattr(gui.GetForegroundWindow, 'return_value', hwnd)
+            self.assertTrue(self.bot.bring_pubg_to_front())
+            self.focus.assert_called_once_with(12)
+            mouse.assert_not_called()
+            gui.SetWindowPos.assert_not_called()
+
+    def test_foreground_without_keyboard_focus_is_not_ready(self):
+        self.bot.find_pubg_window = lambda: 12
+        self.has_focus.return_value = False
+        with patch('core.mixins.win32gui') as gui, patch('core.mixins.time.sleep'):
+            gui.IsWindow.return_value = True
+            gui.IsIconic.return_value = False
+            gui.GetForegroundWindow.return_value = 12
+            self.assertFalse(self.bot.bring_pubg_to_front())
+            self.focus.assert_called_once_with(12)
+
+    def test_restore_minimized_game_does_not_request_focus_again_if_already_active(self):
+        self.bot.find_pubg_window = lambda: 12
+        with patch('core.mixins.win32gui') as gui, patch('core.mixins.time.sleep'):
+            gui.IsWindow.return_value = True
+            gui.IsIconic.side_effect = [True, False]
+            gui.GetForegroundWindow.side_effect = [99, 12]
+            self.assertTrue(self.bot.bring_pubg_to_front())
+            gui.ShowWindow.assert_called_once_with(12, win32con.SW_RESTORE)
+            gui.SetForegroundWindow.assert_not_called()
+            self.focus.assert_not_called()
+
+    def test_no_fallback_on_replaced_window_or_stopped_startup(self):
+        with patch('core.mixins.win32gui') as gui, patch('core.mixins.time.sleep') as sleep:
+            gui.IsWindow.return_value = True
+            gui.IsIconic.return_value = False
+            gui.GetForegroundWindow.return_value = 99
+            self.bot.find_pubg_window = iter([12, 13]).__next__
+            self.assertFalse(self.bot.bring_pubg_to_front())
+            self.bot.find_pubg_window = lambda: 12
+            gui.SetForegroundWindow.reset_mock()
+            sleep.side_effect = lambda _: setattr(self.bot, 'running', False)
+            self.assertFalse(self.bot.bring_pubg_to_front())
+            gui.SetForegroundWindow.assert_called_once_with(12)
+            self.focus.assert_not_called()
 
     def test_bring_pubg_to_front_uses_verified_foreground_request(self):
         self.bot.find_pubg_window = lambda: 12

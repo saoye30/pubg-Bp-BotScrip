@@ -31,6 +31,7 @@ class RunSafetyTests(unittest.TestCase):
         self.processes = self.enterContext(patch('core.mixins.psutil.process_iter', return_value=[]))
         self.kill = self.enterContext(patch('core.mixins.os.system'))
         self.launch = self.enterContext(patch('core.mixins.os.startfile'))
+        self.enterContext(patch('core.mixins.has_keyboard_focus', return_value=True))
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
         self.enterContext(patch('logic.bot.win32gui.IsIconic', return_value=False))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
@@ -113,6 +114,48 @@ class RunSafetyTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.bot.bring_pubg_to_front.assert_called_once()
         self.bot.human_key_tap.assert_not_called()
+
+    def check_cold_start_handoff(self, *, window_only, stop=False):
+        bot = self.bot
+        bot.game_session = Mock()
+        bot.bring_pubg_to_front.return_value = True
+        bot.capture_game_screen.return_value = (object(), {})
+        bot.close_activity_popup = Mock(return_value=False)
+        bot.password_dialog = Mock()
+        bot.password_dialog.locate.return_value = True
+
+        def wait(seconds):
+            if seconds > 0 and bot.bring_pubg_to_front.called:
+                if stop:
+                    bot.request_stop()
+                # 第一次激活后焦点又被切走，第二次激活才稳定。
+                self.foreground.return_value = 999 if bot.bring_pubg_to_front.call_count == 1 else 101
+            return bot.running
+
+        bot._wait_while_running = wait
+        self.assertEqual(bot._launch_or_wait_for_pubg(window_only=window_only), not stop)
+        self.launch.assert_called_once()
+        self.assertEqual(bot.bring_pubg_to_front.call_count, 1 if stop else 2)
+        bot.game_session.attach.assert_called_with(101)
+        if window_only or stop:
+            bot.capture_game_screen.assert_not_called()
+        else:
+            bot.capture_game_screen.assert_called_once_with()
+        for action in (bot.human_key_tap, bot.human_key_hold, bot.human_click,
+                       bot.rotate_mouse_raw, self.down, self.up):
+            action.assert_not_called()
+
+    def test_auto_cold_start_rechecks_focus_before_capture(self):
+        self.check_cold_start_handoff(window_only=False)
+
+    def test_training_cold_start_rechecks_focus_before_handoff(self):
+        self.check_cold_start_handoff(window_only=True)
+
+    def test_auto_cold_start_stop_during_focus_wait(self):
+        self.check_cold_start_handoff(window_only=False, stop=True)
+
+    def test_training_cold_start_stop_during_focus_wait(self):
+        self.check_cold_start_handoff(window_only=True, stop=True)
 
     def test_cold_start_without_activity_never_presses_escape(self):
         self.bot.bring_pubg_to_front.return_value = True

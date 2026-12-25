@@ -49,6 +49,3 @@ damage_history.json
 *.afk-backup
 *.manual-backup
 .pubg-afk-*
-
-# 可选本机模型：放 models/v26.onnx 或设置 PUBG_BOT_DAMAGE_MODEL_PATH
-/models/v26.onnx

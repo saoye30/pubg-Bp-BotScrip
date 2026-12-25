@@ -32,14 +32,19 @@ class VisionTests(unittest.TestCase):
                 self.assertGreaterEqual(math.dist(target.world, origin), 8)
                 self.assertGreaterEqual(math.dist(target.pixel, current), 32)
 
-    def test_known_houses_only_on_full_map_and_never_old_point(self):
+    def test_unchanged_textured_map_is_not_a_zoom(self):
+        image = np.zeros((400, 400, 3), np.uint8)
+        cv2.rectangle(image, (110, 90), (290, 310), (110, 191, 210), -1)
+        self.assertIsNone(zoom_ratio(image, (200, 200), image.copy(), (200, 200)))
+
+    def test_known_houses_without_zoomed_roofs_are_not_detail_targets(self):
         image = np.zeros((300, 300, 3), np.uint8)
         points = [dict(x=x, y=150, kind=kind, id=x) for x, kind in
                   [(190, 'bp'), (192, 'toilet'), (194, 'exp'), (201, 'house'), (225, 'house')]]
         origin = (150, 150)
         self.assertIsNone(zoom_ratio(image, origin, image, origin))
         self.assertIsNone(choose_house(image, origin, origin, 2, points, []))
-        self.assertEqual(choose_house(image, origin, origin, 1, points, [(204, 150)]).point_id, 225)
+        self.assertIsNone(choose_house(image, origin, origin, 1, points, [(204, 150)]))
         self.assertIsNone(choose_house(image, origin, origin, 1, points[:3], []))
 
     def test_single_roof_road_and_white_text_not_a_compound(self):
@@ -146,15 +151,15 @@ class MapReplayTests(unittest.TestCase):
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 6, -12])
         self.assertEqual(self.wheel.call_args_list[1].args[1], (540, 540))
 
-    def test_lost_detail_recovers_and_marks_only_after_confirming_overview(self):
+    def test_lost_detail_recovers_overview_but_never_marks_a_region_as_a_roof(self):
         self.bot.target_points = [dict(x=620, y=540, kind='house', id=1)]
         marked = self.base.copy()
         cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)
         with patch('logic.solo.cursor_visible', return_value=True):
             result = self.replay(self.base, self.base, self.ground, self.ground, self.base, marked, marked)
-        self.assertEqual(result.world, (620, 540))
+        self.assertIsNone(result)
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 6, -3, -3])
-        self.bot._click_verified_action.assert_called_once()
+        self.bot._click_verified_action.assert_not_called()
 
     def test_lost_detail_without_cursor_never_scrolls_on_ground(self):
         with patch('logic.solo.cursor_visible', return_value=False):
@@ -179,9 +184,25 @@ class MapReplayTests(unittest.TestCase):
         self.wheel.assert_not_called()
         self.bot._click_verified_action.assert_not_called()
 
+    def test_zoom_uses_original_pin_not_nearby_player(self):
+        route = HouseRoute.from_jump((554, 531), 0)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in
+            (self.base, self.base, self.detail, self.detail, self.detail, self.detail, self.detail, self.base)]
+        self.flow.remark(route)
+        self.assertEqual(self.wheel.call_args_list[1], call(self.info, (554, 531), 6))
+
+    def test_wheel_refuses_to_zoom_if_cursor_missed_pin(self):
+        self.bot.convert_to_screen.return_value = (950, 520)
+        with patch('core.landing_map.win32api.SetCursorPos'), patch('win32gui.GetCursorPos', return_value=(946, 520)), \
+                patch('core.landing_map.win32api.mouse_event') as wheel:
+            self.assertFalse(LandingMap(self.bot)._wheel(self.info, (530, 520), 3))
+        wheel.assert_not_called()
+
     def test_wheel_stops_on_focus_loss(self):
         self.bot._ground_input_allowed.side_effect = [True, True, False]
-        with patch('core.landing_map.win32api.SetCursorPos'), patch('core.landing_map.win32api.mouse_event') as wheel:
+        self.bot.convert_to_screen.return_value = (920, 500)
+        with patch('core.landing_map.win32api.SetCursorPos'), patch('win32gui.GetCursorPos', return_value=(920, 500)), \
+                patch('core.landing_map.win32api.mouse_event') as wheel:
             self.assertFalse(LandingMap(self.bot)._wheel(self.info, (500, 500), -12))
             wheel.assert_called_once()
             self.assertEqual(wheel.call_args.args[3], -120)
@@ -190,8 +211,8 @@ class MapReplayTests(unittest.TestCase):
 class HouseRouteTests(unittest.TestCase):
     def test_lost_arrived_and_stalled_do_not_loop(self):
         route = HouseRoute((100, 100))
-        for index, (distance, visible, timeout) in enumerate([(None, False, 7), (17, True, 1), (80, True, 14)]):
-            now = 20 * index
+        for index, (distance, visible, timeout) in enumerate([(None, False, 7), (None, True, 55), (80, True, 14)]):
+            now = 60 * index
             self.assertTrue(route.due(now))
             route.marked(House((320, 240), (200, 200+index*20)), now)
             self.assertTrue(route.follow(now, distance, visible))
@@ -199,6 +220,20 @@ class HouseRouteTests(unittest.TestCase):
             self.assertFalse(route.follow(now+timeout+1, 50, True))
         self.assertFalse(route.due(1000))
         self.assertEqual(len(route.excluded), 4)
+
+    def test_fine_pin_requires_stable_aligned_arrival_and_leaves_time_to_enter(self):
+        route = HouseRoute()
+        route.marked(House((500, 600), (320, 340)), 0)
+        self.assertTrue(route.follow(1, 18, True, aligned=False))
+        self.assertTrue(route.follow(2, 16, True))
+        self.assertTrue(route.follow(2.4, 16, True))
+        self.assertFalse(route.follow(2.7, 16, True))
+        self.assertTrue(route.at_house)
+        self.assertFalse(route.due(8))
+        self.assertEqual(route.waypoint, (320, 340))
+        route.finish_house(12)
+        self.assertFalse(route.at_house)
+        self.assertTrue(route.due(12))
 
     def test_last_coarse_attempt_can_still_trigger_detail_after_sustained_proximity(self):
         route = HouseRoute(coarse=True)

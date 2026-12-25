@@ -5,7 +5,6 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
-from core import keybinds
 from core.lobby import LobbyTabs
 from core.strategy import StrategySettings
 from logic.bot import PUBGSmartMarkerV9
@@ -20,7 +19,6 @@ class RunSafetyTests(unittest.TestCase):
         bot.pubg_hwnd = 101
         bot._input_lock = threading.RLock()
         bot._ground_keys = None
-        bot.keybinds = dict(keybinds.DEFAULTS)
         bot.bring_pubg_to_front = Mock(return_value=False)
         bot.capture_game_screen = Mock(return_value=(None, None))
         bot.human_key_tap = Mock()
@@ -34,6 +32,7 @@ class RunSafetyTests(unittest.TestCase):
         self.kill = self.enterContext(patch('core.mixins.os.system'))
         self.launch = self.enterContext(patch('core.mixins.os.startfile'))
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
+        self.enterContext(patch('logic.bot.win32gui.IsIconic', return_value=False))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
         self.up = self.enterContext(patch('logic.bot.pydirectinput.keyUp', return_value=True))
 
@@ -245,25 +244,26 @@ class RunSafetyTests(unittest.TestCase):
         bot._human_click.assert_not_called()
         self.assertFalse(bot.running)
 
-    def test_release_failure_preserves_old_binding_for_retry(self):
-        self.bot._ground_keys = {'w': True}
-        self.up.side_effect = [False, True]
-        with patch('core.keybinds.save') as save:
-            with self.assertRaises(RuntimeError):
-                self.bot.apply_keybinds(dict(keybinds.DEFAULTS, move_forward='i'), persist=True)
-            save.assert_not_called()
+    def test_startup_release_failure_stops_and_preserves_only_failed_keys_for_retry(self):
+        self.bot._ground_keys = {'w': True, 'shift': True, 'd': False}
+        self.up.side_effect = [False, True, True]
+        with self.assertRaisesRegex(RuntimeError, '仍有移动键未释放'):
+            self.bot.ensure_keys_released()
         self.assertFalse(self.bot.running)
-        self.assertEqual(self.bot.bind_key('w'), 'w')
-        self.assertTrue(self.bot._ground_keys['w'])
+        self.assertEqual(self.bot._ground_keys, {'w': True, 'shift': False, 'd': False})
         self.bot.request_stop()
-        self.assertEqual(self.up.call_args_list, [call('w', _pause=False)] * 2)
-        self.assertFalse(self.bot._ground_keys['w'])
+        self.assertEqual(self.up.call_args_list, [call(k, _pause=False) for k in ('w', 'shift', 'w')])
+        self.assertFalse(any(self.bot._ground_keys.values()))
 
-    def test_save_failure_does_not_switch_in_memory_binding(self):
-        with patch('core.keybinds.save', side_effect=OSError('disk full')):
-            with self.assertRaises(OSError):
-                self.bot.apply_keybinds(dict(keybinds.DEFAULTS, move_forward='i'), persist=True)
-        self.assertEqual(self.bot.bind_key('w'), 'w')
+    def test_startup_release_is_safe_with_no_keys_or_already_released_keys(self):
+        self.bot.ensure_keys_released()
+        self.up.assert_not_called()
+        self.bot._ground_keys = {'w': False, 'shift': True}
+        self.bot.ensure_keys_released()
+        self.bot.ensure_keys_released()
+        self.up.assert_called_once_with('shift', _pause=False)
+        self.assertFalse(any(self.bot._ground_keys.values()))
+        self.assertTrue(self.bot.running)
 
     def test_mark_requires_coordinates_and_successful_jump(self):
         self.bot.find_best_target = Mock(return_value=({'id': 1, 'name': 'test'}, (2, 3), 50))
@@ -305,7 +305,6 @@ class RunSafetyTests(unittest.TestCase):
     def test_flight_pause_resume_then_stop_releases_keys(self):
         self.prepare_flight()
         bot = self.bot
-        bot.keybinds['move_forward'] = 'i'
         frame = bot.capture_game_screen.return_value
         def capture():
             if bot.capture_game_screen.call_count == 3:
@@ -318,7 +317,7 @@ class RunSafetyTests(unittest.TestCase):
         bot.capture_game_screen.side_effect = capture
         self.assertFalse(bot.execute_ai_bot_behavior(self.window))
         self.assertIsNone(bot._ground_keys)
-        self.assertEqual([c.args[0] for c in self.down.call_args_list].count('i'), 2)
+        self.assertEqual([c.args[0] for c in self.down.call_args_list].count('w'), 2)
         self.assertCountEqual([c.args[0] for c in self.up.call_args_list],
                               [c.args[0] for c in self.down.call_args_list])
         self.assertIn(call('shift', _pause=False), self.up.call_args_list)

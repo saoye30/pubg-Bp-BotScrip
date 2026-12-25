@@ -73,7 +73,9 @@ class YoloOverlay:
                 continue
             x1, y1, x2, y2 = box_to_viewport(row, viewport)
             cls_id, confidence = int(row[5]), float(row[4])
-            if cls_id == 0:
+            if cls_id == -1:
+                color, name = "#42cfff", "人物"
+            elif cls_id == 0:
                 color, name = "#4df5ad", "厕所/建筑"
             elif cls_id == 1:
                 color, name = "#ff6b78", "门"

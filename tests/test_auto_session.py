@@ -50,6 +50,30 @@ class AutoGameSessionTests(unittest.TestCase):
         self.session.finish()
         self.assertEqual(self.path.read_bytes(), self.original)
 
+    def test_task_keys_are_temporary_and_recovery_accepts_old_backups_but_not_edited_keys(self):
+        self.session.finish()
+        original = self.original.replace(b'[Other]', b'CustomInputSettins=(ActionKeyList=((Key=G)),AxisKeyList=())\r\n[Other]')
+        self.path.write_bytes(original)
+        session = AutoGameSession(self.path)
+        session.begin()
+        try:
+            self.assertIn(b'ActionKeyList=()', self.path.read_bytes())
+            self.assertEqual(session.backup.read_bytes(), original)
+        finally:
+            session.finish()
+        self.assertEqual(self.path.read_bytes(), original)
+        session.backup.write_bytes(original)
+        legacy = fixed_config(original, (2560, 1440), default_keys=False)
+        self.assertIn(b'Key=G', legacy)
+        self.path.write_bytes(legacy.replace(b'Key=G', b'Key=J'))
+        with self.assertRaises(ProfileRecoveryError):
+            AutoGameSession(self.path).recover_pending()
+        self.assertEqual(session.backup.read_bytes(), original)
+        self.assertIn(b'Key=J', self.path.read_bytes())
+        self.path.write_bytes(legacy)
+        self.assertTrue(AutoGameSession(self.path).recover_pending())
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_monitor_changes_between_tasks_and_each_task_restores_the_original(self):
         self.session.finish()
         for size, mode in [((2560, 1440), '2'), ((3840, 2160), '2'), ((1920, 1200), '2'),

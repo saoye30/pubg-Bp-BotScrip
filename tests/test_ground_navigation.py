@@ -136,11 +136,11 @@ class HotkeyTests(unittest.TestCase):
         app.test_btn.cget.return_value = 'normal'
         app.auto_btn = Mock()
         app.auto_btn.cget.return_value = 'normal'
-        app.controller = Mock(keybinds={}, running=True, is_paused=False)
+        app.controller = Mock(running=True, is_paused=False)
         app._auto_running = False
         app.pause_btn, app._set_status = Mock(), Mock()
         app.started_at = app.closing = app.stopping = app._f8_down = app._f10_down = False
-        app._keybinds_window = app._plan_window = None
+        app._plan_window = None
         app.start_test, app.stop_run, app._append_log = Mock(), Mock(), Mock()
         self.user = self.enterContext(patch('main.ctypes.windll.user32'))
         self.find_window = self.enterContext(patch('main.find_pubg_window', return_value=11))

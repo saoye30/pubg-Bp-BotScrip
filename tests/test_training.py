@@ -195,6 +195,34 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse(bot._equip_training(self.blank, self.info))
         self.assertEqual(bot.human_key_tap.call_args_list, [call(','), call(',')])
 
+    def test_resume_only_switches_after_two_visible_self_frames(self):
+        from core.damage_mode import CLASS_BODY, Detection
+        bot = self.bot
+        bot.human_key_tap = Mock(return_value=(True, True))
+        bot.check_interrupt = Mock(return_value=False)
+        bot.capture_game_screen.return_value = self.training_hud(), self.info
+        bot.training_detector = Mock()
+        body = Detection(550, 435, 910, 1077, .91, CLASS_BODY)
+        for frames in (([], []), ([body], [])):
+            bot.training_detector.detect.side_effect = frames
+            self.assertTrue(bot.prepare_training_view())
+            bot.human_key_tap.assert_not_called()
+        bot.training_detector.detect.side_effect = [[body], [body]]
+        self.assertTrue(bot.prepare_training_view())
+        bot.human_key_tap.assert_called_once_with('v')
+
+    def test_training_view_never_toggles_in_menu_or_after_stop(self):
+        bot = self.bot
+        bot._training_new_match = True
+        bot.human_key_tap = Mock()
+        bot.check_interrupt = Mock(return_value=False)
+        bot.capture_game_screen.return_value = self.training_hud(), self.info
+        with patch('logic.bot.cursor_visible', return_value=True):
+            self.assertFalse(bot.prepare_training_view())
+        bot.request_stop()
+        self.assertFalse(bot.prepare_training_view())
+        bot.human_key_tap.assert_not_called()
+
     def test_training_worker_from_m416_through_real_island_mark_to_ground(self):
         from main import DashboardApp
         from core.strategy import StrategySettings
@@ -204,7 +232,7 @@ class TrainingTests(unittest.TestCase):
         bot.strategy = StrategySettings(training_area='城镇房区')
         bot.bring_pubg_to_front = Mock(return_value=True)
         bot.check_interrupt = Mock(return_value=False)
-        bot.human_key_tap = Mock()
+        bot.human_key_tap = Mock(return_value=(True, True))
         bot.start_auto_run = Mock()
         bot._click_training = Mock(return_value=True)
         bot._click_training_item = Mock(return_value=True)
@@ -212,20 +240,20 @@ class TrainingTests(unittest.TestCase):
         ground = self.training_hud()
         island = self.blank.copy()
         island[30:987, 430:1491] = bot._load_img('training_map_reference.png')
-        self.cursor.return_value = (1105, 671)
+        self.cursor.return_value = (1096, 681)
         self.enterContext(patch('logic.bot.win32api.SetCursorPos'))
         self.enterContext(patch('core.training_map.TrainingMap._wheel', return_value=True))
         marked = island.copy()
-        marked[660:667, 1102:1109] = (0, 240, 255)
+        marked[670:677, 1093:1100] = (0, 240, 255)
         frames = (self.lobby(), self.spawner(True), self.spawner(True, True, 1), ground, ground,
-                  self.blank, ground, island, island, island, marked, marked, ground)
+                  self.blank, ground, island, island, island, marked, marked, ground, ground)
         bot.capture_game_screen.side_effect = [(f, info) for f in frames]
         with patch('main.AutoGameSession') as factory:
             app.start_test()
             factory.return_value.begin.assert_called_once_with()
             factory.return_value.finish.assert_called_once_with()
         self.assertEqual(bot._click_training_item.call_args.args[0][0], 'm416')
-        self.assertEqual(bot.human_key_tap.call_args_list, [call('esc'), call('m'), call('delete'), call('m')])
+        self.assertEqual(bot.human_key_tap.call_args_list, [call('esc'), call('m'), call('delete'), call('m'), call('v')])
         bot.human_click.assert_called_once_with(move=False, button='right')
         bot.start_auto_run.assert_called_once_with(training=True)
 

@@ -12,7 +12,6 @@ class Config:
         "PUBG_BOT_MODEL_PATH",
         str(ROOT_DIR / "pubg_toilet_model-7" / "weights" / "best.pt"),
     )
-    KEYBINDS_PATH = os.getenv("PUBG_BOT_KEYBINDS", str(ROOT_DIR / "keybinds.json"))
 
     # 可选模型仅从本项目或显式指定的路径加载，不扫描其他应用目录。
     DAMAGE_MODEL_PATH = os.getenv('PUBG_BOT_DAMAGE_MODEL_PATH') or str(ROOT_DIR / 'models' / 'v26.onnx')

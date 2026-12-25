@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[4]
 GROUPS = {
     "ui": ("dashboard_settings", "keybinds", "strategy", "task_plan", "ground_navigation"),
-    "session": ("auto_session", "pubg_settings", "dashboard_settings", "run_safety"),
+    "session": ("auto_session", "pubg_settings", "manual_backup", "dashboard_settings", "run_safety"),
     "safety": ("run_safety", "ground_safety", "display", "humanize"),
     "lobby": ("lobby", "activity", "strategy", "run_safety"),
     "pin": ("secondary_password", "lobby", "activity", "run_safety"),

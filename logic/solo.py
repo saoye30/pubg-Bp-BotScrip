@@ -40,8 +40,8 @@ def _same_item(before, after, item):
     return min(a.std(), b.std()) > 8 and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .78
 
 
-def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
-    """只点 OCR 确认的附近物品行；不拖动、不插值、不盲点空槽。"""
+def pickup_nearby(bot, active, wait, *, solo=False, hover=False, check_only=False):
+    """只点 OCR 确认的附近物品行。返回最后确认的背包，读取失败或中断返回 None。"""
     attempted = []
     generation = getattr(bot, '_pause_generation', 0)
     for step in range(6):
@@ -49,14 +49,14 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
             return None
         frame, info = bot.capture_game_screen()
         inv = read_inventory(frame)
-        if not inv or not info or not active() or not cursor_visible():
+        if not inv or inv.weapon_conflict or not info or not active() or not cursor_visible():
             return None
         if generation != getattr(bot, '_pause_generation', 0):
             return None
         if solo and attempted and attempted[-1].name in CALIBER and not inv.equipped:
             return None  # 尚未确认装备，不继续换枪或拿错口径。
-        if step == 5:
-            return inv.equipped
+        if check_only or step == 5:
+            return inv
         # 同一行未消失时跳过它，别让满包或拾取失败挡住后面的物品。
         # 只在本次开包内记忆；同一位置换了物品仍可正常拾取。
         remaining = tuple(row for row in inv.nearby if not any(
@@ -64,7 +64,7 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
         item = (replace(inv, nearby=remaining).next_item() if solo else
                 min(remaining, key=lambda row: row.y, default=None))
         if not item:
-            return inv.equipped
+            return inv
         point = bot.virtual_to_real_screen(item.x, item.y, info)
         if None in point:
             return None
@@ -76,7 +76,7 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False):
                 win32api.SetCursorPos(point)
         fresh, current = bot.capture_game_screen()
         if info != current or not _same_item(frame, fresh, item):
-            return inv.equipped
+            return inv if inv.equipped else None
         with bot._input_lock:
             if (not active() or not cursor_visible() or win32gui.GetCursorPos() != point
                     or generation != getattr(bot, '_pause_generation', 0)):
@@ -95,6 +95,7 @@ class RoomInventory:
         self.next_open = 0.
         self.attempts = 0
         self.checked = False
+        self.inventory = None
 
     def expired(self, now):
         return now - self.started_at >= ROOM_STAY_SECONDS
@@ -136,7 +137,7 @@ class RoomInventory:
             return True
         self.checked = True
         print('守房：背包已确认，开始检查附近物品；守房期间保持打开。')
-        pickup_nearby(bot, active, bot._wait_while_running, solo=solo, hover=True)
+        self.inventory = pickup_nearby(bot, active, bot._wait_while_running, solo=solo, hover=True)
         return True
 
 
@@ -165,33 +166,46 @@ class SoloPlay:
                 raise RuntimeError(f'单排按键失败：{key}')
             return True
 
-    def _inventory(self):
-        return pickup_nearby(self.bot, self.active, self._wait, solo=True)
+    def _inventory(self, *, check_only=False, hover=False):
+        return pickup_nearby(self.bot, self.active, self._wait, solo=True, check_only=check_only, hover=hover)
 
-    def loot(self):
+    def loot(self, *, check_only=False, room_search=False):
+        """F10 只在确认进屋后传入 room_search；F8 不自动切空手。"""
         self.previous = self.weapon = None
         self.shots = 0
         if not self.active() or cursor_visible():
             return
         if not self._tap('tab'):
             return
-        print('背包：已按背包键，检查可拾取物和主武器。')
+        print('背包：跟标期间只确认主武器。' if check_only else '背包：已按背包键，检查可拾取物和主武器。')
         try:
-            equipped = self._inventory()
+            inventory = self._inventory(check_only=check_only, hover=room_search)
         finally:
             if self.active() and cursor_visible():
                 self._tap('tab')
             self.next_loot = time.monotonic() + 6
-        if not equipped:
-            print('单排：未确认主武器，不开火。')
+        if inventory is None:
+            print('单排：背包或拾取结果未确认，不切换武器。')
             return
-        if not self._wait(.4) or cursor_visible() or not self._tap(equipped[0]):
+        equipped = inventory.equipped
+        if not equipped and not room_search:
+            print('单排：未确认主武器，不开火。')
+            return inventory
+        if not self._wait(.4) or cursor_visible():
+            return
+        if not equipped:
+            if self._tap('x'):
+                print('全自动：进屋搜索后没有主武器，已按 X 切换为空手。')
+                return inventory
+            return
+        if not self._tap(equipped[0]):
             return
         if not self._wait(.85) or cursor_visible() or not self._tap('r'):
             return
         self.weapon = equipped
         self.next_fire = time.monotonic() + 3
         print(f'单排：已确认 {equipped[1]}（武器栏 {equipped[0]}），已请求换弹。')
+        return inventory
 
     def engage(self, boxes, shape, at, stop_moving):
         """接管本帧时返回 True；先停步，转向后必须重新取帧核验。"""

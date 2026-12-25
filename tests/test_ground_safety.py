@@ -18,6 +18,7 @@ class GroundSafetyTests(unittest.TestCase):
         self.bot._input_lock = threading.RLock()
         self.bot._ground_keys = dict.fromkeys(('w', 'shift', 'd'), False)
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
+        self.enterContext(patch('logic.bot.win32gui.IsIconic', return_value=False))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
         self.up = self.enterContext(patch('logic.bot.pydirectinput.keyUp', return_value=True))
         self.press = self.enterContext(patch('logic.bot.pydirectinput.press'))
@@ -44,15 +45,15 @@ class GroundSafetyTests(unittest.TestCase):
         self.bot._landing_map_open = False
         self.bot._landing_map_down = False
         self.bot._next_landing_click = 0
-        self.bot.keybinds = {}
-        self.bot.bind_key = lambda key: key
         self.bot._key_down = Mock(side_effect=[False, True, False, False])
-        with patch('logic.bot.ctypes.windll.user32.MapVirtualKeyW', return_value=1):
-            self.bot.check_landing_bag()
-        self.assertTrue(self.bot._landing_map_open)
         self.bot.human_click = Mock()
         self.bot._ground_input_allowed = Mock(return_value=True)
-        self.bot._landing_tick(100)
+        with patch('logic.bot.pydirectinput.KEYBOARD_MAPPING', {'tab': 15, 'm': 50}), \
+                patch('logic.bot.ctypes.windll.user32.MapVirtualKeyW', side_effect=lambda scan, _: scan):
+            self.bot.check_landing_bag()
+            self.assertTrue(self.bot._landing_map_open)
+            self.bot._landing_tick(100)
+        self.assertEqual(self.bot._key_down.call_args_list, [call(15), call(50)] * 2)
         self.bot.human_click.assert_not_called()
 
     def test_focus_loss_cancels_interaction(self):
@@ -258,7 +259,9 @@ class GroundSafetyTests(unittest.TestCase):
     def test_failed_remark_does_not_follow_visible_old_pin(self):
         self.bot.initial_target_coords = (500, 500)
         with patch('logic.bot.LandingMap.remark', return_value=None) as mark:
-            self.run_frames([0, 1, 2, 3, 4, 7, 8, 12, 13, 16], training=False, compass=[960]*10, distances=[30]*10)
+            self.run_frames([0, 1, 2, 3, 4, 7, 8, 12, 13, 16], training=False, compass=[960]*10, distances=[30]*10,
+                            boxes=[(930, 415, 990, 595, .89, 1)])
+        self.bot._detections.assert_not_called()
         self.assertEqual(mark.call_count, 3)
         self.down.assert_not_called()
         self.bot.rotate_mouse_raw.assert_not_called()
@@ -275,32 +278,95 @@ class GroundSafetyTests(unittest.TestCase):
         self.bot.yolo_overlay_sink.assert_called_once()
         self.assertEqual(self.bot.yolo_overlay_sink.call_args.args[0], boxes)
 
-    def test_training_coarse_arrival_does_not_reopen_map(self):
+    def test_training_approaches_area_then_marks_and_follows_one_house_before_detection(self):
         from core.landing_map import House, HouseRoute
         route = self.bot._training_route = HouseRoute(coarse=True)
         route.marked(House((600, 600), (665, 654)), 10.)
-        self.bot.prepare_training_map = Mock(return_value=False)
-        self.run_frames([0, 1, 2, 3, 4], training=True, compass=[960]*5, distances=[120, 56, 53, 50, 42],
-                        boxes=[(872, 560, 1015, 695, .804, 0)])
-        self.bot.prepare_training_map.assert_not_called()
-        self.assertTrue(route.coarse)
-        self.assertEqual(route.remaining, 0)
-        self.assertIsNone(self.bot._training_route)
-        self.down.assert_any_call('w')
-        self.up.assert_any_call('w', _pause=False)
+        def remark(current):
+            self.assertIs(current, route)
+            self.assertFalse(current.coarse)
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            self.bot._detections.assert_not_called()
+            current.marked(House((550, 545), (650, 620)), 13.)
+            return True
+        self.bot.prepare_training_map = Mock(side_effect=remark)
+        # 边上的大门比正对精标的门更大，不能抢走目标。
+        boxes = [(200, 250, 450, 800, .95, 1), (930, 415, 990, 595, .89, 1)]
+        with patch('logic.bot.facade', return_value=None) as wall, \
+                patch('logic.bot.indoors', return_value=False) as indoor:
+            self.run_frames(list(range(9)), boxes=boxes, compass=[960]*9,
+                            distances=[120, 56, 53, 82, 18, 16, 15, 13, 10])
+        self.bot.prepare_training_map.assert_called_once_with(route)
+        self.assertEqual(self.bot._detections.call_count, 2)
+        indoor.assert_not_called()
+        wall.assert_not_called()
+        self.down.assert_any_call('ctrl')
+        self.assertEqual(route.excluded, [(650, 620)])
 
-    def test_training_lost_pin_falls_back_without_reopening_map(self):
+    def test_training_lost_pin_rechecks_training_map_without_visual_fallback(self):
         from core.landing_map import House, HouseRoute
         route = self.bot._training_route = HouseRoute()
         route.marked(House((600, 600), (665, 654)), 10.)
         self.bot.prepare_training_map = Mock(return_value=False)
         with patch('logic.bot.LandingMap.remark') as formal:
             self.run_frames([0, 7.1, 8.2, 8.3], training=True)
-        self.bot.prepare_training_map.assert_not_called()
+        self.bot.prepare_training_map.assert_called_once_with(route)
         self.assertEqual(route.excluded, [(665, 654)])
-        self.assertEqual(route.remaining, 0)
-        self.assertIsNone(self.bot._training_route)
+        self.bot._detections.assert_not_called()
         formal.assert_not_called()
+
+    def test_formal_fine_pin_suppresses_doors_and_loot_until_close_and_aligned(self):
+        from core.landing_map import House
+        self.bot.initial_target_coords = (440, 510)
+        with patch('logic.bot.LandingMap.remark', return_value=House((580, 621), (470, 530))) as mark, \
+                patch('logic.bot.DoorPrompt.read', return_value='push') as prompt, \
+                patch('logic.bot.facade') as wall, patch('logic.bot.indoors') as indoor:
+            self.run_frames(list(range(9)), training=False, boxes=[(930, 415, 990, 595, .89, 1)],
+                            compass=[960, 960, 960, 960, 1290, 1260, 960, 960],
+                            distances=[150, 50, 45, 100, 18, 16, 19, 18])
+        mark.assert_called_once()
+        for check in (self.bot._detections, self.bot._interaction_score, prompt, wall, indoor):
+            check.assert_not_called()
+        self.down.assert_any_call('w')
+
+    def test_no_entrance_reselects_after_timeout_not_on_arrival_or_outdoor_prompt(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        self.bot.prepare_training_map = Mock(return_value=False)
+        with patch('logic.bot.facade', return_value=None), patch('logic.bot.indoors', return_value=True), \
+                patch('core.buildings.indoors', return_value=True), patch('logic.bot.RoomInventory') as room:
+            self.run_frames([0, 1, 2, 3, 10, 19, 23, 24], distances=[17]*8, compass=[960]*8)
+        self.bot._interaction_score.assert_not_called()
+        room.assert_not_called()
+        self.assertEqual(self.bot._detections.call_count, 4)
+        self.bot.prepare_training_map.assert_called_once_with(route)
+        self.assertEqual(route.excluded, [(680, 615)])
+        self.assertFalse(route.at_house)
+
+    def test_open_door_without_crossing_cannot_start_automatic_room_search(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        with patch('logic.bot.DoorPrompt.read', return_value='close') as door, \
+                patch('logic.bot.indoors', return_value=True), patch('core.buildings.indoors', return_value=True), \
+                patch('logic.bot.RoomInventory') as room:
+            self.run_frames([0, 1, 2, 3, 3.1, 3.2, 3.3], compass=[960]*3, distances=[17]*3)
+        self.assertEqual(door.call_count, 4)
+        room.assert_not_called()
+        self.down.assert_not_called()
+
+    def test_automatic_pin_opens_room_inventory_only_after_door_crossing(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        sides = np.eye(50, dtype=np.uint8) * 255
+        with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'push', 'close', 'close', None]), \
+                patch('logic.bot.DoorEntry._sides', side_effect=[(sides,)*2, (np.fliplr(sides),)*2]), \
+                patch('core.buildings.indoors', return_value=True), patch('logic.solo.cursor_visible', return_value=False):
+            self.run_frames([0, 1, 2, 3, 3.1, 3.55, 4.5, 4.6, 4.9, 5], compass=[960]*3, distances=[17]*3)
+        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w'), call('tab', _pause=False)])
+        self.bot._interaction_score.assert_not_called()
 
     def test_auto_pin_loss_stops_instead_of_walking_blind(self):
         from core.landing_map import HouseRoute
@@ -319,6 +385,28 @@ class GroundSafetyTests(unittest.TestCase):
         self.bot._resource_walker.tick.assert_not_called()
         self.down.assert_any_call('w')
         self.assertNotIn(call('shift'), self.down.call_args_list)
+
+    def test_resource_transfer_still_requires_arrival_and_zoom_before_search(self):
+        walker = self.bot._resource_walker = Mock(screen_changed=True, last_target={'x': 525, 'y': 512})
+        walker.tick.return_value = True
+        with patch('logic.bot.LandingMap.remark', return_value=None) as mark:
+            self.run_frames([0, 1, 2, 3, 4], training=False, compass=[960]*3, distances=[115, 56, 51],
+                            boxes=[(930, 415, 990, 595, .89, 1)])
+        walker.tick.assert_called_once()
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[0].waypoint, (525, 512))
+        self.bot._detections.assert_not_called()
+
+    def test_circle_transfer_does_not_resume_old_house_or_grab_unrelated_door(self):
+        circle = self.bot._circle_runner = Mock(screen_changed=True, last_waypoint=(475, 494))
+        circle.tick.return_value = True
+        with patch('logic.bot.LandingMap.remark') as mark:
+            self.run_frames([0, 1, 2], training=False, compass=[960]*2, distances=[120, 90],
+                            boxes=[(930, 415, 990, 595, .89, 1)])
+        circle.tick.assert_called_once()
+        mark.assert_not_called()
+        self.bot._detections.assert_not_called()
+        self.down.assert_any_call('w')
 
     def test_map_change_discards_ground_frame_and_pending_circle_blocks_new_pin(self):
         bot = self.bot
@@ -367,14 +455,59 @@ class GroundSafetyTests(unittest.TestCase):
             self.run_frames(times, training=False)
         return loot
 
-    def test_enter_and_keep_bag_without_close_key(self):
+    def test_formal_outdoors_never_checks_inventory_even_after_training_deadlines(self):
+        with patch('logic.bot.indoors', return_value=False):
+            loot = self.run_door([None]*7, [0, .5, 2.2, 4, 18, 34, 50])
+        loot.assert_not_called()
+        self.bot._interaction_score.assert_not_called()
+        self.assertNotIn(call('tab', _pause=False), self.down.call_args_list)
+
+    def test_formal_room_searches_once_after_crossing_without_timed_rechecks(self):
         with patch('core.buildings.indoors', return_value=True), patch('logic.solo.cursor_visible', return_value=False), \
                 patch('logic.bot.DoorEntry._sides', side_effect=[(np.eye(50, dtype=np.uint8)*255,)*2, (np.fliplr(np.eye(50, dtype=np.uint8))*255,)*2]):
-            loot = self.run_door(['push', 'push', 'close', 'close', None], [0, .1, .55, 1.5, 1.6, 1.9, 2, 2.1])
-        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w'), call('tab', _pause=False)])
+            loot = self.run_door(['push', 'push', 'close', 'close', None],
+                                 [0, .1, .55, 1.5, 1.6, 1.9, 2, 2.1, 5, 18, 35, 40])
+        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w')])
         self.up.assert_any_call('w', _pause=False)
-        loot.assert_not_called()
+        loot.assert_called_once_with(room_search=True)
         self.bot.find_target_on_compass.assert_not_called()
+
+    def test_formal_search_resets_on_next_entry_and_passes_result_to_resource_walker(self):
+        from core.inventory import Inventory
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        walker = bot._resource_walker = Mock(screen_changed=False)
+        walker.tick.return_value = False
+        empty = Inventory(None, ())
+        with patch('logic.bot.indoors', return_value=True), patch('logic.bot.DoorPrompt.read', return_value=None), \
+                patch('logic.bot.DoorEntry') as entry, patch('logic.bot.ShelterExit') as leave, \
+                patch('logic.bot.SoloPlay.loot', side_effect=[empty, None]) as loot:
+            entry.return_value.update.return_value = 'inside'
+            leave.return_value.update.return_value = 'outside'
+            self.run_frames([0, .1, .2, 2, 19, 46, 47, 52, 53, 54, 55, 56], training=False)
+        self.assertEqual(loot.call_args_list, [call(room_search=True)] * 2)
+        walker.record_inventory.assert_called_once_with(empty)
+
+    def test_training_room_closes_bag_and_keeps_armed_watch_without_walking(self):
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        bot.observer.detect.return_value = []
+        observer = bot.observer
+        def equip(play, *, check_only):
+            self.assertFalse(check_only)
+            play.weapon = ('2', 'AKM')
+        with patch('logic.bot.indoors', return_value=True), patch('core.buildings.indoors', return_value=True), \
+                patch('logic.solo.cursor_visible', return_value=False), patch('logic.bot.DoorPrompt.read', return_value=None), \
+                patch('logic.bot.SoloPlay.loot', autospec=True, side_effect=equip) as loot:
+            self.run_frames([0, .1, .55, 1.5, 1.6, 2, 8, 20])
+        loot.assert_called_once()
+        self.assertTrue(observer.detect.called)
+        bot.find_target_on_compass.assert_not_called()
+        self.down.assert_not_called()
 
     def test_confirmed_room_starts_verified_exit_after_stay_timeout(self):
         with patch('core.buildings.indoors', return_value=True), \
@@ -399,12 +532,11 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertEqual(bot._resource_walker.tick.call_count, 1)
         bot.rotate_mouse_raw.assert_not_called()
 
-    def test_stuck_uses_configured_jump_vault_before_detouring(self):
-        self.bot.keybinds = {'jump': 'j'}
+    def test_stuck_uses_space_to_vault_before_detouring(self):
         with patch('logic.bot.LocalRoute.update', side_effect=[None, 'vault', None]):
             self.run_frames([0, .1, .2], training=False, compass=[960, 960])
-        self.down.assert_any_call('j', _pause=False)
-        self.up.assert_any_call('j', _pause=False)
+        self.down.assert_any_call('space', _pause=False)
+        self.up.assert_any_call('space', _pause=False)
 
     def test_already_facing_open_door_does_not_walk_out(self):
         loot = self.run_door(['close', 'close', 'push', None, None, None], [0, .1, .4, .6, .8, 1.1])
@@ -417,11 +549,10 @@ class GroundSafetyTests(unittest.TestCase):
         loot.assert_not_called()
 
     def test_push_rechecked_and_uses_interact_key(self):
-        self.bot.keybinds = {'interact': 'g'}
         with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'push']):
             self.run_frames([0, .1])
-        self.down.assert_called_once_with('g', _pause=False)
-        self.up.assert_called_once_with('g', _pause=False)
+        self.down.assert_called_once_with('f', _pause=False)
+        self.up.assert_called_once_with('f', _pause=False)
 
     def test_push_disappears_or_becomes_close_does_not_interact(self):
         with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'close', 'push', None]):

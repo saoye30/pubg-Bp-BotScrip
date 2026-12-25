@@ -3,14 +3,23 @@ import unittest
 import cv2
 import numpy as np
 
-from core.display import ClientArea, normalize_frame
-from core.training_map import TrainingMapVision
+from core.display import ClientArea, map_view, normalize_frame
+from core.landing_map import HouseRoute, LandingMap
+from core.training_map import BUILDINGS, TrainingMap, TrainingMapVision, _on_roof
 
 
 class TrainingMapVisionTests(unittest.TestCase):
     def setUp(self):
         self.vision = TrainingMapVision(lambda name: cv2.imread('image/' + name))
         self.reference = cv2.imread('image/training_map_reference.png')
+
+    def test_all_registered_points_are_inside_solid_roof_pixels(self):
+        hsv = cv2.cvtColor(self.reference, cv2.COLOR_BGR2HSV)
+        for area, roofs in BUILDINGS.items():
+            for x, y in roofs:
+                with self.subTest(area=area, roof=(x, y)):
+                    patch = hsv[y-1:y+2, x-1:x+2]
+                    self.assertEqual(cv2.countNonZero(cv2.inRange(patch, (18, 32, 170), (35, 112, 235))), 9)
 
     def frame(self, size):
         w, h = size
@@ -23,16 +32,34 @@ class TrainingMapVisionTests(unittest.TestCase):
         return normalize_frame(canvas), ClientArea((0, 0), size, True).window_info(1050)
 
     def test_identifies_training_map_and_nearest_house_at_multiple_sizes(self):
-        for size in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)):
+        for size in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (2560, 1080), (1280, 1024)):
             with self.subTest(size=size):
                 frame, info = self.frame(size)
                 view = self.vision.locate(frame, info)
                 self.assertIsNotNone(view)
                 self.assertIsNotNone(view.player)
                 name, point = view.action(info, '就近房屋')
-                self.assertEqual(name, '训练仓库 (685, 708)')
+                self.assertEqual(name, '训练仓库 (685, 706)')
                 self.assertGreater(point[0], 0)
                 self.assertGreater(point[1], 0)
+                island = map_view(frame, info)[:, 420:1500]
+                for roofs in BUILDINGS.values():
+                    for world in roofs:
+                        pixel = tuple(map(round, view.project(world)))
+                        self.assertTrue(_on_roof(island, pixel, view.transform.diagonal()), world)
+
+    def test_high_zoom_registers_original_warehouse_instead_of_yard(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[30:987, 430:1491] = self.reference
+        info = ClientArea((0, 0), (1920, 1080), True).window_info(1050)
+        zoom = cv2.getRotationMatrix2D((1115, 736), 0, 8.)
+        zoom[:, 2] += (72, 83)
+        detail = cv2.warpAffine(frame, zoom, (1920, 1080))
+        view = self.vision.locate(detail, info)
+        self.assertIsNotNone(view)
+        roof = view.project(BUILDINGS['训练仓库'][0])
+        np.testing.assert_allclose(roof, (767, 819), atol=3)
+        self.assertTrue(_on_roof(detail[:, 420:1500], tuple(map(round, roof)), view.transform.diagonal()))
 
     def test_zoom_reprojects_same_building_and_reselection_skips_it(self):
         frame, info = self.frame((1920, 1080))
@@ -81,7 +108,7 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.island[30:987, 430:1491] = bot._load_img('training_map_reference.png')
 
         self.marked = self.island.copy()
-        cv2.circle(self.marked, (1105, 664), 6, (0, 230, 255), 3)
+        cv2.circle(self.marked, (1096, 674), 6, (0, 230, 255), 3)
 
     def success(self):
         return (self.island, self.island, self.island, self.marked, self.marked)
@@ -97,51 +124,224 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.bot.human_click.assert_called_once_with(move=False, button='right')
 
         self.assertTrue(self.bot._training_route.active)
-        self.move.assert_called_once_with((1105, 671))
+        self.move.assert_called_once_with((1096, 681))
+        self.assertEqual(self.bot._training_route.waypoint, (666, 651))
         self.assertTrue(self.bot._training_route.coarse)
         self.assertEqual(self.bot._training_route.area, '城镇房区')
         self.assertEqual(self.bot._training_route.excluded, [])
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
 
-    def test_unrecognized_zoom_rechecks_same_building_on_overview(self):
-        from core.landing_map import HouseRoute
-        route = self.bot._training_route = HouseRoute()
-        detail_pin = self.island.copy()
-        cv2.circle(detail_pin, (1094, 677), 6, (0, 230, 255), 3)
-        self.bot.capture_game_screen.side_effect = [(frame, self.info) for frame in
-            (self.island, self.island, self.blank, self.blank, self.island, self.island, detail_pin, detail_pin)]
-        self.assertTrue(self.bot.prepare_training_map(route))
-        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3, -3])
-        self.bot.human_click.assert_called_once_with(move=False, button='right')
-        self.assertTrue(self.bot._training_route.active)
-        self.assertEqual(self.bot._training_route.excluded, [(665, 654)])
+    def test_training_wheel_uses_same_roof_screen_point_on_offset_ultrawide(self):
+        from unittest.mock import patch
+        info = ClientArea((-2560, 45), (2600, 1140), False).window_info(1050, (20, 30, 2560, 1080))
+        # 训练岛 1080 方图的 (676, 681) 相对中心为 (+136, +141)，不可加正式图偏移。
+        with patch('core.landing_map.win32api.mouse_event') as scroll:
+            self.assertTrue(LandingMap._wheel(TrainingMap(self.bot), info, (676, 681), 3))
+        self.move.assert_called_once_with((-1124, 756))
+        self.assertEqual(scroll.call_count, 3)
 
-    def test_training_route_does_not_reopen_map_after_reaching_area(self):
+    def detail_frames(self, player_x=1117):
+        # 模拟到达城镇，地图放大两倍并平移，玩家图标保持原尺寸。
+        base = self.island.copy()
+        base[730:755, 1141:1168] = 45
+        zoom = cv2.getRotationMatrix2D((1096, 681), 0, 2.)
+        zoom[:, 2] += (37, -31)
+        detail = cv2.warpAffine(base, zoom, (1920, 1080))
+        player = (player_x, 701)
+        cv2.circle(base, player, 9, (0, 230, 255), -1)
+        projected = tuple(map(round, zoom @ [*player, 1]))
+        cv2.circle(detail, projected, 9, (0, 230, 255), -1)
+        return base, detail
+
+    def pin_on_click(self, detail):
+        marked = detail.copy()
+
+        def click(*args, **kwargs):
+            cv2.circle(marked, self.move.call_args.args[0], 7, (0, 230, 255), 3)
+
+        self.bot.human_click.side_effect = click
+        return marked
+
+    def remark(self, route, *frames, area='就近房屋'):
+        self.bot.capture_game_screen.side_effect = [(frame, self.info) for frame in frames]
+        return TrainingMap(self.bot).remark(self.info, area, route)
+
+    def test_already_near_only_roof_never_overlaps_player_on_overview(self):
+        base = self.island.copy()
+        base[730:755, 1141:1168] = 45
+        cv2.circle(base, (1366, 338), 9, (0, 230, 255), -1)
+        route = HouseRoute(coarse=True)
+        self.assertIsNone(self.remark(route, base, base, base, base, area='加油站'))
+        self.assertFalse(route.coarse)
+        self.assertEqual(route.area, '加油站')
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3, -3])
+        self.bot.human_click.assert_not_called()
+
+    def test_unconfirmed_initial_roof_never_clicks_yard_prop_or_icon(self):
+        for obstacle in ('空地', '小道具', '白图标', '旧黄标'):
+            with self.subTest(obstacle=obstacle):
+                frame = self.island.copy()
+                if obstacle in ('空地', '小道具'):
+                    frame[672:692, 1089:1103] = 65
+                    if obstacle == '小道具':
+                        frame[679:683, 1094:1098] = self.island[681, 1096]
+                elif obstacle == '白图标':
+                    cv2.circle(frame, (1096, 681), 4, (255, 255, 255), -1)
+                else:
+                    frame[666:673, 1093:1100] = (0, 230, 255)
+                route = HouseRoute(coarse=True)
+                self.assertIsNone(self.remark(route, frame, frame, area='城镇房区'))
+                self.assertIsNone(route.waypoint)
+                self.bot.human_click.assert_not_called()
+
+    def test_far_recheck_uses_the_previous_roof_without_zooming(self):
+        route = HouseRoute(coarse=True)
+        route.area, route.waypoint = '城镇房区', (647, 661)
+        marked = self.pin_on_click(self.island)
+        target = self.remark(route, self.island, self.island, marked)
+        self.assertTrue(route.coarse)
+        self.assertEqual(target.world, route.waypoint)
+        self.move.assert_called_once_with((1077, 691))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
+
+    def test_near_recheck_and_retry_reproject_original_roof_not_nearer_building(self):
+        # 目标距玩家约 36 个底图像素，但同区另一栋和隔壁仓库都更近。
+        base, detail = self.detail_frames(player_x=1112)
+        view = self.bot.training_map_vision.locate(base, self.info)
+        route = HouseRoute(coarse=True)
+        route.area, route.waypoint = '城镇房区', (647, 661)
+        self.assertNotEqual(view.select(route.area, min_distance=10)[1], route.waypoint)
+        self.assertIsNone(self.remark(route, base, base, base, base))
+        self.assertFalse(route.coarse)
+        route.marked(None, 10.)
+        self.assertEqual(route.remaining, 2)
+        self.assertEqual(route.excluded, [])
+        self.bot.human_click.assert_not_called()
+
+        shifted = np.roll(base, (-15, 23), axis=(0, 1))
+        marked = self.pin_on_click(detail)
+        target = self.remark(route, shifted, detail, detail, marked, marked, shifted)
+        anchors = [c.args[1] for c in self.wheel.call_args_list if c.args[2] > 0]
+        self.assertEqual(anchors, [(657, 691), (680, 676)])
+        self.assertEqual(target.world, (647, 661))
+        np.testing.assert_allclose(self.move.call_args.args[0], (1095, 670), atol=1)
+        route.marked(target, 14.)
+        self.assertEqual(route.excluded, [(647, 661)])
+        self.assertEqual(route.remaining, 1)
+
+    def test_invalid_zoom_restores_without_marking_overview(self):
+        base, detail = self.detail_frames()
+        lost = detail.copy()
+        lost[678:703, 1163:1188] = 45
+        ambiguous = detail.copy()
+        cv2.circle(ambiguous, (900, 420), 9, (0, 225, 225), -1)
+        for reason, frame in [('未配准', self.blank), ('未放大', base), ('丢帧', None),
+                              ('玩家丢失', lost), ('多个玩家', ambiguous)]:
+            with self.subTest(reason=reason):
+                self.wheel.reset_mock()
+                self.bot.human_click.reset_mock()
+                route = HouseRoute()
+                route.area = '城镇房区'
+                self.assertIsNone(self.remark(route, base, frame, base if frame is None else frame, base))
+                self.bot.human_click.assert_not_called()
+                self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3, -3])
+                self.assertEqual(route.excluded, [])
+                self.assertEqual(route.remaining, 3)  # 由关图后的调用端统一计次。
+
+    def test_failed_detail_closes_map_and_uses_one_attempt_per_call(self):
+        route = HouseRoute()
+        route.area = '城镇房区'
+        for remaining in (2, 1, 0):
+            self.bot.capture_game_screen.side_effect = [(self.island, self.info)] * 6
+            self.assertTrue(self.bot.prepare_training_map(route))
+            self.assertFalse(route.active)
+            self.assertEqual(route.remaining, remaining)
+            self.assertEqual(route.due(route.retry_at), remaining > 0)
+            self.assertEqual(self.bot.human_key_tap.call_args.args, ('m',))
+        self.bot.human_click.assert_not_called()
+        self.assertEqual(route.excluded, [])
+
+    def test_nearest_route_skips_old_roof_and_closer_other_area(self):
+        route = HouseRoute()
+        route.area = '城镇房区'
+        route.waypoint = (666, 651)
+        route.excluded.append(route.waypoint)
+        base, detail = self.detail_frames()
+        view = self.bot.training_map_vision.locate(base, self.info)
+        self.assertEqual(view.select('就近房屋', route.excluded)[0], '训练仓库')
+        marked = self.pin_on_click(detail)
+        target = self.remark(route, base, detail, detail, marked, marked, base)
+        self.assertEqual(target.world, (647, 661))
+        self.assertEqual(self.wheel.call_args_list[1].args[1], (657, 691))
+        self.bot.human_click.assert_called_once_with(move=False, button='right')
+
+    def test_lost_player_during_click_verification_cancels_detail(self):
+        base, detail = self.detail_frames()
+        hover = detail.copy()
+        hover[678:703, 1163:1188] = 45
+        self.assertIsNone(self.remark(HouseRoute(), base, detail, hover, detail, base))
+        self.bot.human_click.assert_not_called()
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3, -3])
+
+    def test_no_roof_does_not_click_projected_coordinate_or_another_house(self):
+        base, detail = self.detail_frames()
+        detail[638:670, 1119:1145] = 45
+        route = HouseRoute()
+        route.area, route.waypoint = '城镇房区', (666, 651)
+        self.assertIsNone(self.remark(route, base, detail, detail, base))
+        self.bot.human_click.assert_not_called()
+        self.assertEqual(route.excluded, [])
+        self.assertEqual(route.waypoint, (666, 651))
+
+    def test_unknown_screen_without_cursor_never_scrolls_back_on_ground(self):
+        self.visible.return_value = False
+        self.assertIsNone(self.remark(HouseRoute(), self.island, self.blank, self.blank))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3])
+        self.bot.human_click.assert_not_called()
+
+    def test_focus_lost_after_zoom_prevents_click_and_restore_input(self):
+        def scroll(info, anchor, steps):
+            if steps > 0:
+                self.bot._ground_input_allowed.return_value = False
+            return True
+        self.wheel.side_effect = scroll
+        self.assertIsNone(self.remark(HouseRoute(), self.island))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3])
+        self.bot.human_click.assert_not_called()
+
+    def test_unrestored_zoom_does_not_activate_route(self):
+        base, detail = self.detail_frames()
+        marked = self.pin_on_click(detail)
+        self.assertIsNone(self.remark(HouseRoute(), base, detail, detail, marked, marked, marked))
+        self.bot.human_click.assert_called_once_with(move=False, button='right')
+
+    def test_training_route_reopens_and_marks_one_zoomed_roof_after_arrival(self):
         self.assertTrue(self.replay(*self.success()))
         route = self.bot._training_route
         now = route.started
         self.assertTrue(route.follow(now + 1, 115, True))
         self.assertTrue(route.follow(now + 3, 55, True))
         self.assertFalse(route.follow(now + 4, 51, True))
-        self.assertFalse(route.due(now + 4))
-        self.assertTrue(route.coarse)
-        self.assertEqual(route.remaining, 0)
-        # 地面阶段不再缩放或重新标记地图。
-        base = self.island.copy()
-        base[730:755, 1141:1168] = 45
-        cv2.circle(base, (1117, 701), 9, (0, 230, 255), -1)
-        zoom = cv2.getRotationMatrix2D((1095, 684), 0, 2.)
-        detail = cv2.warpAffine(base, zoom, (1920, 1080))
-        cv2.rectangle(detail, (1119, 698), (1159, 738), (45, 45, 45), -1)
-        cv2.circle(detail, (1139, 718), 9, (0, 230, 255), -1)
-        marked = detail.copy()
-        def click(*args, **kwargs):
-            cv2.circle(marked, self.move.call_args.args[0], 7, (0, 230, 255), 3)
-        self.bot.human_click.side_effect = click
+        self.assertTrue(route.due(now + 4))
+        self.assertFalse(route.coarse)
+        self.assertEqual(route.remaining, 3)
+        base, detail = self.detail_frames()
+        marked = self.pin_on_click(detail)
+        frames = (self.blank, base, base, detail, detail, marked, marked, base, base)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in frames]
+        self.assertTrue(self.bot.prepare_training_map(route))
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, -12, 3, -3])
+        self.assertEqual(self.bot.human_click.call_count, 2)
+        self.assertEqual(self.wheel.call_args_list[2].args[1], (676, 681))
+        np.testing.assert_allclose(self.move.call_args.args[0], (1133, 650), atol=1)
+        self.assertTrue(route.active)
+        self.assertEqual(route.area, '城镇房区')
+        self.assertEqual(route.excluded, [(666, 651)])
+        self.assertEqual(route.remaining, 2)
 
     def test_crosshair_overlay_does_not_block_right_click(self):
         hover = self.island.copy()
-        cv2.drawMarker(hover, (1105, 671), (255, 255, 255), cv2.MARKER_CROSS, 86, 3)
+        cv2.drawMarker(hover, (1096, 681), (255, 255, 255), cv2.MARKER_CROSS, 86, 3)
         self.assertTrue(self.replay(self.island, self.island, hover, self.marked, self.marked))
         self.bot.human_click.assert_called_once_with(move=False, button='right')
         self.assertTrue(self.bot._training_route.active)
@@ -149,7 +349,10 @@ class TrainingMapFlowTests(unittest.TestCase):
     def test_no_new_yellow_pin_disables_old_compass(self):
         self.assertTrue(self.replay(*([self.island] * 9)))
         self.assertFalse(self.bot._training_route.active)
-        self.assertEqual(self.bot._training_route.remaining, 0)
+        route = self.bot._training_route
+        self.assertEqual(route.remaining, 2)
+        self.assertFalse(route.due(route.retry_at - .1))
+        self.assertTrue(route.due(route.retry_at))
 
     def test_opt_out_does_not_touch_map(self):
         from dataclasses import replace
@@ -165,16 +368,16 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.bot.human_key_tap.call_args_list], ['delete', 'm'])
         self.bot.human_click.assert_not_called()
 
-    def test_fixed_area_can_mark_registered_entrance_without_player(self):
+    def test_fixed_area_can_mark_registered_roof_without_player(self):
         island = self.island.copy()
         island[730:755, 1141:1168] = 45
         self.assertIsNone(self.bot.training_map_vision.locate(island, self.info).player)
         marked = island.copy()
-        cv2.circle(marked, (1105, 664), 6, (0, 230, 255), 3)
+        cv2.circle(marked, (1096, 674), 6, (0, 230, 255), 3)
         self.assertTrue(self.replay(island, island, island, marked, marked))
         self.bot.human_click.assert_called_once_with(move=False, button='right')
         self.assertTrue(self.bot._training_route.active)
-        self.assertEqual(self.bot._training_route.waypoint, (675, 641))
+        self.assertEqual(self.bot._training_route.waypoint, (666, 651))
 
     def test_nearest_area_still_requires_player(self):
         from dataclasses import replace

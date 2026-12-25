@@ -32,6 +32,7 @@ class Item:
 class Inventory:
     equipped: tuple | None   # (武器栏快捷键, 枪名)
     nearby: tuple
+    weapon_conflict: bool = False  # 同一栏读到不同枪名，不能当作空手。
 
     def next_item(self):
         if self.equipped:
@@ -78,10 +79,15 @@ def parse_inventory(zh, en):
                 gun = text if text in CALIBER else text.removeprefix(slot)
                 if gun in CALIBER:
                     slots[slot].add(gun)
+                else:
+                    # OCR 可能把栏位、枪名和口径合成一个框。只接受与枪名完全配套的弹药后缀。
+                    for name, caliber in CALIBER.items():
+                        if gun.startswith(name) and _ammo(gun[len(name):]) == caliber:
+                            slots[slot].add(name)
     if not seen_header:
         return None
     weapon = next(((key, next(iter(names))) for key, names in slots.items() if len(names) == 1), None)
-    return Inventory(weapon, tuple(nearby))
+    return Inventory(weapon, tuple(nearby), weapon is None and any(slots.values()))
 
 
 def read_inventory(frame):

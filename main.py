@@ -39,9 +39,10 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 from config import Config
 from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
+from core.manual_backup import ManualBackup
 from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession,
                                 GameExitCancelled, GameExitRequiredError, ProfileRecoveryError,
-                                game_running, locate_settings, read_values as read_pubg_values)
+                                describe_settings, game_running, locate_settings, read_values as read_pubg_values)
 from core.strategy import (CIRCLE_ENTRY_MODE_OPTIONS, CIRCLE_TARGET_MODE_OPTIONS,
                             DAMAGE_MODE_OPTIONS, PERSPECTIVE_OPTIONS, TEAM_PLAY_MODE_OPTIONS,
                             TRAINING_AREAS, StrategySettings,
@@ -102,8 +103,6 @@ class DashboardApp:
         self.started_at = 0.0
         self.closing = False
         self._pending_restores: dict[Path, AutoGameSession] = {}
-        self._keybinds_window = None
-        self._keybinds_vars = {}
         self._plan_window = None
         self._stats_window = None
         self._settings_window = None
@@ -511,7 +510,7 @@ class DashboardApp:
         self._training_solo = tk.Checkbutton(training_box, variable=self.solo_var, bg=self.PANEL,
             fg=self.TEXT, font=self._font(9), text='检视背包、拾取、换弹和遇敌点射（与控制台单排开关同步）')
         self._training_solo.pack(anchor='w', padx=12, pady=3)
-        self._label(training_box, "在全图标记区域，关图后移动。接近目标时放大地图，标记具体房屋。",
+        self._label(training_box, "在全图标记屋顶，接近后以原标点放大，精标同一栋房屋。",
                     8, self.MUTED).pack(anchor="w", padx=16, pady=(1, 10))
 
         # ---------- 高级功能 ----------
@@ -758,7 +757,7 @@ class DashboardApp:
         if not self._settings_built:
             page = self.settings_page
             head = tk.Frame(page, bg=self.BG)
-            head.pack(fill="x", padx=22, pady=(16, 9))
+            head.pack(fill="x", padx=22, pady=(6, 4))
             self._label(head, "设置与环境", 18, self.TEXT, "bold").pack(side="left")
             def export_logs():
                 target = filedialog.asksaveasfilename(parent=self.root, title="导出运行日志", defaultextension=".txt", filetypes=(("文本文件", "*.txt"), ("所有文件", "*.*")))
@@ -776,14 +775,11 @@ class DashboardApp:
             style.configure("Inner.TNotebook.Tab", background=self.PANEL_2, foreground=self.MUTED, padding=(14, 8), font=self._font(9, "bold"))
             style.map("Inner.TNotebook.Tab", background=[("selected", self.BLUE)], foreground=[("selected", "#06101d")])
             tabs = self.settings_tabs = ttk.Notebook(page, style="Inner.TNotebook")
-            tabs.pack(fill="both", expand=True, padx=18, pady=(0, 18))
-            self.hotkeys_page = tk.Frame(tabs, bg=self.BG)
+            tabs.pack(fill="both", expand=True, padx=18, pady=(0, 8))
             env = tk.Frame(tabs, bg=self.BG)
             pubg = self.pubg_page = tk.Frame(tabs, bg=self.BG)
-            tabs.add(self.hotkeys_page, text="快捷键")
             tabs.add(env, text="环境检测")
             tabs.add(pubg, text="PUBG 配置")
-            self._build_hotkeys_page(self.hotkeys_page)
 
             env.columnconfigure(1, weight=1)
             self._label(env, "只读取环境与 PUBG 状态，不会修改或启动游戏。", 9, self.MUTED).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=14)
@@ -808,40 +804,53 @@ class DashboardApp:
             self._button(env, "开始检测", check_environment, accent=True).grid(row=2, column=0, sticky="w", padx=18, pady=14)
 
             path_var = self._pubg_path_var = tk.StringVar()
-            result_var = tk.StringVar(value="F10 / F8 启动前自动备份并应用固定设置，停止后恢复。")
-            def load_config():
+            result_var = tk.StringVar()
+            manual_var = tk.StringVar()
+            notice_var = tk.StringVar()
+            default_notice = 'F10 / F8 启动前自动备份，游戏退出后恢复原配置和键位。手动备份不会被任务覆盖。'
+
+            def load_config(notice=''):
+                manual_var.set('')
+                notice_var.set(default_notice)
                 try:
                     path = locate_settings(path_var.get().strip() or None)
                     if not path:
-                        result_var.set("未找到 GameUserSettings.ini，请选择配置文件。")
+                        result_var.set('未找到 GameUserSettings.ini，请选择配置文件。')
                         return
                     path_var.set(str(path))
-                    values = read_pubg_values(path)
+                    summary = describe_settings(read_pubg_values(path))
                     backup = path.with_suffix('.ini.afk-backup')
                     if backup.exists() or backup.is_symlink():
-                        result_var.set('有旧备份：要保留当前设置请选「归档旧备份」；要回到备份时的设置请选「恢复任务备份」。')
+                        notice = '有待处理的任务备份。可选「恢复任务备份」，或选「归档旧备份」保留当前配置。'
                     else:
                         self._clear_recovery_notice(path)
-                        width, height = values.get('ResolutionSizeX', '—'), values.get('ResolutionSizeY', '—')
-                        mode = {'0': '全屏', '1': '无边框', '2': '窗口化'}.get(values.get('FullscreenMode'), '未知模式')
-                        scale = values.get('ScreenScale', '—').removesuffix('.000000')
-                        result_var.set(f'当前文件（只读）：{width}×{height} · {mode} · 渲染比例 {scale}%')
+                    result_var.set(summary)
+                    notice_var.set(notice or default_notice)
+                    manual = path.with_suffix('.ini.manual-backup')
+                    if manual.is_symlink():
+                        manual_var.set('手动备份路径异常，不能使用。')
+                    elif manual.is_file():
+                        stamp = datetime.fromtimestamp(manual.stat().st_mtime).strftime('%Y-%m-%d %H:%M')
+                        manual_var.set(f'手动备份：{stamp} · 不确定用哪份自动备份时，可选择「恢复手动备份」。')
+                    else:
+                        manual_var.set('暂无手动备份。请在游戏退出后，备份你确认无误的个人配置。')
                 except (OSError, ValueError) as exc:
-                    result_var.set(f"读取失败：{exc}")
+                    result_var.set(f'读取失败：{exc}')
+
             def browse_config():
                 selected = filedialog.askopenfilename(parent=self.root, title="选择 PUBG GameUserSettings.ini", filetypes=(("INI 配置", "GameUserSettings.ini"), ("所有文件", "*.*")))
                 if selected:
                     path_var.set(selected)
                     load_config()
             pubg.columnconfigure(1, weight=1)
-            self._label(pubg, "配置文件", 10, self.MUTED).grid(row=0, column=0, sticky="w", padx=16, pady=10)
-            tk.Entry(pubg, textvariable=path_var, font=self._font(9), bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat").grid(row=0, column=1, sticky="ew", padx=8, pady=10)
-            self._button(pubg, "选择", browse_config).grid(row=0, column=2, padx=8, pady=10)
-            self._label(pubg, "任务固定配置", 10, self.MUTED).grid(row=1, column=0, sticky="w", padx=16, pady=10)
+            self._label(pubg, "配置文件", 10, self.MUTED).grid(row=0, column=0, sticky="w", padx=16, pady=2)
+            tk.Entry(pubg, textvariable=path_var, font=self._font(9), bg=self.PANEL_2, fg=self.TEXT, insertbackground=self.TEXT, relief="flat").grid(row=0, column=1, sticky="ew", padx=8, pady=4)
+            choose = self._button(pubg, "选择", browse_config)
+            choose.configure(pady=5)
+            choose.grid(row=0, column=2, padx=8, pady=4)
+            self._label(pubg, "任务固定配置", 10, self.MUTED).grid(row=1, column=0, sticky="w", padx=16, pady=2)
             self._label(pubg, FIXED_DESCRIPTION, 10, self.TEXT).grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
-            self._label(pubg, "F10 / F8 启动前自动备份，停止任务或退出控制台后恢复。", 9, self.MUTED).grid(
-                row=5, column=0, columnspan=3, sticky="w", padx=16, pady=8)
-            self._label(pubg, "任务画面", 10, self.MUTED).grid(row=2, column=0, sticky="w", padx=16, pady=10)
+            self._label(pubg, "任务画面", 10, self.MUTED).grid(row=2, column=0, sticky="w", padx=16, pady=2)
             self._label(pubg, DISPLAY_DESCRIPTION, 10, self.TEXT).grid(row=2, column=1, columnspan=2, sticky="w", padx=8)
 
             def restore_afk():
@@ -853,8 +862,7 @@ class DashboardApp:
                         return
                     session.restore_pending()
                     self._clear_recovery_notice(session.path)
-                    load_config()
-                    result_var.set('已恢复任务前的配置。')
+                    load_config('已恢复任务前的配置。')
                 except Exception as exc:
                     messagebox.showerror('无法恢复任务备份', str(exc), parent=self.root)
 
@@ -868,50 +876,55 @@ class DashboardApp:
                         return
                     archive = session.archive_pending()
                     self._clear_recovery_notice(session.path)
-                    result_var.set(f'已保留当前配置；旧备份已归档：{archive}')
+                    load_config(f'已保留当前配置；旧备份已归档：{archive.name}')
                 except Exception as exc:
                     messagebox.showerror('无法归档旧备份', str(exc), parent=self.root)
 
+            def manual_backup(restore=False):
+                try:
+                    if self.started_at or self.stopping:
+                        raise RuntimeError('请先停止任务。')
+                    snapshot = ManualBackup(path_var.get().strip() or None)
+                    saved_at = snapshot.preview()
+                    if restore:
+                        if saved_at is None:
+                            raise FileNotFoundError('没有可用的手动备份，请先创建手动备份。')
+                        stamp = saved_at.strftime('%Y-%m-%d %H:%M')
+                        if not messagebox.askyesno('恢复手动备份',
+                                f'用 {stamp} 的手动备份替换当前配置及键位？\n{snapshot.path}\n'
+                                '手动备份会保留。如有待处理的任务备份，将先归档。', parent=self.root):
+                            return
+                        archive = snapshot.restore()
+                        self._pending_restores.pop(snapshot.path, None)
+                        load_config(f'已恢复手动备份。任务备份已归档：{archive.name}' if archive else '已恢复手动备份，可重复使用。')
+                    else:
+                        replace = saved_at is not None
+                        if replace and not messagebox.askyesno('覆盖手动备份',
+                                f'用当前游戏配置和键位替换 {saved_at:%Y-%m-%d %H:%M} 的手动备份？\n{snapshot.backup}', parent=self.root):
+                            return
+                        snapshot.create(replace=replace)
+                        load_config('已手动备份当前配置和键位。')
+                except (OSError, ValueError, RuntimeError) as exc:
+                    messagebox.showerror('恢复手动备份失败' if restore else '手动备份失败', str(exc), parent=self.root)
+
+            self._label(pubg, textvariable=result_var, size=9, color=self.MUTED, wraplength=780, justify="left").grid(
+                row=3, column=0, columnspan=3, sticky="w", padx=16, pady=3)
             buttons = tk.Frame(pubg, bg=self.BG)
-            buttons.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=12)
-            self._button(buttons, "读取当前", load_config).pack(side="left", padx=4)
-            self._button(buttons, "恢复任务备份", restore_afk).pack(side="left", padx=4)
-            self._button(buttons, "归档旧备份", archive_afk).pack(side="left", padx=4)
-            self._label(pubg, textvariable=result_var, size=9, color=self.MUTED, wraplength=760, justify="left").grid(row=4, column=0, columnspan=3, sticky="w", padx=18, pady=8)
+            buttons.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+            for label, command in (("读取当前", load_config), ("手动备份", manual_backup),
+                                   ("恢复手动备份", lambda: manual_backup(True)),
+                                   ("恢复任务备份", restore_afk), ("归档旧备份", archive_afk)):
+                button = self._button(buttons, label, command)
+                button.configure(pady=5, padx=12)
+                button.pack(side="left", padx=4)
+            self._label(pubg, textvariable=manual_var, size=9, color=self.TEXT, wraplength=780, justify="left").grid(
+                row=5, column=0, columnspan=3, sticky="w", padx=16, pady=1)
+            self._label(pubg, textvariable=notice_var, size=9, color=self.MUTED, wraplength=780, justify="left").grid(
+                row=6, column=0, columnspan=3, sticky="w", padx=16, pady=1)
             self._load_pubg_config = load_config
             load_config()
             self._settings_built = True
         self.main_tabs.select(self.settings_page)
-
-    def _build_hotkeys_page(self, page):
-        from core import keybinds
-        current = self._keybinds_current()
-        self._keybinds_vars = {}
-        self._label(page, "设置游戏内对应按键，保存后立即生效。", 9, self.MUTED).grid(row=0, column=0, columnspan=4, sticky="w", padx=18, pady=12)
-        per_col = (len(keybinds.ACTIONS) + 1) // 2
-        for i, (name, label, default) in enumerate(keybinds.ACTIONS):
-            col = (i // per_col) * 2
-            row = i % per_col + 1
-            self._label(page, label, 9, self.TEXT).grid(row=row, column=col, sticky="w", padx=(18, 8), pady=6)
-            var = tk.StringVar(value=current.get(name, default))
-            self._keybinds_vars[name] = var
-            tk.Entry(page, textvariable=var, width=10, fg=self.CYAN, bg=self.PANEL_3, insertbackground=self.CYAN, relief="flat", justify="center", font=("Consolas", 10, "bold")).grid(row=row, column=col+1, sticky="w", padx=(0, 14), pady=6, ipady=3)
-        self._keybinds_status = self._label(page, "", 9, self.MUTED)
-        self._keybinds_status.grid(row=per_col+2, column=0, columnspan=4, sticky="w", padx=18, pady=5)
-        footer = tk.Frame(page, bg=self.BG)
-        footer.grid(row=per_col+3, column=0, columnspan=4, sticky="w", padx=14, pady=8)
-        self._button(footer, "恢复默认", self._reset_keybinds_entries).pack(side="left", padx=4)
-        self._button(footer, "保存并应用", self.save_keybinds, accent=True).pack(side="left", padx=4)
-        self._label(page, "可填 w a s d、shift、space、f1~f12、方向键等。", 8, self.MUTED).grid(row=per_col+4, column=0, columnspan=4, sticky="w", padx=18, pady=4)
-
-    # ------------------------------------------------------------------
-    # 键位设置窗口
-    # ------------------------------------------------------------------
-    def _keybinds_current(self):
-        from core import keybinds
-        if self.controller is not None and getattr(self.controller, 'keybinds', None):
-            return dict(self.controller.keybinds)
-        return keybinds.load()
 
     def _update_plan_hint(self):
         p = self.plan
@@ -1087,7 +1100,7 @@ class DashboardApp:
                 return
         if action == 'start':
             if (self.auto_btn.cget('state') == 'normal' and not self.started_at
-                    and self.main_tabs.select() != str(self.plan_page) and self._keybinds_window is None):
+                    and self.main_tabs.select() != str(self.plan_page)):
                 self._append_log('已到北京时间自动开始时刻。')
                 self.start_auto()
             else:
@@ -1100,45 +1113,6 @@ class DashboardApp:
                 self._append_log(self.plan_hint.get())
             else:
                 self.stop_run()
-
-    def open_keybinds(self):
-        self.open_settings()
-        self.settings_tabs.select(self.hotkeys_page)
-
-    def _close_keybinds(self):
-        self.main_tabs.select(self.home_page)
-
-    def _reset_keybinds_entries(self):
-        from core import keybinds
-        for name, _label, default in keybinds.ACTIONS:
-            var = self._keybinds_vars.get(name)
-            if var is not None:
-                var.set(default)
-        if hasattr(self, '_keybinds_status'):
-            self._keybinds_status.configure(text="已填回默认键位，点击「保存并应用」后生效。", fg=self.AMBER)
-
-    def save_keybinds(self):
-        from core import keybinds
-        raw = {}
-        for name, _label, _default in keybinds.ACTIONS:
-            var = self._keybinds_vars.get(name)
-            raw[name] = var.get() if var is not None else ''
-        try:
-            if self.controller is None:
-                clean = keybinds.save(raw)
-            else:
-                clean = self.controller.apply_keybinds(raw, persist=True)
-        except Exception as exc:
-            if hasattr(self, '_keybinds_status'):
-                self._keybinds_status.configure(text=f"保存失败：{exc}", fg=self.RED)
-            return False
-        for name, key in clean.items():
-            if name in self._keybinds_vars:
-                self._keybinds_vars[name].set(key)
-        if hasattr(self, '_keybinds_status'):
-            self._keybinds_status.configure(text=f"已保存并应用：{keybinds.path()}", fg=self.GREEN)
-        self._append_log("键位设置已保存并立即生效。")
-        return True
 
     def clear_logs(self):
         self.log_text.configure(state="normal")
@@ -1393,11 +1367,10 @@ class DashboardApp:
         self.stopping = False
         self.runtime_var.set("00:00:00")
         try:
-            from core import keybinds
-            self.controller.apply_keybinds(keybinds.load())
+            self.controller.ensure_keys_released()
         except Exception as exc:
-            self._append_log(f"键位应用失败，已取消启动：{exc}")
-            self._set_status("启动失败", "请检查按键释放状态和键位设置", self.RED)
+            self._append_log(f"按键释放失败，已取消启动：{exc}")
+            self._set_status("启动失败", "请检查按键释放状态", self.RED)
             return
         # 快捷键也要切换细节页，不能让 F8 沿用 F10 的显示上下文。
         playable = title in ('全自动挂机', '靶场测试')
@@ -1433,8 +1406,8 @@ class DashboardApp:
             self.controller._prestart_done = False
             apply_profile(self.controller, self.points, self.plan.profile)
             self._append_log(f'使用点位：{self.plan.map_name}，共 {len(self.controller.target_points)} 个')
-            if self.controller.landing_click and self.controller.solo_enabled:
-                self._append_log('已开启单排自动拾枪，落地先检查背包，不执行落地左键。')
+            if self.controller.solo_enabled:
+                self._append_log('全自动单排：不执行落地左键，确认进屋后才开包搜索。搜索后没有主武器时按 X 切换为空手。')
         self.controller._monitor_focus = False
         self.controller.running = True
         self.controller.is_paused = False
@@ -1593,11 +1566,11 @@ class DashboardApp:
         f10 = bool(user32.GetAsyncKeyState(0x79) & 0x8000)
         auto = f10 and not self._f10_down
         self._f10_down = f10
-        if not auto or not self.controller or 'f10' in self.controller.keybinds.values():
+        if not auto or not self.controller:
             return
         if self.started_at or self.stopping:
             return
-        if self._keybinds_window is not None or self.auto_btn.cget('state') != 'normal':
+        if self.auto_btn.cget('state') != 'normal':
             return
         hwnd = find_pubg_window()
         if self.root.focus_displayof() is not None or (hwnd and user32.GetForegroundWindow() == hwnd):
@@ -1611,7 +1584,7 @@ class DashboardApp:
             return
         if self.started_at or self.stopping:
             return
-        if self.test_btn.cget('state') != 'normal' or self._keybinds_window is not None:
+        if self.test_btn.cget('state') != 'normal':
             return
         hwnd = find_pubg_window()
         if self.root.focus_displayof() is not None or (hwnd and user32.GetForegroundWindow() == hwnd):
@@ -1636,7 +1609,7 @@ class DashboardApp:
             if not bot.prepare_training_map():
                 print('靶场：地图阶段未完成，不进入地面流程。')
                 return
-            if bot.running:
+            if bot.running and bot.prepare_training_view():
                 print('靶场：首次地图检查结束，开始地面测试。')
                 bot.start_auto_run(training=True)
         self._launch_worker("靶场测试", lambda: self._run_game_session(target))

@@ -17,6 +17,20 @@ def _letter_edges(gray):
     return cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 2.))
 
 
+def marked_entrance(walls, doors, width, approaching):
+    """对准精标后先锁定正前方的楼；沿墙找门时允许入口出现在侧面。"""
+    def offset(box):
+        return abs(box['x'] - width / 2)
+
+    if approaching:
+        walls = [box for box in walls if offset(box) <= max(width * .18, box['w'] / 2)]
+        doors = [box for box in doors if offset(box) <= width * .18]
+    wall = min(walls, key=offset, default=None)
+    if wall and approaching:
+        doors = [box for box in doors if abs(box['x'] - wall['x']) <= (wall['w'] + box['w']) / 2]
+    return wall, min(doors, key=offset, default=None)
+
+
 class DoorPrompt:
     """按亮色按键字形的实际尺寸寻找右侧的完整动词，不能把「关闭门」当作推门。"""
     def __init__(self, key, push, close):

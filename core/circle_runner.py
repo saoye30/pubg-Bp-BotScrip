@@ -38,6 +38,7 @@ class CircleRunner:
         self.outside = 0
         self.last_phase = None
         self.last_decision = None
+        self.last_waypoint = None
         self.last_circle = None
         self.last_player = None
         self._phase_templates = None
@@ -157,7 +158,12 @@ class CircleRunner:
             houses = [(mx + p['x'], my + p['y']) for p in self.bot.target_points if p.get('kind') == 'house']
             target = min((xy for xy in houses if circle.contains(xy, -12)),
                          key=lambda xy: math.dist(player, xy), default=target)
-        return not self._stopped() and self._mark_target(info, target)
+        if self._stopped() or not self._mark_target(info, target):
+            return False
+        # 留给地面导航的必须是实际点击的区域标（守房转移时可能不是原决策点）。
+        mx, my = info['map_offset']
+        self.last_waypoint = (round(target[0] - mx), round(target[1] - my))
+        return True
 
     def _mark_target(self, info, target):
         """地图还开着：把进圈终点右键标出来（坐标是 1920×1080 虚拟客户区）。"""

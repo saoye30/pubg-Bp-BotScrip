@@ -112,9 +112,9 @@ class DashboardSettingsTests(unittest.TestCase):
 
     def test_password_invalid_rejected_and_unsaved_value_used_for_task_only(self):
         app = self.app
-        app.controller = Mock(keybinds={}, running=True)
+        app.controller = Mock(running=True)
         with patch('main.save_strategy') as save, patch('main.threading.Thread') as thread, \
-                patch('core.keybinds.load'), patch.object(app, '_append_log') as log:
+                patch.object(app, '_append_log') as log:
             app.password_var.set('1234A6')
             app.start_test()
             thread.assert_not_called()
@@ -209,7 +209,6 @@ class DashboardSettingsTests(unittest.TestCase):
         original = b'[/Script/TslGame.TslGameUserSettings]\nResolutionSizeX=2560\n'
         path.write_bytes(original)
         app._pubg_path_var = tk.StringVar(app.root, value=str(path))
-        self.enterContext(patch('core.keybinds.load'))
         self.enterContext(patch('core.screen_ocr.close_ocr'))
         self.enterContext(patch('core.pubg_settings.game_running', return_value=True))
         self.enterContext(patch('core.pubg_settings.display_size', return_value=(1920, 1080)))
@@ -239,7 +238,7 @@ class DashboardSettingsTests(unittest.TestCase):
         from core.pubg_settings import AutoGameSession
         app = self.app
         self.assertFalse(app.recovery_banner.winfo_manager())
-        with TemporaryDirectory() as folder, patch.object(app, '_build_hotkeys_page'), \
+        with TemporaryDirectory() as folder, \
                 patch('main.messagebox.askyesno', return_value=False) as confirm, \
                 patch('main.messagebox.showerror') as error, patch('core.pubg_settings.game_running', return_value=False):
             path = Path(folder) / 'GameUserSettings.ini'
@@ -289,17 +288,91 @@ class DashboardSettingsTests(unittest.TestCase):
         self.assertFalse(app.recovery_banner.winfo_manager())
 
     def test_fixed_display_profile_is_read_only_in_settings(self):
-        with patch('main.locate_settings', return_value=None), patch('main.AutoGameSession') as session, \
-                patch.object(self.app, '_build_hotkeys_page'):
+        with patch('main.locate_settings', return_value=None), patch('main.AutoGameSession') as session:
             self.app.open_settings()
             session.assert_not_called()
         labels = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Label)]
-        self.assertIn('简体中文 · 色盲模式关闭 · 大厅和游戏内上限 60 FPS', labels)
+        self.assertIn('简体中文 · 色盲模式关闭 · 大厅和游戏内上限 60 FPS · 默认键位', labels)
         self.assertTrue(any('1920×1080' in label and '100%' in label and '无边框' in label and '窗口化' in label
                             for label in labels))
         buttons = [w.cget('text') for w in children(self.app.settings_page) if isinstance(w, tk.Button)]
         self.assertNotIn('应用渲染比例', buttons)
         self.assertFalse(any('1080p' in title or '2K+' in title for title in buttons))
+
+    def test_read_current_pubg_profile_shows_file_settings_without_starting_session(self):
+        app = self.app
+        path = Path(self.enterContext(TemporaryDirectory())) / 'GameUserSettings.ini'
+        original = (
+            b'[/Script/TslGame.TslGameUserSettings]\n'
+            b'ResolutionSizeX=2560\nResolutionSizeY=1440\n'
+            b'LobbyFrameRateLimitType=Fixed_60\n'
+            b'InGameFrameRateLimitType=Customizable\nInGameCustomFrameRateLimit=144.000000\n'
+            b'CultureName=zh-CN\nColorBlindType=0\n'
+            b'CustomInputSettins=(ActionKeyList=((ActionName="Sprint",Keys=((Key=G),()))),'
+            b'AxisKeyList=(),bHasKeySettingsChanged=True)\n'
+        )
+        path.write_bytes(original)
+        with patch('main.locate_settings', side_effect=lambda selected: Path(selected) if selected else None), \
+                patch('main.AutoGameSession') as session:
+            app.open_settings()
+            app.settings_tabs.select(app.pubg_page)
+            app._pubg_path_var.set(str(path))
+            buttons = {w.cget('text'): w for w in children(app.pubg_page) if isinstance(w, tk.Button)}
+            buttons['读取当前'].invoke()
+            session.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        current = '\n'.join(w.cget('text') for w in children(app.pubg_page)
+                            if isinstance(w, tk.Label) and w.cget('textvariable'))
+        for text in ('当前文件（只读）', '2560×1440', '大厅 60 FPS', '对局 144 FPS',
+                     '简体中文', '键位：自定义', '色盲模式：关闭'):
+            with self.subTest(text=text):
+                self.assertIn(text, current)
+
+    def test_manual_backup_is_explicit_and_can_replace_an_uncertain_task_profile(self):
+        app = self.app
+        path = Path(self.enterContext(TemporaryDirectory())) / 'GameUserSettings.ini'
+        manual = path.with_suffix('.ini.manual-backup')
+        pending = path.with_suffix('.ini.afk-backup')
+        original = b'[/Script/TslGame.TslGameUserSettings]\nResolutionSizeX=2560\nCustomInputSettins=(ActionKeyList=((Key=G)))\n'
+        path.write_bytes(original)
+        self.enterContext(patch('core.pubg_settings.game_running', return_value=False))
+        confirm = self.enterContext(patch('main.messagebox.askyesno', return_value=False))
+        error = self.enterContext(patch('main.messagebox.showerror'))
+        with patch('main.locate_settings', return_value=path):
+            app.open_settings()
+            self.assertNotIn('快捷键', [app.settings_tabs.tab(tab, 'text') for tab in app.settings_tabs.tabs()])
+            buttons = {w.cget('text'): w for w in children(app.pubg_page) if isinstance(w, tk.Button)}
+            self.assertFalse(manual.exists())
+            buttons['手动备份'].invoke()
+            self.assertEqual(manual.read_bytes(), original)
+            edited = original.replace(b'Key=G', b'Key=J')
+            path.write_bytes(edited)
+            buttons['手动备份'].invoke()  # 取消覆盖已有手动备份
+            self.assertEqual(manual.read_bytes(), original)
+            pending.write_bytes(original.replace(b'Key=G', b'Key=K'))
+            app._show_recovery_notice(path, '有未恢复的任务备份。')
+            buttons['恢复手动备份'].invoke()
+            self.assertTrue(pending.exists())
+            self.assertEqual(path.read_bytes(), edited)
+            confirm.return_value = True
+            buttons['恢复手动备份'].invoke()
+            error.assert_not_called()
+            self.assertFalse(app.recovery_banner.winfo_manager())
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(manual.read_bytes(), original)
+            self.assertFalse(pending.exists())
+            self.assertEqual([p.read_bytes() for p in path.parent.glob('*.afk-backup')],
+                             [original.replace(b'Key=G', b'Key=K')])
+
+    def test_cannot_launch_with_unreleased_input(self):
+        app = self.app
+        app.controller = Mock()
+        app.controller.ensure_keys_released.side_effect = RuntimeError('release failed')
+        with patch('main.threading.Thread') as thread:
+            app.start_test()
+            thread.assert_not_called()
+        self.assertFalse(app.started_at)
+        self.assertIn('按键释放失败', app.log_text.get('1.0', 'end'))
 
     def test_mode_selection_and_fallback_follow_last_click(self):
         for mode in ('街机模式', '竞技模式', '竞技模式', '普通模式'):
@@ -402,10 +475,10 @@ class DashboardSettingsTests(unittest.TestCase):
 
     def test_f10_and_mode_selection_do_not_interrupt_or_queue_after_training(self):
         app = self.app
-        app.controller = Mock(keybinds={}, running=True)
+        app.controller = Mock(running=True)
         from core.damage import DamageState
         app.controller.damage_gate.state = DamageState()
-        with patch('main.threading.Thread'), patch('core.keybinds.load'):
+        with patch('main.threading.Thread'):
             app.start_test()
         app.worker.is_alive.return_value = False
         with patch('main.ctypes.windll.user32') as user, patch('main.find_pubg_window', return_value=11), patch.object(app, '_launch_worker') as launch:
@@ -439,7 +512,7 @@ class DashboardSettingsTests(unittest.TestCase):
         app.strategy = StrategySettings(training_area='城镇房区')
         app.solo_var.set(True)
         app.observe_var.set(False)
-        with patch('main.threading.Thread'), patch('core.keybinds.load'), patch.object(app, '_append_log') as log:
+        with patch('main.threading.Thread'), patch.object(app, '_append_log') as log:
             app.start_test()
         self.assertEqual(app.run_mode_var.get(), 'test')
         self.assertFalse(app._auto_details.winfo_manager())

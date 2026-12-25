@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import win32api
 import win32con
+import win32gui
 
 from core.display import map_to_virtual, map_view
 from core.map_vision import player_position
@@ -29,7 +30,9 @@ def zoom_ratio(base, player, zoomed, current):
     # 玩家图标本身不会跟着地图放大，屏蔽它，避免用图标估算倍率。
     cv2.circle(detail, (180, 180), 17, int(detail.mean()), -1)
     cv2.circle(overview, (180, 180), 17, int(overview.mean()), -1)
-    best = (.36, None)
+    # 未响应滚轮时，相似地形也可能匹配到最小放大倍率。用原比例作对照。
+    unchanged = cv2.matchTemplate(overview, detail[5:-5, 5:-5], cv2.TM_CCOEFF_NORMED).max()
+    best = (max(.36, unchanged), None)
     for side in range(44, 321, 4):
         reduced = cv2.resize(detail, (side, side), interpolation=cv2.INTER_AREA)
         i = (360 - side) // 2
@@ -68,6 +71,9 @@ def roofs(image):
 
 def choose_house(image, player, origin, scale, points, excluded):
     """以本帧玩家为原点选实际屋顶，不点击一组建筑之间的空地。"""
+    if not math.isfinite(scale) or scale <= 1:
+        return None
+
     def eligible(world):
         return (max(8, 32 / scale) <= math.dist(origin, world) <= 105
                 and all(math.dist(world, old) >= 8 for old in excluded))
@@ -92,11 +98,6 @@ def choose_house(image, player, origin, scale, points, excluded):
         choices.append((score, House((x, y), world, known[1] if known[0] <= 9 else None)))
     if choices:
         return min(choices, key=lambda c: c[0])[1]
-    # 底图屋顶过小或被文字盖住时，只在全图使用参考库的原始房区坐标。
-    if scale == 1:
-        return min((House((x, y), (x, y), ident) for x, y, ident in houses
-                    if visible(x, y) and eligible((x, y))),
-                   key=lambda h: math.dist(origin, h.world), default=None)
 
 
 def yellow_count(image, pixel):
@@ -135,7 +136,11 @@ class LandingMap:
             return False
         mx, my = self._offset(info)
         ox, oy = info['map_offset']
-        win32api.SetCursorPos(self.bot.convert_to_screen((anchor[0]+mx-ox, anchor[1]+my-oy), info))
+        point = self.bot.convert_to_screen((anchor[0]+mx-ox, anchor[1]+my-oy), info)
+        win32api.SetCursorPos(point)
+        # 游戏先处理指针移动，再读取滚轮；偏离目标时不能继续绕错误位置缩放。
+        if not self.bot._wait_while_running(.08):
+            return False
         for i in range(abs(steps)):
             if not self._ready():
                 return False
@@ -148,6 +153,9 @@ class LandingMap:
                         print(f'房区标点：放大第 {i} 格后丢失地图识别，停止继续放大。')
                         self._partial_zoom = i
                     return False
+            if win32gui.GetCursorPos() != point:
+                print('房区标点：光标不在预定位置，取消缩放。')
+                return False
             win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, 120 if steps > 0 else -120, 0)
             if not self.bot._wait_while_running(.045):
                 return False
@@ -259,10 +267,11 @@ class LandingMap:
                     return target if self._mark(base, info, target) else None
                 route.begin_detail()
             excluded = route.excluded
-            print(f'落地：已定位玩家 {tuple(map(round, origin))}，开始放大地图搜索房区。')
+            anchor = route.waypoint if route.waypoint is not None else origin
+            print(f'落地：已定位玩家 {tuple(map(round, origin))}，在标点 {tuple(map(round, anchor))} 放大地图搜索房区。')
             zoomed = True
             self._partial_zoom = 0
-            if self._wheel(info, origin, 6):
+            if self._wheel(info, anchor, 6):
                 detail, current = self._sample(.4)
                 if current != info:
                     return None
@@ -274,24 +283,10 @@ class LandingMap:
             scale = zoom_ratio(base, origin, detail, player) if player is not None else None
             target = choose_house(detail, player, origin, scale, bot.target_points, excluded) if scale else None
             if target is None:
-                print('落地：放大图未确认玩家、倍率或屋顶，缩回全图重选房区。')
+                print('落地：放大图未确认玩家、倍率或屋顶，不用全图房区代替单栋房屋。')
                 if detail is None:
-                    detail, current = self._restore_overview(info, center, self._partial_zoom or 6)
-                else:
-                    if not self._wheel(info, center, -12):
-                        return None
-                    detail, current = self._sample(.35)
-                if current != info:
-                    return None
-                zoomed = False
-                player = player_position(detail) if detail is not None else None
-                if player is None or math.dist(player, origin) > 5:
-                    print('落地：全图未恢复或玩家位置变化，取消右键。')
-                    return None
-                scale = 1
-                target = choose_house(detail, player, player, scale, bot.target_points, excluded)
-            if target is None:
-                print('落地：全图没有符合距离和排除条件的房区，未发送右键。')
+                    self._restore_overview(info, center, self._partial_zoom or 6)
+                    zoomed = False
                 return None
             if not self._mark(detail, info, target):
                 return None
@@ -303,9 +298,9 @@ class LandingMap:
 
 class HouseRoute:
     """区域标和精标独立计次；只有已验证的标记才允许导航。"""
-    def __init__(self, jump=None, *, coarse=False, one_shot=False):
+    def __init__(self, jump=None, *, coarse=False):
         self.excluded = [] if jump is None else [jump]
-        self.one_shot = one_shot
+        self.entry_until = None
         self.remaining = 3
         self.retry_at = 0.
         self.active = False
@@ -316,12 +311,25 @@ class HouseRoute:
     @classmethod
     def from_jump(cls, jump, now):
         # 飞行期间已经完成首标。落地才开始地面导航计时。
-        route = cls(jump, coarse=True)
+        return cls.from_waypoint(jump, now)
+
+    @classmethod
+    def from_waypoint(cls, waypoint, now):
+        route = cls(waypoint, coarse=True)
         route._start(now)
         return route
 
+    @property
+    def at_house(self):
+        return self.entry_until is not None
+
+    def finish_house(self, now):
+        # 已精标的楼在 marked 中就记入排除表，离屋或找门超时后改选下一栋。
+        self.entry_until = None
+        self.retry_at = now
+
     def due(self, now):
-        return not self.active and self.remaining > 0 and now >= self.retry_at
+        return not self.active and not self.at_house and self.remaining > 0 and now >= self.retry_at
 
     def begin_detail(self):
         self.coarse = False
@@ -339,13 +347,14 @@ class HouseRoute:
         self.active = False
         self.retry_at = now + 3
         if target is not None:
-            if self.coarse:
-                self.waypoint = target.world
-            else:
+            self.waypoint = target.world
+            if not self.coarse:
                 self.excluded.append(target.world)
             self._start(now)
+        elif not self.remaining:
+            print('导航：标点重试用尽，停步，不追旧标或搜索附近建筑。')
 
-    def follow(self, now, distance, visible):
+    def follow(self, now, distance, visible, *, aligned=True):
         if not self.active:
             return False
         if visible:
@@ -357,7 +366,7 @@ class HouseRoute:
             self.closest = distance
             self.progress = now
         # 区域标只需进入附近，不必跑到图钉下才重新开图。
-        if distance is None or distance > (65 if self.coarse else 20):
+        if distance is None or distance > (65 if self.coarse else 20) or (not self.coarse and not aligned):
             self.near_since = None
         elif self.near_since is None:
             self.near_since = now
@@ -365,20 +374,19 @@ class HouseRoute:
         stalled = (self.coarse or self.closest < math.inf) and now - self.progress >= 14
         if arrived or stalled or now - self.last_seen >= 7 or now - self.started >= 55:
             self.active = False
-            if self.one_shot:
-                # 训练岛的区域首标只用于抵达目标区域；之后交给画面中的房区/安全区检测，
-                # 不重新开地图，也不把同一块地图重复识别。
-                self.remaining = 0
-                print('训练岛：区域导航结束，后续改由房区与安全区识别接管。')
-            elif self.coarse:
+            if self.coarse:
                 self.retry_at = now
                 if arrived:
                     self.begin_detail()
                 elif self.remaining:
                     print('导航：区域标丢失或无进展，停步开全图复核距离。')
                 else:
-                    print('导航：区域标重试用尽，停步观察附近建筑。')
+                    print('导航：区域标重试用尽，停步，不搜索附近建筑。')
+            elif arrived:
+                # 到达屋顶标并不代表已进屋。保留这个目标，给门和外墙识别留出时间。
+                self.entry_until = now + 20
+                print('导航：已接近并对准房屋标点，开始寻找该楼入口。')
             else:
                 self.retry_at = now + 1
-                print('导航：已到房区或导航无进展，停止追点。' + ('准备重选。' if self.remaining else '仅观察附近建筑。'))
+                print('导航：房屋标点丢失或无进展，停步。' + ('准备重选。' if self.remaining else '重试用尽。'))
         return self.active

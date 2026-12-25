@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
+from core.inventory import Inventory, Item
 from core.resource_walker import ResourceWalker
 from core.strategy import StrategySettings
 
@@ -17,10 +18,10 @@ def map_frame(player=(964, 540)):
 
 
 class ResourceWalkerTests(unittest.TestCase):
-    def make_bot(self, *, empty=True, points=None):
+    def make_bot(self, *, empty_only=False, points=None):
         bot = Mock()
-        bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=False,
-                                        force_resource_fallback=True)
+        bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=empty_only,
+                                        force_resource_fallback=not empty_only)
         bot.running = True
         bot.check_interrupt.return_value = False
         bot._wait_while_running.return_value = True
@@ -60,6 +61,8 @@ class ResourceWalkerTests(unittest.TestCase):
             self.assertTrue(walker.tick(50.0))
         # 玩家在虚拟 (964,540) -> 地图坐标 (544,540)；最近点是 B(500,500)
         self.assertEqual(walker.last_target['id'], 2)
+        self.assertTrue(walker.screen_changed)
+        bot.human_key_tap.assert_not_called()
         # 点位地图坐标 + map_offset(420,0) -> 虚拟客户区 (920, 500)
         bot.virtual_to_real_screen.assert_any_call(920, 500, unittest.mock.ANY)
         bot._human_click.assert_called_with(920, 500, button='right')
@@ -128,54 +131,69 @@ class ResourceWalkerTests(unittest.TestCase):
         bot._set_ground_key.assert_any_call('shift', False)
         self.assertFalse(walker.executed)
 
-    def test_cooldown_begins_after_slow_inventory_check(self):
-        bot = self.make_bot()
-        bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=True,
-                                        force_resource_fallback=False)
-        walker = ResourceWalker(bot, interval=3)
-        walker.inventory_empty = Mock(return_value=False)
-        with patch('core.resource_walker.time.monotonic', side_effect=[50., 57.]):
-            self.assertFalse(walker.tick(50.))
-            self.assertTrue(walker.screen_changed)
-            self.assertEqual(walker.next_check, 60.)
-            self.assertFalse(walker.tick(59.))
+    def test_empty_only_does_not_poll_or_open_backpack_without_room_result(self):
+        bot = self.make_bot(empty_only=True)
+        walker = ResourceWalker(bot, interval=3, run_seconds=0)
+        for now in (50., 60., 600.):
+            self.assertFalse(walker.tick(now))
             self.assertFalse(walker.screen_changed)
-        walker.inventory_empty.assert_called_once()
+        self.assertEqual(walker.next_check, 0.)
+        bot.human_key_tap.assert_not_called()
+        bot._human_key_hold.assert_not_called()
+        bot.capture_game_screen.assert_not_called()
 
-    def test_empty_only_requires_empty_inventory(self):
-        bot = self.make_bot()
-        bot.strategy = StrategySettings(resource_walk=True, empty_inventory_fallback=True,
-                                        force_resource_fallback=False)
+    def test_empty_only_latest_unknown_weapon_or_nearby_item_clears_confirmation(self):
+        bot = self.make_bot(empty_only=True)
         walker = ResourceWalker(bot, interval=0, run_seconds=0)
-        walker.inventory_empty = Mock(return_value=False)
-        with patch('core.resource_walker.time.sleep'), patch('core.resource_walker.time.monotonic', return_value=50.0):
-            self.assertFalse(walker.tick(50.0))
-        walker.inventory_empty = Mock(return_value=None)
-        with patch('core.resource_walker.time.sleep'), patch('core.resource_walker.time.monotonic', return_value=50.0):
-            self.assertFalse(walker.tick(50.0))
-        walker.inventory_empty = Mock(return_value=True)
-        with patch('core.resource_walker.time.sleep'), patch('core.resource_walker.time.monotonic', return_value=50.0):
-            self.assertTrue(walker.tick(50.0))
-        bot._human_click.assert_called_with(920, 500, button='right')
+        for inv in (None, Inventory(None, (), weapon_conflict=True), Inventory(('2', 'AKM'), ()),
+                    Inventory(None, (Item('5.56', 100, 150),))):
+            with self.subTest(inv=inv):
+                walker.record_inventory(Inventory(None, ()))
+                walker.record_inventory(inv)
+                self.assertFalse(walker.tick())
+                self.assertFalse(walker.screen_changed)
+        bot.human_key_tap.assert_not_called()
+        bot._human_key_hold.assert_not_called()
+        bot.capture_game_screen.assert_not_called()
 
-    def test_reset_clears_progress(self):
-        walker = ResourceWalker(Mock(), interval=0)
+    def test_empty_only_consumes_confirmation_once_after_success(self):
+        bot = self.make_bot(empty_only=True)
+        walker = ResourceWalker(bot, interval=0, run_seconds=0)
+        walker.record_inventory(Inventory(None, ()))
+        self.assertTrue(walker.tick())
+        self.assertTrue(walker.screen_changed)
+        bot._human_click.assert_called_once_with(920, 500, button='right')
+        self.assertFalse(walker.tick())
+        self.assertFalse(walker.screen_changed)
+        bot.capture_game_screen.assert_called_once()
+        walker.record_inventory(Inventory(None, ()))
+        self.assertTrue(walker.tick())
+        self.assertEqual(walker.executed, {2, 3})
+        bot.human_key_tap.assert_not_called()
+
+    def test_empty_only_failed_alignment_can_retry_after_cooldown(self):
+        bot = self.make_bot(empty_only=True)
+        bot.compass_align.side_effect = [False, True]
+        walker = ResourceWalker(bot, interval=3, run_seconds=0)
+        walker.record_inventory(Inventory(None, ()))
+        self.assertFalse(walker.tick(50.))
+        self.assertTrue(walker.screen_changed)
+        self.assertGreaterEqual(walker.next_check, 53.)
+        self.assertFalse(walker.tick(52.))
+        self.assertFalse(walker.screen_changed)
+        self.assertTrue(walker.tick(walker.next_check))
+        self.assertEqual(walker.executed, {2})
+
+    def test_reset_clears_progress_and_room_result(self):
+        bot = self.make_bot(empty_only=True)
+        walker = ResourceWalker(bot, interval=0, run_seconds=0)
         walker.executed = {1, 2}
+        walker.record_inventory(Inventory(None, ()))
         walker.reset()
         self.assertEqual(walker.executed, set())
-
-    def test_empty_inventory_reads_backpack_and_returns_result(self):
-        bot = self.make_bot()
-        walker = ResourceWalker(bot, interval=0)
-        bot.human_key_tap = Mock()
-        inv = Mock()
-        inv.equipped = None
-        inv.nearby = ()
-        with patch('core.resource_walker.read_inventory', return_value=inv):
-            self.assertTrue(walker.inventory_empty())
-        self.assertEqual([c.args[0] for c in bot.human_key_tap.call_args_list], ['tab', 'tab'])
-        with patch('core.resource_walker.read_inventory', return_value=None):
-            self.assertIsNone(walker.inventory_empty())
+        self.assertFalse(walker.tick())
+        self.assertFalse(walker.screen_changed)
+        bot._human_key_hold.assert_not_called()
 
 
 if __name__ == '__main__':

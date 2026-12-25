@@ -7,6 +7,7 @@ import time
 import numpy as np
 
 MODELS = Path(__file__).resolve().parents[1] / 'models'
+TRAINING_MAX_AGE = .32  # 与地面线程的同步帧时限一致，含采集后的等待时间。
 SAMPLES = 15600  # YAMNet: 0.975 s at 16 kHz
 SIDES = ('左', '中', '右')
 YAMNET_FOOTSTEPS = 48  # Walk, footsteps
@@ -34,6 +35,10 @@ def classify_stereo(pcm, scores, now):
     db = 10 * np.log10((power[1]+1e-12)/(power[0]+1e-12))
     side = '右' if db >= 3 else '左' if db <= -3 else '不明'
     return Cue(now, '疑似枪声' if shots >= steps else '疑似脚步', side)
+
+
+def _training_frame_fresh(at):
+    return 0 <= time.monotonic() - at <= TRAINING_MAX_AGE
 
 
 def sector(x):
@@ -110,6 +115,9 @@ class Observer:
             raise ValueError('当前窗口不属于 PUBG，已拒绝音频采集')
         self.foreground = win32gui.GetForegroundWindow
         self.cuda = cuda
+        self.training = False
+        self.training_detector = None  # 可在 start 前注入已加载的 OnnxHeadBodyDetector。
+        self._training_unavailable = False
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.lock = threading.Lock()
@@ -208,16 +216,45 @@ class Observer:
             raise ValueError('人物模型类别不匹配')
         self.model = model
 
-    def detect(self, frame, at):
-        # 单排模式由地面线程同步推理，避免用上一次转视角之前的异步框。
+    def _training_rows(self, frame, w, h):
+        """只将 body 映射为人物；空列表是正常结果，None 才表示需要降级。"""
+        try:
+            from core.damage_mode import CLASS_BODY, CONF_THRESHOLD, OnnxHeadBodyDetector
+            if self.training_detector is None:
+                self.training_detector = OnnxHeadBodyDetector(MODELS / 'v26.onnx')
+            detections = self.training_detector.detect(frame, frame_w=w, frame_h=h)
+        except Exception as exc:
+            # ONNX Runtime 的加载异常依赖具体后端；本次观察不逐帧重试。
+            self._training_unavailable = True
+            print(f'训练场人物模型不可用（{type(exc).__name__}），改用原人物模型。')
+            return None
+        return [(d.x1, d.y1, d.x2, d.y2, d.conf, 0) for d in detections
+                if d.cls == CLASS_BODY and CONF_THRESHOLD <= d.conf <= 1]
+
+    def _yolo_rows(self, frame):
         if self.model is None:
             self._load_model()
         # GPU 上保留远处小人物的细节，CPU 限制分辨率避免长期触发过期保护。
         size = 1536 if self.cuda else 960
         pred = self.model.predict(frame, classes=[0], conf=.5, verbose=False, imgsz=size,
                                   device=0 if self.cuda else 'cpu', half=self.cuda)[0]
-        rows = pred.boxes.data.tolist()
+        return pred.boxes.data.tolist()
+
+    def detect(self, frame, at):
+        # 单排模式由地面线程同步推理，避免用上一次转视角之前的异步框。
+        training = self.training
+        if training and not _training_frame_fresh(at):
+            return []
         h, w = frame.shape[:2]
+        rows = None
+        if training and not self._training_unavailable:
+            rows = self._training_rows(frame, w, h)
+            if rows is None and not _training_frame_fresh(at):
+                return []  # 加载失败已超时，不再为旧帧启动第二个模型。
+        if rows is None:
+            rows = self._yolo_rows(frame)
+        if training and not _training_frame_fresh(at):
+            return []  # 过期框不参与连续两帧确认。
         current = person_sectors(rows, w, h)
         stable = current & self.previous if at-self.previous_time < 1.6 else set()
         self.visual = (at, stable)

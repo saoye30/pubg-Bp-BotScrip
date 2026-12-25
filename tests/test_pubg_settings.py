@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from core.pubg_settings import apply_settings, candidate_paths, display_size, read_values
+from core.pubg_settings import apply_settings, candidate_paths, describe_settings, display_size, fixed_config, read_values
 
 SAMPLE = """[/Script/Engine.GameUserSettings]
 ResolutionSizeX=1280
@@ -22,6 +22,47 @@ InGameCustomFrameRateLimit=90.000000
 
 
 class PubgSettingsTests(unittest.TestCase):
+    def test_default_keys_patch_only_the_input_lists_and_keep_mouse_settings(self):
+        raw = (b'\xef\xbb\xbf[/Script/TslGame.TslGameUserSettings]\r\n'
+               b'CustomInputSettins=(ActionKeyList=((ActionName="Test,#;)",Keys=((Key=G),()))),'
+               b'AxisKeyList=((AxisName="Move",Scale=-1,Keys=((Key=Down),()))),'
+               b'MouseSensitiveList=((Name="Targeting",Sensitivity=45)),bHasKeySettingsChanged=True) ; keep\r\n'
+               b'TslPersistantData=(Other=(X=1),CustomInputSettings=(ActionKeyList=((Key=H)),AxisKeyList=),Tail=7)\r\n'
+               b'[ScalabilityGroups]\r\nsg.ResolutionQuality=85\r\n'
+               b'[Other]\r\nCustomInputSettins=(ActionKeyList=((Key=W)))\r\n')
+        result = fixed_config(raw)
+        self.assertIn(b'CustomInputSettins=(ActionKeyList=(),AxisKeyList=(),MouseSensitiveList=((Name="Targeting",'
+                      b'Sensitivity=45)),bHasKeySettingsChanged=False) ; keep\r\n', result)
+        self.assertIn(b'Other=(X=1),CustomInputSettings=(ActionKeyList=(),AxisKeyList=),Tail=7', result)
+        self.assertTrue(result.endswith(raw[raw.index(b'[Other]'):]))
+        self.assertEqual(fixed_config(result), result)
+        self.assertTrue(result.startswith(b'\xef\xbb\xbf'))
+        self.assertNotIn(b'\n', result.replace(b'\r\n', b''))
+
+    def test_read_summary_ignores_unrelated_sections_and_inactive_limits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'GameUserSettings.ini'
+            path.write_text(SAMPLE + 'LobbyFrameRateLimitType=Unlimited\nInGameFrameRateLimitType=DisplayBased\n'
+                            'culturenAme = zh-CN # language\nColorBlindType=2\nbHasKeySettingsChanged=False\n'
+                            '[Other]\nCultureName=en-US\nColorBlindType=0\nResolutionSizeX=999\n', encoding='utf8')
+            text = describe_settings(read_values(path))
+            for item in ('1280×720', '大厅 不限帧', '对局 跟随显示器', '简体中文', '色盲模式：开启', '键位：默认'):
+                self.assertIn(item, text)
+            self.assertNotIn('90 FPS', text)
+        self.assertIn('对局 不限帧', describe_settings({'FrameRateLimit': '0.000000'}))
+        self.assertIn('键位：未记录', describe_settings({}))
+        self.assertIn('语言：—', describe_settings({}))
+        self.assertIn('键位：自定义', describe_settings({
+            'CustomInputSettins': '(AxisKeyList=)',
+            'TslPersistantData': '(CustomInputSettings=(ActionKeyList=((Key=G))))',
+        }))
+
+    def test_damaged_input_is_not_replaced_by_a_partial_patch(self):
+        raw = SAMPLE.encode() + b'CustomInputSettins=(ActionKeyList=((Key=G)),AxisKeyList=(\n'
+        with self.assertRaisesRegex(ValueError, '键位'):
+            fixed_config(raw)
+        self.assertIn('键位：未知', describe_settings({'CustomInputSettins': '(ActionKeyList=('}))
+
     def test_display_detection_uses_physical_pixels_and_existing_game_monitor(self):
         with patch('win32api.EnumDisplaySettings', return_value=SimpleNamespace(PelsWidth=3840, PelsHeight=2160)) as query, \
                 patch('core.display.find_pubg_window', return_value=123) as find, \

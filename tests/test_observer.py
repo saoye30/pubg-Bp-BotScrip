@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from core.damage_mode import CLASS_BODY, CLASS_HEAD, Detection
 from core.observer import Cue, Observer, SAMPLES, classify_stereo, describe, person_sectors
 from logic.bot import PUBGSmartMarkerV9
 
@@ -113,6 +114,85 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(obs.status(), '观察已停止')
         obs.close()
         self.assertIsNone(obs.frame)
+
+    def test_training_shared_detector_body_only_and_same_filters(self):
+        frame = np.full((1080, 1920, 3), 128, dtype=np.uint8)
+        obs = Observer(123, False)
+        obs.training = True
+        obs.training_detector = Mock()
+        obs.training_detector.detect.return_value = [
+            Detection(940, 448, 960, 470, .94, CLASS_HEAD),
+            Detection(930, 470, 970, 580, .74, CLASS_BODY),
+            Detection(460, 340, 980, 1080, .95, CLASS_BODY),
+            Detection(1630, 810, 1780, 970, .9, CLASS_BODY),
+            Detection(210, 440, 240, 540, .59, CLASS_BODY)]
+        with patch('core.observer.time.monotonic', return_value=10.1), patch.object(obs, '_load_model') as load:
+            self.assertEqual(obs.detect(frame, 10), [(930, 470, 970, 580, .74)])
+            obs.training_detector.detect.assert_called_once_with(frame, frame_w=1920, frame_h=1080)
+            self.assertEqual(obs.visual, (10, set()))
+            obs.detect(frame, 10.1)
+            self.assertEqual(obs.visual, (10.1, {'中'}))
+            load.assert_not_called()
+
+    def test_training_lazy_load_once_and_no_yolo_for_empty_or_head_only(self):
+        obs = Observer(123, True)
+        obs.training = True
+        with patch('core.damage_mode.OnnxHeadBodyDetector') as create, \
+                patch('core.observer.time.monotonic', return_value=10.1), patch.object(obs, '_load_model') as load:
+            detector = create.return_value
+            detector.detect.side_effect = [[], [Detection(5, 20, 15, 48, .9, CLASS_HEAD)]]
+            self.assertEqual(obs.detect(self.frame, 10), [])
+            self.assertEqual(obs.detect(self.frame, 10.1), [])
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0].name, 'v26.onnx')
+            detector.detect.assert_called_with(self.frame, frame_w=100, frame_h=100)
+            load.assert_not_called()
+
+    def test_normal_mode_and_failed_training_use_original_yolo(self):
+        for cuda, size in ((False, 960), (True, 1536)):
+            with self.subTest(cuda=cuda), patch('core.observer.time.monotonic', return_value=10.1):
+                obs = Observer(123, cuda)
+                self.assertFalse(obs.training)
+                obs.training_detector = Mock()
+                obs.training_detector.detect.side_effect = OSError('model unavailable')
+                obs.model = Mock()
+                result = Mock()
+                result.boxes.data.tolist.return_value = [[5, 20, 15, 48, .9, 0]]
+                obs.model.predict.return_value = [result]
+                expected = [(5, 20, 15, 48, .9)]
+                self.assertEqual(obs.detect(self.frame, 10), expected)
+                obs.training_detector.detect.assert_not_called()
+                obs.training = True
+                self.assertEqual(obs.detect(self.frame, 10.05), expected)
+                self.assertEqual(obs.detect(self.frame, 10.1), expected)
+                obs.training_detector.detect.assert_called_once()
+                self.assertEqual(obs.model.predict.call_count, 3)
+                obs.model.predict.assert_called_with(self.frame, classes=[0], conf=.5, verbose=False,
+                                                     imgsz=size, device=0 if cuda else 'cpu', half=cuda)
+
+    def test_training_discards_stale_frames_before_and_after_detection(self):
+        obs = Observer(123, False)
+        obs.training = True
+        obs.training_detector = Mock()
+        obs.training_detector.detect.return_value = [Detection(5, 20, 15, 48, .9, CLASS_BODY)]
+        with patch('core.observer.time.monotonic', return_value=10.33):
+            self.assertEqual(obs.detect(self.frame, 10), [])
+            obs.training_detector.detect.assert_not_called()
+        with patch('core.observer.time.monotonic', side_effect=[10.01, 10.33]):
+            self.assertEqual(obs.detect(self.frame, 10), [])
+        obs.training_detector.detect.assert_called_once()
+        self.assertIsNone(obs.visual)
+        self.assertEqual(obs.previous, set())
+
+    def test_training_slow_load_failure_skips_yolo_for_expired_frame(self):
+        obs = Observer(123, False)
+        obs.training = True
+        with patch('core.damage_mode.OnnxHeadBodyDetector', side_effect=ImportError), \
+                patch('core.observer.time.monotonic', side_effect=[10.01, 10.33]), \
+                patch.object(obs, '_load_model') as load:
+            self.assertEqual(obs.detect(self.frame, 10), [])
+            load.assert_not_called()
+        self.assertIsNone(obs.visual)
 
     def test_two_visual_frames_required(self):
         obs = Observer(123, False)

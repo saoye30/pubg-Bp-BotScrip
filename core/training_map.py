@@ -11,33 +11,36 @@ from core.display import map_to_virtual, map_view
 from core.map_vision import player_candidates
 from core.landing_map import House, LandingMap, yellow_count
 
-# 训练岛参考图上的区域入口，与第二阶段逐栋搜索的屋顶分开。
-APPROACHES = {
-    '城镇房区': ((675, 641), (637, 626)),
-    '训练仓库': ((685, 694), (812, 733)),
-    '码头': ((549, 387),),
-    '加油站': ((908, 317),),
-    '赛车场': ((384, 490),),
-}
-
+# 参考图原始像素，不是 1080 画布坐标。每栋只登记一个实心屋顶内点；
+# 两阶段及排除表共用这个标识，不能用院子入口、连通域质心或相邻色块代替。
 BUILDINGS = {
-    '城镇房区': ((631, 611), (635, 644), (645, 661), (654, 631), (665, 654),
-                 (704, 598), (714, 610), (704, 625)),
-    '训练仓库': ((685, 708), (812, 746)),
-    '码头': ((525, 413), (553, 400)),
+    '城镇房区': ((666, 651), (647, 661), (628, 610), (635, 639), (655, 643),
+                 (704, 598), (712, 612), (704, 625)),
+    '训练仓库': ((685, 706), (812, 746)),
+    '码头': ((523, 418), (551, 404)),
     '加油站': ((920, 308),),
     '赛车场': ((371, 479),),
 }
 
 
-def _island_roofs(image):
-    # 训练岛按专用底图配准；小屋顶的质心还要在回退后复现，不能换成正式图的内切点。
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (13, 24, 142), (37, 148, 255))
-    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
-    return [tuple(map(round, center)) for (_, _, w, h, area), center in zip(stats[1:], centers[1:])
-            if 2 <= min(w, h) and max(w, h) <= 40 and max(w, h) <= 4 * min(w, h)
-            and area >= 5 and area >= .48 * w * h]
+def _on_roof(image, pixel, scales):
+    """只核验指定内点所在的屋顶，不从附近寻找替代点。"""
+    x, y = pixel
+    sx, sy = scales
+    radius = math.ceil(42 * max(sx, sy))
+    left, top = max(0, x-radius), max(0, y-radius)
+    hsv = cv2.cvtColor(image[top:y+radius+1, left:x+radius+1], cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (13, 24, 142), (37, 125, 255))
+    px, py = x-left, y-top
+    # 高饱和图钉、白色图标、细线和小道具都不能提供落点证据。
+    if not mask[py, px] or hsv[py, px, 2] < 170 or yellow_count(image, pixel) >= 25:
+        return False
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    _, _, w, h, area = stats[labels[py, px]]
+    if not (4 <= w/sx <= 40 and 4 <= h/sy <= 40 and area >= max(24*sx*sy, .35*w*h)):
+        return False
+    depth = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    return depth[py, px] >= max(2., 1.5 * min(sx, sy))
 
 
 @dataclass(frozen=True)
@@ -49,19 +52,23 @@ class IslandView:
     def project(self, world):
         return tuple(map(float, self.transform @ np.array([*world, 1.])))
 
+    def player_world(self):
+        return np.linalg.solve(self.transform[:, :2], self.player - self.transform[:, 2])
+
     def select(self, area, excluded=(), *, min_distance=24, locations=BUILDINGS):
         if self.player is None or area == '不自动标点':
             return None
         groups = locations if area == '就近房屋' else {area: locations.get(area, ())}
+        player = self.player_world()
         options = []
         for name, buildings in groups.items():
             for x, y in buildings:
                 if (x, y) in excluded:
                     continue
                 mx, my = self.project((x, y))
-                distance = math.dist(self.player, (mx, my))
-                if 22 <= mx < 1058 and 22 <= my < 1058 and distance >= min_distance:
-                    options.append((distance, name, (x, y)))
+                if (22 <= mx < 1058 and 30 <= my < 1058
+                        and math.dist(self.player, (mx, my)) >= min_distance):
+                    options.append((math.dist(player, (x, y)), name, (x, y)))
         return min(options)[1:] if options else None
 
     def action(self, info, area):
@@ -78,45 +85,60 @@ class TrainingMapVision:
         reference = load('training_map_reference.png')
         self.sift = cv2.SIFT_create(nfeatures=800)
         self.features = self._features(reference) if reference is not None else None
+        self.detail_features = self._features(reference, 1.) if self.features is not None else None
 
-    def _features(self, image):
+    def _features(self, image, scale=.6):
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        small = cv2.resize(gray, None, fx=.6, fy=.6, interpolation=cv2.INTER_AREA)
+        small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         keys, descriptors = self.sift.detectAndCompute(small, None)
         if descriptors is None or len(keys) < 12:
             return None
-        return np.float32([k.pt for k in keys]) / .6, descriptors
+        return np.float32([k.pt for k in keys]) / scale, descriptors
 
     def locate(self, frame, info):
         if self.features is None or frame is None or not info or frame.shape[:2] != (1080, 1920):
             return None
         island = map_view(frame, info)[:, 420:1500]
-        current = self._features(island)
+        matrix = self._register(self.features, self._features(island))
+        if matrix is None and self.detail_features is not None:
+            # 高倍率图只覆盖参考图的一小块，用原尺寸参考纹理反查缩小后的局部图。
+            matrix = self._register(self.detail_features, self._features(island, .4), detail=True)
+        if matrix is None:
+            return None
+        players = player_candidates(island)
+        return IslandView(matrix, players[0] if len(players) == 1 else None, len(players) > 1)
+
+    @staticmethod
+    def _register(reference, current, *, detail=False):
         if current is None:
             return None
-        ref_pts, ref_desc = self.features
-        pts, desc = current
-        matches = cv2.BFMatcher().knnMatch(ref_desc, desc, k=2)
+        (src, first), (dst, second) = (current, reference) if detail else (reference, current)
+        matches = cv2.BFMatcher().knnMatch(first, second, k=2)
         good = [a for a, b in matches if a.distance < .72 * b.distance]
         if len(good) < 12:
             return None
-        source = ref_pts[[m.queryIdx for m in good]]
-        dest = pts[[m.trainIdx for m in good]]
+        source = src[[m.queryIdx for m in good]]
+        dest = dst[[m.trainIdx for m in good]]
+        if detail:
+            source, dest = dest, source
         matrix, inliers = cv2.estimateAffine2D(source, dest, ransacReprojThreshold=4)
         if matrix is None or int(inliers.sum()) < max(12, int(.55 * len(good))):
             return None
         inside = dest[inliers.ravel() != 0]
         # 允许非等比显示，但不接受翻转、斜切或仅匹配一个小图标的结果。
         sx, sy = matrix[0, 0], matrix[1, 1]
-        if (min(np.ptp(inside, axis=0)) < 140 or not .55 <= sx <= 4 or not .85 <= sy / sx <= 1.15
-                or max(abs(matrix[1, 0]), abs(matrix[0, 1])) > .025):
+        scale_ok = 3 <= sx <= 9 if detail else .55 <= sx <= 4
+        if (min(np.ptp(inside, axis=0)) < 140 or not scale_ok or not .85 <= sy / sx <= 1.15
+                or max(abs(matrix[1, 0]), abs(matrix[0, 1])) > (.008 * sx if detail else .025)):
             return None
-        players = player_candidates(island)
-        return IslandView(matrix, players[0] if len(players) == 1 else None, len(players) > 1)
+        return matrix
 
 
 class TrainingMap(LandingMap):
     """训练岛使用独立参考图和区域；共用滚轮、点击复核与新黄标验证。"""
+    _min_detail_scale = None
+    _click_target = None
+
     def _offset(self, info):
         # 训练岛参考图按完整 1080 方形配准，不沿用正式地图的 1050 裁剪。
         return 420, 0
@@ -125,10 +147,56 @@ class TrainingMap(LandingMap):
         self.view = self.bot.training_map_vision.locate(frame, info)
         if self.view is None:
             return None
+        # _mark 移动光标后还会取新帧复核；不能仅凭屋顶周围纹理相似就放行。
+        if self._min_detail_scale is not None:
+            if (self.view.ambiguous or self.view.player is None
+                    or not np.all(self.view.transform.diagonal() >= self._min_detail_scale)):
+                return None
+        if self._click_target is not None:
+            # 仅复核移动光标后的首帧。点击后的新黄标本身也可能像玩家圆点。
+            target, self._click_target = self._click_target, None
+            if (self.view.ambiguous or math.dist(self.view.project(target.world), target.pixel) > 1.5
+                    or (self.view.player is not None and math.dist(self.view.player, target.pixel) < 24)):
+                return None
         return map_view(frame, info)[:, 420:1500]
 
+    def _mark(self, image, info, target):
+        if not _on_roof(image, target.pixel, self.view.transform.diagonal()):
+            print(f'训练岛：无法确认 {target.world} 的屋顶内点，取消标点。')
+            return False
+        self._click_target = target
+        try:
+            return super()._mark(image, info, target)
+        finally:
+            self._click_target = None
+
+    def _select(self, route, area):
+        name = route.area or area
+        world = route.waypoint
+        if self.view.player is None:
+            # 只有指定房区、尚无初标时才可不依赖玩家位置。
+            if route.coarse and world is None and name in BUILDINGS:
+                return name, BUILDINGS[name][0]
+            return None
+        if world is not None and world not in route.excluded:
+            # 关图后由 HouseRoute.marked 写入 waypoint；精标成功才加入 excluded。
+            # 无论丢标复核、已到达还是精标失败重试，都不能重选另一栋。
+            if world not in BUILDINGS.get(name, ()):
+                return None
+            if route.coarse and math.dist(self.view.player_world(), world) <= 40:
+                route.begin_detail()
+            return name, world
+        selected = self.view.select(name, route.excluded, min_distance=24 if route.coarse else 10)
+        if route.coarse and not selected:
+            # 已在屋顶附近，直接放大，避免在全图上覆盖玩家图标。
+            selected = self.view.select(name, route.excluded, min_distance=10)
+            if selected:
+                route.area, route.waypoint = selected
+                route.begin_detail()
+        return selected
+
     def remark(self, info, area, route):
-        if not self._ready():
+        if area == '不自动标点' or not self._ready():
             return None
         self.bot._ground_press('delete')
         center = (540, 540)
@@ -140,95 +208,53 @@ class TrainingMap(LandingMap):
         if self.view.ambiguous:
             print('训练岛：存在多个玩家候选，不猜测位置。')
             return None
-        if self.view.player is None:
-            # 指定区域的入口由参考图决定，不依赖玩家位置。就近选区和精标仍须定位玩家。
-            if not route.coarse or route.waypoint is not None or area not in APPROACHES:
-                print('训练岛：未定位玩家，不能判断最近区域或到达距离。')
-                return None
-            selected = area, APPROACHES[area][0]
-            print(f'训练岛：玩家图标暂不可见，按已配准的「{area}」入口初标。')
-        elif route.coarse and route.waypoint is not None:
-            distance = math.dist(self.view.player, self.view.project(route.waypoint))
-            if distance <= 40 * self.view.transform[0, 0]:
-                route.begin_detail()
-            else:
-                selected = route.area, route.waypoint
-        elif route.coarse:
-            selected = self.view.select(area, locations=APPROACHES)
-            if not selected:
-                # 玩家恰在入口上时选同区其他可见的建筑，避免图钉与人物重叠。
-                selected = self.view.select(area)
-        if not route.coarse:
-            selected = self.view.select(route.area or area, route.excluded, min_distance=10)
+        selected = self._select(route, area)
         if not selected:
-            print('训练岛：区域内没有剩余可标记的建筑。')
+            print('训练岛：无法定位玩家或没有可标记的建筑。')
             return None
         name, world = selected
-        anchor = self.view.project(world)
+        anchor = tuple(map(round, self.view.project(world)))
         if not (22 <= anchor[0] < 1058 and 30 <= anchor[1] < 1058):
             return None
         if route.coarse:
-            # 首次用全图上的区域入口引路，不依赖局部纹理、屋顶检测或缩放成功。
-            target = House(tuple(map(round, anchor)), world)
-            if self.view.player is None and yellow_count(base, target.pixel) >= 25:
-                print('训练岛：入口已有黄色图标，无法区分玩家和旧标，取消右键。')
-                return None
+            target = House(anchor, world)
             if self._mark(base, info, target):
                 route.area = name
-                print(f'训练岛：已确认区域初标 {name} {world}，接近后再放大找房。')
+                print(f'训练岛：已确认屋顶初标 {name} {world}，接近后再放大精标。')
                 return target
             return None
-        # 第二次使用刚定位的玩家选建筑；就近房屋也锁定首次选中的区域。
-        base_view = self.view
-        zoomed = True
+        # 全图只提供放大锚点。精标失败返回 None，关图和有限重试由调用端负责。
+        base_scale = self.view.transform.diagonal()
+        steps = 3
+        if not self._wheel(info, anchor, steps):
+            return None
+        self._min_detail_scale = 1.1 * base_scale
         try:
-            if not self._wheel(info, anchor, 3):
-                return None
             detail, current = self._sample(.4)
             if current != info or not self._ready():
                 return None
-            if detail is not None:
-                x, y = self.view.project(world)
-            if (detail is None or self.view.player is None or self.view.transform[0, 0] < 1.1 * base_view.transform[0, 0]
-                    or not (32 <= x < 1048 and 32 <= y < 1048)):
-                print(f'训练岛：放大后无法定位 {name} {world}，缩回全图复核同一栋楼。')
-                detail, current = self._restore_overview(info, center, 3)
-                zoomed = False
-                if detail is None or current != info or self.view.player is None:
-                    print('训练岛：未能重新确认全图和玩家，取消右键。')
-                    return None
-                x, y = self.view.project(world)
-                if math.dist((x, y), anchor) > 5 or math.dist((x, y), self.view.player) < 24:
-                    print('训练岛：全图位置变化或目标离玩家过近，取消右键。')
-                    return None
-            # 放大后查找该区域各栋建筑附近的实拍屋顶；优先选离玩家近的有效屋顶。
-            scale = float(self.view.transform[0, 0])
-            player = self.view.player
-            candidates = []
-            pixels = _island_roofs(detail)
-            for building in BUILDINGS[name]:
-                if building in route.excluded:
-                    continue
-                projected = self.view.project(building)
-                for pt in pixels:
-                    if (20 <= pt[0] < 1060 and 30 <= pt[1] < 1060
-                            and math.dist(pt, projected) <= 6 * scale and math.dist(pt, player) >= 24):
-                        candidates.append((math.dist(pt, player), math.dist(pt, projected), pt, building))
-            if candidates:
-                _, _, pixel, world = min(candidates)
-            elif math.dist(player, (x, y)) >= 24:
-                pixel = (round(x), round(y))
-            else:
-                print('训练岛：目标与玩家图标重叠，未找到可独立标记的屋顶。')
+            if detail is None:
+                print('训练岛：未确认地图放大或唯一玩家，取消精标。')
                 return None
+            # 放大可能同时平移和非等比缩放，重新配准同一参考点，绝不按玩家重排。
+            pixel = tuple(map(round, self.view.project(world)))
+            if not (all(32 <= v < 1048 for v in pixel) and math.dist(pixel, self.view.player) >= 24):
+                print('训练岛：原屋顶越界或与玩家图标重叠，取消精标。')
+                return None
+            scale = float(self.view.transform[0, 0])
             target = House(pixel, world)
-            if self._mark(detail, info, target):
-                print(f'训练岛：已确认房区精标 {name} {world}，地图倍率 {scale:.1f}×。')
-                return target
-            print('训练岛：未确认新黄标，不跟随旧点。')
-            return None
+            if not self._mark(detail, info, target):
+                print('训练岛：未确认新黄标，不跟随旧点。')
+                return None
         finally:
-            if zoomed and self._ready():
-                image, current = self._sample()
-                if image is not None and current == info and self._wheel(current, center, -12):
-                    self.bot._wait_while_running(.35)
+            self._min_detail_scale = None
+            # 恢复帧仅供确认地图，绝不再用于右键。失焦或窗口变化时不追加输入。
+            overview = None
+            if (current is None or current == info) and self._ready():
+                overview, current = self._restore_overview(info, center, steps)
+        if (overview is None or current != info
+                or not np.allclose(self.view.transform.diagonal(), base_scale, rtol=.05)):
+            print('训练岛：精标后无法确认地图恢复，不跟随标点。')
+            return None
+        print(f'训练岛：已确认房区精标 {name} {world}，地图倍率 {scale:.1f}×。')
+        return target

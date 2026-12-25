@@ -52,6 +52,7 @@ class CircleRunnerTests(unittest.TestCase):
         self.assertFalse(runner.tick(100, shelter=True))
         self.assertFalse(runner.tick(103, shelter=True))
         self.assertTrue(runner.tick(109, shelter=True))
+        self.assertEqual(runner.last_waypoint, (540, 525))
         bot.virtual_to_real_screen.assert_called_once_with(964., 525., bot.capture_game_screen.return_value[1])
         bot._ground_press.assert_not_called()
         bot._set_ground_key.assert_not_called()

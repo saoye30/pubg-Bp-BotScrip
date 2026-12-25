@@ -45,6 +45,14 @@ class InventoryTests(unittest.TestCase):
         self.assertIsNone(parse_inventory([], rows).next_item())
         self.assertIsNone(parse_inventory([('AKM', 1320, 135, 62, 20)], rows).equipped)
 
+    def test_equipped_slot_with_joined_ammo_requires_exact_caliber(self):
+        header = [('附近', 70, 60, 45, 20)]
+        for text, expected in [('1M4165.56mm', ('1', 'M416')), ('M4167.62mm', None),
+                               ('M416弹匣', None), ('M4165.56mm枪口', None)]:
+            with self.subTest(text=text):
+                inv = parse_inventory(header, [(text, 1360, 100, 160, 23)])
+                self.assertEqual(inv.equipped, expected)
+
     def test_crop_and_rescale_to_game_coordinates(self):
         words = [('附近', 200, 100, 80, 40), ('5.56mm', 220, 310, 160, 40),
                  ('M416', 1640, 200, 100, 40)]
@@ -164,6 +172,49 @@ class SoloTests(unittest.TestCase):
         self.bot.capture_game_screen = Mock(return_value=(frame, info))
         self.cursor.side_effect = lambda: self.bot.human_key_tap.call_args_list.count(call('tab')) == 1
         return frame, info
+
+    def test_formal_empty_room_closes_bag_before_switching_to_hands(self):
+        self.setup_inventory()
+        inv = Inventory(None, ())
+        with patch('logic.solo.read_inventory', return_value=inv):
+            self.assertEqual(self.play.loot(room_search=True), inv)
+        self.assertIsNone(self.play.weapon)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('x')])
+
+    def test_formal_unknown_inventory_does_not_switch_to_hands(self):
+        self.setup_inventory()
+        conflict = parse_inventory([('附近', 80, 60, 48, 24), ('AKM', 1320, 135, 62, 20)],
+                                   [('M416', 1320, 135, 62, 20)])
+        for inv in (None, conflict):
+            self.bot.human_key_tap.reset_mock()
+            with patch('logic.solo.read_inventory', return_value=inv):
+                self.assertIsNone(self.play.loot(room_search=True))
+            self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_formal_empty_room_blocked_by_visible_menu_after_close(self):
+        self.setup_inventory()
+        self.cursor.side_effect = lambda: self.bot.human_key_tap.called
+        with patch('logic.solo.read_inventory', return_value=Inventory(None, ())):
+            self.play.loot(room_search=True)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_formal_room_equips_recognized_weapon_instead_of_switching_to_hands(self):
+        self.setup_inventory()
+        inv = Inventory(('2', 'AKM'), ())
+        with patch('logic.solo.read_inventory', return_value=inv):
+            self.assertEqual(self.play.loot(room_search=True), inv)
+        self.assertEqual(self.play.weapon, inv.equipped)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('2'), call('r')])
+
+    def test_training_house_route_reads_equipped_weapon_without_picking_outdoor_items(self):
+        self.setup_inventory()
+        equipped = ('2', 'AKM')
+        with patch('logic.solo.read_inventory', return_value=Inventory(equipped, (Item('7.62', 150, 160),))):
+            self.play.loot(check_only=True)
+        self.assertEqual(self.play.weapon, equipped)
+        self.snap.assert_not_called()
+        self.mouse.assert_not_called()
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('2'), call('r')])
 
     def test_pick_gun_then_ammo_at_updated_position_equip_and_reload(self):
         self.setup_inventory()
@@ -286,19 +337,23 @@ class SoloTests(unittest.TestCase):
         bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
         bot._observe_frame = Mock()
         bot.observer.detect.return_value = [self.center]
-        bot.handle_endgame = Mock(side_effect=[False, False, False, True])
+        bot.handle_endgame = Mock(side_effect=[False]*5 + [True])
         bot._load_img = Mock(return_value=None)
         frame = np.zeros((800, 1000, 3), dtype=np.uint8)
         def capture():
             self.clock.return_value += .10
             return frame, {}
         bot.capture_game_screen = Mock(side_effect=capture)
-        def equip(play):
+        def equip(play, *, room_search):
+            self.assertTrue(room_search)
             self.mouse.assert_not_called()
             play.weapon = ('1', 'M416')
         observer = bot.observer
         with patch('logic.bot.cursor_visible', return_value=False), \
+                patch('logic.bot.indoors', return_value=True), patch('logic.bot.DoorPrompt.read', return_value=None), \
+                patch('logic.bot.DoorEntry') as entry, \
                 patch.object(SoloPlay, 'loot', autospec=True, side_effect=equip) as loot:
+            entry.return_value.update.return_value = 'inside'
             bot.start_auto_run()
         loot.assert_called_once()
         self.assertEqual(observer.detect.call_count, 2)
@@ -306,6 +361,51 @@ class SoloTests(unittest.TestCase):
                          [win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP])
         observer.close.assert_called_once()
         self.assertIsNone(bot._ground_keys)
+
+    def test_training_shared_model_is_used_without_audio(self):
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._use_cuda, bot.observer, bot.training_detector = False, None, Mock()
+        with patch('logic.bot.Observer') as create:
+            bot._observe_frame(None, training=True)
+        self.assertIs(create.return_value.training, True)
+        self.assertIs(create.return_value.training_detector, bot.training_detector)
+        create.return_value.start.assert_called_once_with(audio=False, background_vision=False)
+
+    def test_training_late_equipment_and_people_overlay_during_route(self):
+        from core.landing_map import HouseRoute
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._training_route = HouseRoute.from_waypoint((560, 550), 10.)
+        bot._observe_frame = Mock()
+        bot.yolo_model = None
+        bot.yolo_overlay_enabled, bot.yolo_overlay_sink = True, Mock()
+        bot.find_target_on_compass = Mock(return_value=960)
+        bot.get_radar_distance = Mock(return_value=190)
+        bot._load_img = Mock(return_value=None)
+        bot.handle_endgame = Mock(side_effect=[False]*5 + [True])
+        frame = np.zeros((800, 1000, 3), dtype=np.uint8)
+        moments = iter([10., 12.1, 28., 31.1, 31.24, 31.4])
+        def advance():
+            self.clock.return_value = next(moments)
+            return False
+        bot.check_interrupt.side_effect = advance
+        bot.capture_game_screen = Mock(return_value=(frame, {}))
+        observer = bot.observer
+        observer.detect.return_value = [self.center]
+        def inspect(play, *, check_only):
+            self.assertTrue(check_only)
+            if self.clock.return_value > 27:
+                play.weapon = ('2', 'AKM')
+        with patch('logic.bot.cursor_visible', return_value=False), \
+                patch('logic.bot.pydirectinput.keyDown'), patch('logic.bot.pydirectinput.keyUp'), \
+                patch.object(SoloPlay, 'active', return_value=True), \
+                patch.object(SoloPlay, 'loot', autospec=True, side_effect=inspect) as loot:
+            bot.start_auto_run(training=True)
+        self.assertEqual(loot.call_count, 3)
+        self.assertEqual(observer.detect.call_count, 2)
+        self.assertEqual(self.mouse.call_count, 2)
+        self.assertEqual(bot.yolo_overlay_sink.call_args.args[0], [(*self.center, -1)])
 
     def test_training_slow_detection_uses_next_fresh_frame_to_move(self):
         bot = self.bot
@@ -325,7 +425,8 @@ class SoloTests(unittest.TestCase):
             return [self.center]
         observer = bot.observer
         observer.detect.side_effect = slow_detect
-        def equip(play):
+        def equip(play, *, check_only):
+            self.assertFalse(check_only)
             play.weapon = ('1', 'M416')
         with patch('logic.bot.cursor_visible', return_value=False), \
                 patch('logic.bot.pydirectinput.keyDown', return_value=True) as down, \
@@ -358,9 +459,11 @@ class SoloTests(unittest.TestCase):
         bot.capture_game_screen = Mock(return_value=(frame, {}))
         observer = bot.observer
         observer.detect.side_effect = [[], [self.center], [self.center]]
-        def inventory(play):
+        def inventory(play, *, check_only, hover):
+            self.assertFalse(hover)
+            self.assertFalse(check_only)
             self.cursor.return_value = True
-            return ('1', 'M416') if self.clock.return_value > 12 else None
+            return Inventory(('1', 'M416') if self.clock.return_value > 12 else None, ())
         def tap(key):
             self.cursor.return_value = False
             return True, True

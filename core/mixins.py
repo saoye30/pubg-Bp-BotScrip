@@ -17,7 +17,7 @@ from core.display import client_area, content_rect, find_pubg_window, map_to_vir
 from core.flight import detect_flight_segment
 from core.secondary_password import PasswordMixin
 from core.aim import HumanAim
-from core import humanize, keybinds
+from core import humanize
 
 
 class WindowMixin:
@@ -357,15 +357,10 @@ class ActionMixin(PasswordMixin):
     """处理键鼠执行与原子动作的组件"""
 
     # ------------------------------------------------------------------
-    # 键位绑定 + 真人化输入原语：按住时长 / 鼠标轨迹 / 点击节奏（始终生效）
+    # 真人化输入原语：按住时长 / 鼠标轨迹 / 点击节奏（始终生效）
     # ------------------------------------------------------------------
-    def bind_key(self, key):
-        """按当前键位表解析实际键名；未配置时原样返回。"""
-        return keybinds.resolve(key, getattr(self, 'keybinds', None))
-
     def human_key_tap(self, key):
         """按下→人体时长保持→松开。"""
-        key = self.bind_key(key)
         ok_down = pydirectinput.keyDown(key, _pause=False)
         try:
             time.sleep(humanize.hold_time())
@@ -375,7 +370,6 @@ class ActionMixin(PasswordMixin):
 
     def human_key_hold(self, key, duration=None):
         """按住一个键一段随机时长，用于地图/冲刺等需要持续按住的按键。"""
-        key = self.bind_key(key)
         hold = duration if duration is not None else humanize.hold_time(0.06, 0.1, 0.2)
         ok_down = pydirectinput.keyDown(key, _pause=False)
         try:

@@ -16,7 +16,7 @@ FIXED_FPS = 60
 FIXED_SIZE = (1920, 1080)
 FIXED_SCALE = '100.000000'
 DISPLAY_DESCRIPTION = '1920×1080 · 渲染比例 100% · 同分辨率无边框，其他分辨率窗口化'
-FIXED_DESCRIPTION = f'简体中文 · 色盲模式关闭 · 大厅和游戏内上限 {FIXED_FPS} FPS'
+FIXED_DESCRIPTION = f'简体中文 · 色盲模式关闭 · 大厅和游戏内上限 {FIXED_FPS} FPS · 默认键位'
 _FIXED = {
     'CultureName': 'zh-CN',
     'ColorBlindType': '0',
@@ -27,6 +27,11 @@ _FIXED = {
     'bUseInGameSmoothedFrameRate': 'False',
 }
 _GAME_SECTION = '/script/tslgame.tslgameusersettings'
+_ENGINE_SECTION = '/script/engine.gameusersettings'
+# PUBG 的主键位字段拼作 Settins，旧配置也可能在 TslPersistantData 中嵌套 Settings。
+_INPUT_FIELDS = ('CustomInputSettins', 'CustomInputSettings', 'TslPersistantData')
+_INPUT_NAMES = {key.casefold() for key in _INPUT_FIELDS}
+_INPUT_STRUCTS = _INPUT_NAMES - {'tslpersistantdata'}
 
 
 def display_size(*, running=False) -> tuple[int, int]:
@@ -64,6 +69,75 @@ _HEADER = re.compile(r'^\s*\[([^\]]+)\]')
 _SETTING = re.compile(r'([ \t]*([\w.]+)[ \t]*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?')
 
 
+# A key name can contain a literal # or ;. Only treat text after the struct as a comment.
+_STRUCT_SETTING = re.compile(r'([ \t]*([\w.]+)[ \t]*=[ \t]*)(\(.*\))([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?')
+
+
+def _read_setting(line):
+    if line.partition('=')[0].strip().casefold() in _INPUT_NAMES:
+        return _STRUCT_SETTING.fullmatch(line) or _SETTING.fullmatch(line)
+    return _SETTING.fullmatch(line)
+
+
+def _struct_fields(text):
+    """按 UE 结构的最外层逗号分割；键名、引号内的逗号和括号不能截断按键列表。"""
+    if not (text.startswith('(') and text.endswith(')')):
+        raise ValueError('无法解析 PUBG 键位配置，未修改文件。')
+    start, depth = 1, 0
+    quoted = escaped = False
+    for i in range(1, len(text)):
+        char = text[i]
+        if quoted:
+            if not escaped and char == '"':
+                quoted = False
+            escaped = not escaped and char == '\\'
+        elif char == '"':
+            quoted = True
+        elif char == '(':
+            depth += 1
+        elif char == ')' and depth:
+            depth -= 1
+        elif not depth and char in ',)':
+            if char == ')' and i != len(text) - 1:
+                raise ValueError('PUBG 键位配置括号不匹配，未修改文件。')
+            name, sep, value = text[start:i].partition('=')
+            if sep:
+                yield name.strip().casefold(), i - len(value.lstrip()), i
+            start = i + 1
+    if start != len(text):
+        raise ValueError('PUBG 键位配置不完整，未修改文件。')
+
+
+def _key_overrides(container, text):
+    """只定位非默认键位，不重写同一结构中的灵敏度等其他设置。"""
+    if not text:
+        return
+    nested = container.casefold() == 'tslpersistantdata'
+    if nested and not any(field in text.casefold() for field in _INPUT_STRUCTS):
+        return
+    for name, start, end in _struct_fields(text):
+        value = text[start:end].strip()
+        if nested:
+            if name in _INPUT_STRUCTS:
+                for a, b, default in _key_overrides(name, value):
+                    yield start + a, start + b, default
+        elif name in ('actionkeylist', 'axiskeylist') and value not in ('', '()'):
+            yield start, end, '()'
+        elif name == 'bhaskeysettingschanged' and value.casefold() not in ('false', '0'):
+            yield start, end, 'False'
+
+
+def _reset_input(lines, start, end):
+    for i in range(start + 1, end):
+        match = _read_setting(lines[i])
+        if not match or match[2].casefold() not in _INPUT_NAMES:
+            continue
+        value = match[3]
+        for a, b, default in reversed(list(_key_overrides(match[2], value))):
+            value = value[:a] + default + value[b:]
+        lines[i] = match[1] + value + match[4] + (match[5] or '')
+
+
 def _patch_section(lines, start, end, values, newline, *, add_missing=True):
     keys = {key.casefold(): key for key in values}
     seen = set()
@@ -85,7 +159,7 @@ def _patch_section(lines, start, end, values, newline, *, add_missing=True):
         lines[end:end] = missing
 
 
-def fixed_config(original: bytes, size: tuple[int, int] = FIXED_SIZE) -> bytes:
+def fixed_config(original: bytes, size: tuple[int, int] = FIXED_SIZE, *, default_keys=True) -> bytes:
     """Build the temporary profile without querying the desktop or writing files."""
     text = original.decode('utf-8-sig')
     if '\x00' in text:
@@ -102,10 +176,14 @@ def fixed_config(original: bytes, size: tuple[int, int] = FIXED_SIZE) -> bytes:
     end = len(lines)
     for start, name in reversed(headers):
         if name == _GAME_SECTION:
-            _patch_section(lines, start, end, {**_FIXED, **display, 'ScreenScale': FIXED_SCALE}, newline)
+            settings = {**_FIXED, **display, 'ScreenScale': FIXED_SCALE}
+            if default_keys:
+                _reset_input(lines, start, end)
+                settings['bHasKeySettingsChanged'] = 'False'
+            _patch_section(lines, start, end, settings, newline)
         elif name == 'scalabilitygroups':
             _patch_section(lines, start, end, quality, newline)
-        elif name == '/script/engine.gameusersettings':
+        elif name == _ENGINE_SECTION:
             # Some profiles also store resolution keys in the base engine section.
             _patch_section(lines, start, end, display, newline, add_missing=False)
         end = start
@@ -157,13 +235,74 @@ def game_running() -> bool:
 
 def read_values(path: str | Path) -> dict[str, str]:
     text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
-    wanted = (*_FIXED, 'ScreenScale', 'sg.ResolutionQuality', *_display_values(FIXED_SIZE))
-    values = {}
-    for key in wanted:
-        found = re.findall(rf'(?m)^\s*{re.escape(key)}\s*=\s*([^\r\n;]+)', text)
-        if found:
-            values[key] = found[-1].strip()
-    return values
+    wanted = (*_FIXED, 'ScreenScale', 'sg.ResolutionQuality', *_display_values(FIXED_SIZE),
+              'bHasKeySettingsChanged', *_INPUT_FIELDS, 'LobbyCustomFrameRateLimit')
+    names = {key.casefold(): key for key in wanted}
+    section = None
+    game, fallback = {}, {}
+    for line in text.splitlines():
+        if header := _HEADER.match(line):
+            section = header[1].casefold()
+        elif (match := _read_setting(line)) and (key := names.get(match[2].casefold())):
+            if section == _GAME_SECTION:
+                game[key] = match[3]
+            elif section == _ENGINE_SECTION or (section == 'scalabilitygroups' and key == 'sg.ResolutionQuality'):
+                fallback[key] = match[3]
+    return {**fallback, **game}
+
+
+def _frame_limit(values, prefix):
+    mode = values.get(prefix + 'FrameRateLimitType', '').casefold()
+    if mode in ('unlimited', 'unlimit'):
+        return '不限帧'
+    if mode in ('displaybased', 'display_based'):
+        return '跟随显示器'
+    if mode.startswith('fixed_'):
+        limit = mode[6:]
+    elif mode in ('', 'customizable', 'custom'):
+        limit = values.get(prefix + 'CustomFrameRateLimit')
+        if not limit and not mode and prefix == 'InGame':
+            limit = values.get('FrameRateLimit')
+    else:
+        return '未知'
+    if not limit or not re.fullmatch(r'\d+(?:\.\d+)?', limit):
+        return '—'
+    fps = float(limit)
+    return f'{fps:g} FPS' if fps else '不限帧'
+
+
+def _key_status(values):
+    flag = values.get('bHasKeySettingsChanged', '').casefold()
+    if flag in ('true', '1'):
+        return '自定义'
+    recorded = flag in ('false', '0')
+    for key in _INPUT_FIELDS:
+        if not (value := values.get(key)):
+            continue
+        if key == 'TslPersistantData' and not any(name in value.casefold() for name in _INPUT_STRUCTS):
+            continue
+        try:
+            if list(_key_overrides(key, value)):
+                return '自定义'
+            recorded = True
+        except ValueError:
+            return '未知'
+    return '默认' if recorded else '未记录'
+
+
+def describe_settings(values):
+    width, height = values.get('ResolutionSizeX', '—'), values.get('ResolutionSizeY', '—')
+    mode = {'0': '全屏', '1': '无边框', '2': '窗口化'}.get(values.get('FullscreenMode'), '未知模式')
+    scale = values.get('ScreenScale') or values.get('sg.ResolutionQuality') or '—'
+    scale = scale.removesuffix('.000000')
+    culture = values.get('CultureName', '').strip('"')
+    language = {'zh-cn': '简体中文', 'zh-hans': '简体中文', 'zh-tw': '繁体中文', 'zh-hant': '繁体中文',
+                'en': '英语', 'en-us': '英语'}.get(culture.lower().replace('_', '-'), culture or '—')
+    color = values.get('ColorBlindType', '')
+    color = {'0': '关闭', '1': '开启（类型 1）', '2': '开启（类型 2）', '3': '开启（类型 3）'}.get(color, color or '—')
+    return (f'当前文件（只读）：{width}×{height} · {mode} · 渲染比例 {scale}%\n'
+            f'帧率上限：大厅 {_frame_limit(values, "Lobby")} · 对局 {_frame_limit(values, "InGame")}\n'
+            f'语言：{language} · 键位：{_key_status(values)} · 色盲模式：{color}')
 
 
 def _replace_key(text: str, key: str, value: str) -> str:
@@ -280,15 +419,19 @@ class AutoGameSession:
         if not backup.exists() and not backup.is_symlink():
             return False
         try:
-            if backup.is_symlink() or not backup.is_file() or not read_values(backup):
+            if backup.is_symlink() or not backup.is_file():
                 raise ValueError('任务备份无效。')
             original = backup.read_bytes()
             current = path.read_bytes()
             if self.backup is not None and original != self.original:
                 raise ValueError('本次任务备份内容已变化。')
+            if not read_values(backup):
+                raise ValueError('任务备份内容无效。')
             # 对照上次任务可能使用的两种窗口模式，不依赖现在连接的显示器。
-            borderless = fixed_config(original, FIXED_SIZE)
-            if current not in (original, borderless) and current != fixed_config(original, (2560, 1440)):
+            # 旧版任务保留了原键位。只接受两代模板的逐字节匹配，不能忽略键位差异。
+            matches = any(current == fixed_config(original, size, default_keys=reset)
+                          for reset in (False, True) for size in (FIXED_SIZE, (2560, 1440)))
+            if current != original and not matches:
                 raise ValueError('当前配置与临时配置不一致，可能有手动修改。')
             if game_running():
                 raise ProfileRecoveryError('PUBG 仍在运行，已保留备份。请完全退出游戏后再启动任务。')
@@ -300,7 +443,7 @@ class AutoGameSession:
         except (OSError, ValueError) as exc:
             raise ProfileRecoveryError(
                 f'{exc} 未自动覆盖。请在「PUBG 配置」中选择「归档旧备份」保留当前设置，'
-                f'或「恢复任务备份」使用原设置。备份：{backup}') from exc
+                f'或「恢复任务备份」使用原设置。若有手动备份，也可选择「恢复手动备份」。备份：{backup}') from exc
 
     def begin(self):
         path = self._checked_path()
@@ -367,7 +510,7 @@ class AutoGameSession:
             backup = path.with_suffix('.ini.afk-backup')
             if not backup.is_file() or backup.is_symlink() or not read_values(backup):
                 raise ValueError('未找到可用的任务备份。')
-            fixed_config(backup.read_bytes())  # Validate the original section without changing its bytes.
+            fixed_config(backup.read_bytes(), default_keys=False)  # Validate the original section without changing its bytes.
             if game_running():
                 raise RuntimeError('请先完全退出 PUBG，再恢复任务备份。')
             os.replace(backup, self.path)

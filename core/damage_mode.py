@@ -175,12 +175,10 @@ class OnnxHeadBodyDetector:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_LINEAR)
         blob = resized.astype(np.float32).transpose(2, 0, 1)[None] / 255.0
-        try:
-            outputs = session.run(None, {self._input_name: blob})
-        except Exception:
-            return []
+        # 区分「没有人」与推理失败；后者交给训练观察器降级或由正式局跳过本轮。
+        outputs = session.run(None, {self._input_name: blob})
         if not outputs:
-            return []
+            raise RuntimeError('人物模型未返回推理结果')
         return parse_yolo_output(outputs[0], frame_w=frame_w, frame_h=frame_h, conf_threshold=conf)
 
 

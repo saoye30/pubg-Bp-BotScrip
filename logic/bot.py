@@ -56,7 +56,7 @@ from core.resource_walker import ResourceWalker
 from core.damage_mode import CLASS_BODY, DamageRunner, OnnxHeadBodyDetector
 from core.prestart import PreStartSetup
 from core.training import TrainingVision
-from core.training_map import TrainingMap, TrainingMapVision
+from core.training_map import TrainingMap, TrainingMapVision, scene_pin_x
 from core.lobby import LobbyModeVision, LobbyTabs, MODE_LABELS, ready_status
 from core.activity import ActivityPopup
 from core.strategy import StrategySettings
@@ -1529,6 +1529,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         next_detection = 0.
         next_overlay = 0.
         marker_logged = False
+        engagement_interval = .008 if training else .025
+        previous_pin = None
+        combat_frame = None
         bag_retry_at = None
         if training:
             print('靶场：先接近屋顶初标，再以原标点放大地图，精标同一栋房屋后找门。' if houses else
@@ -1585,6 +1588,10 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if bot_state == 'VERIFY_DOOR':
                     time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.06, 0.18))
                 captured_at = time.monotonic()
+                if combat_frame is not None:
+                    houses.exclude_combat_time(captured_at - combat_frame)
+                    combat_frame = None
+                last_pin, previous_pin = previous_pin, None
                 game_img, current_window_info = self.capture_game_screen()
                 if not self._ground_input_allowed():
                     continue
@@ -1934,12 +1941,14 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             print(f'靶场：{status}，本帧人物候选 {len(people)}；需连续确认并对准才点射。')
                             next_status = captured_at + 4
                         engaged = not use_damage_mode and solo.engage(people, game_img.shape, captured_at, stop_all)
+                        if engaged and training and houses is not None and room is None:
+                            combat_frame = captured_at
                         if engaged or bot_state == 'AFK':
                             # 接管镜头后不再跑建筑模型；人物框只用于调试显示。
                             if overlay_enabled and captured_at >= next_overlay:
                                 self._show_detections([], people, current_window_info)
                                 next_overlay = captured_at + .10
-                            time.sleep(.025 if engaged else .08)
+                            time.sleep(engagement_interval if engaged else .08)
                             continue
                 if bot_state == 'AFK':
                     time.sleep(.1)
@@ -2106,6 +2115,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     # 两次跟标都要连续测距。精标还需先对准，避免在多栋楼之间选错入口。
                     dist = None if training and houses is None else self.get_radar_distance(game_img)
                     tx_compass = self.find_target_on_compass(game_img)
+                    # 训练岛有时只在场景中显示图钉。仅补偿已验证的自动标点，
+                    # 同时要求小地图有测距、连续两帧位置一致，不能追单帧黄色亮斑。
+                    if (training and houses is not None and (houses.active or houses.at_house) and tx_compass is None
+                            and dist is not None and math.isfinite(dist) and dist >= 0):
+                        pin = scene_pin_x(game_img)
+                        if pin is not None:
+                            previous_pin = (captured_at, pin)
+                            if (last_pin and 0 < captured_at-last_pin[0] <= .45 and abs(pin-last_pin[1]) <= 80):
+                                tx_compass = pin
                     if houses is not None:
                         visible = tx_compass is not None
                         aligned = visible and abs(tx_compass - center_x) <= 60
@@ -2121,7 +2139,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             continue
                     if tx_compass is not None:
                         if training and not marker_logged:
-                            print('靶场：已识别罗盘黄点，开始跟随标点移动。')
+                            print('靶场：已确认黄标，开始跟随标点移动。')
                             marker_logged = True
                         search_start = None
                         last_valid_tx_time = time.time()

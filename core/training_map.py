@@ -23,6 +23,30 @@ BUILDINGS = {
 }
 
 
+def scene_pin_x(frame):
+    """归一化地面画面里的空心黄图钉；避开罗盘、物品栏和小地图。"""
+    h, w = frame.shape[:2]
+    roi = frame[h//5:2*h//3, w//10:9*w//10]
+    mask = cv2.inRange(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), (24, 145, 145), (35, 255, 255))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    found = None
+    for contour in contours:
+        x, y, width, height = cv2.boundingRect(contour)
+        if not (7 <= width <= 17 and 10 <= height <= 23 and .55 <= width/height <= .9):
+            continue
+        pin = mask[y:y+height, x:x+width]
+        # 上半部中心镂空、左右有环，底部收成尖角；排除黄色准星和实心亮斑。
+        ring = pin[height//4:height//2]
+        third = width//3
+        if (ring[:, third:-third].any() or not ring[:, :third].any() or not ring[:, -third:].any()
+                or not pin[-2:, third:-third].any() or pin[-2:, :third].any() or pin[-2:, -third:].any()):
+            continue
+        if found is not None:
+            return None
+        found = w//10 + x + width//2
+    return found
+
+
 def _on_roof(image, pixel, scales):
     """只核验指定内点所在的屋顶，不从附近寻找替代点。"""
     x, y = pixel

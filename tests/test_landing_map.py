@@ -221,6 +221,18 @@ class HouseRouteTests(unittest.TestCase):
         self.assertFalse(route.due(1000))
         self.assertEqual(len(route.excluded), 4)
 
+    def test_combat_freezes_route_clocks_but_breaks_arrival_confirmation(self):
+        route = HouseRoute()
+        route.marked(House((500, 600), (320, 340)), 0.)
+        self.assertTrue(route.follow(1., 16, True))
+        route.exclude_combat_time(60.)
+        self.assertTrue(route.follow(61.3, 16, True))
+        self.assertFalse(route.follow(62., 16, True))
+        self.assertTrue(route.at_house)
+        route.exclude_combat_time(12.)
+        self.assertEqual(route.entry_until, 94.)
+        self.assertEqual(route.remaining, 2)
+
     def test_fine_pin_requires_stable_aligned_arrival_and_leaves_time_to_enter(self):
         route = HouseRoute()
         route.marked(House((500, 600), (320, 340)), 0)

@@ -216,20 +216,35 @@ class Observer:
             raise ValueError('人物模型类别不匹配')
         self.model = model
 
-    def _training_rows(self, frame, w, h):
+    def _training_rows(self, frame, w, h, at):
         """只将 body 映射为人物；空列表是正常结果，None 才表示需要降级。"""
         try:
             from core.damage_mode import CLASS_BODY, CONF_THRESHOLD, OnnxHeadBodyDetector
             if self.training_detector is None:
                 self.training_detector = OnnxHeadBodyDetector(MODELS / 'v26.onnx')
-            detections = self.training_detector.detect(frame, frame_w=w, frame_h=h)
+            def bodies(image):
+                height, width = image.shape[:2]
+                detections = self.training_detector.detect(image, frame_w=width, frame_h=height)
+                return [(d.x1, d.y1, d.x2, d.y2, d.conf, 0) for d in detections
+                        if d.cls == CLASS_BODY and CONF_THRESHOLD <= d.conf <= 1]
+
+            rows = bodies(frame)
+            # 320 输入容易漏掉远处小人，或把相邻道具当成躯干。仅在没有明确大目标、
+            # 且还剩半帧预算时，用同一帧中央 60% 的细节覆盖该区域，不累加两次确认。
+            if (min(w, h) >= 640 and not self.stop.is_set()
+                    and not any(b-y >= .08*h and conf >= .68 for _, y, _, b, conf in person_boxes(rows, w, h))
+                    and time.monotonic() - at <= TRAINING_MAX_AGE / 2):
+                x, y = w // 5, h // 5
+                detail = bodies(frame[y:h-y, x:w-x])
+                rows = [box for box in rows if not (x < box[0] and box[2] < w-x and y < box[1] and box[3] < h-y)]
+                rows.extend((l+x, t+y, r+x, b+y, conf, cls) for l, t, r, b, conf, cls in detail
+                            if 0 < l < r < w-2*x and 0 < t < b < h-2*y)
+            return rows
         except Exception as exc:
             # ONNX Runtime 的加载异常依赖具体后端；本次观察不逐帧重试。
             self._training_unavailable = True
             print(f'训练场人物模型不可用（{type(exc).__name__}），改用原人物模型。')
             return None
-        return [(d.x1, d.y1, d.x2, d.y2, d.conf, 0) for d in detections
-                if d.cls == CLASS_BODY and CONF_THRESHOLD <= d.conf <= 1]
 
     def _yolo_rows(self, frame):
         if self.model is None:
@@ -248,7 +263,7 @@ class Observer:
         h, w = frame.shape[:2]
         rows = None
         if training and not self._training_unavailable:
-            rows = self._training_rows(frame, w, h)
+            rows = self._training_rows(frame, w, h, at)
             if rows is None and not _training_frame_fresh(at):
                 return []  # 加载失败已超时，不再为旧帧启动第二个模型。
         if rows is None:

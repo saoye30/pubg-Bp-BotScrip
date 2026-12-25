@@ -354,6 +354,16 @@ class HouseRoute:
         elif not self.remaining:
             print('导航：标点重试用尽，停步，不追旧标或搜索附近建筑。')
 
+    def exclude_combat_time(self, elapsed):
+        """停步交战不消耗跟标和找门时间，也不能充当连续到达证据。"""
+        if self.active:
+            self.started += elapsed
+            self.progress += elapsed
+            self.last_seen += elapsed
+            self.near_since = None
+        elif self.at_house:
+            self.entry_until += elapsed
+
     def follow(self, now, distance, visible, *, aligned=True):
         if not self.active:
             return False

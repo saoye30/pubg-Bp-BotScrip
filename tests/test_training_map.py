@@ -8,6 +8,24 @@ from core.landing_map import HouseRoute, LandingMap
 from core.training_map import BUILDINGS, TrainingMap, TrainingMapVision, _on_roof
 
 
+class TrainingPinTests(unittest.TestCase):
+    def test_scene_pin_ignores_crosshair_hud_solid_patches_and_ambiguous_pins(self):
+        from core.training_map import scene_pin_x
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        yellow = (0, 240, 240)
+        def pin(x, y):
+            cv2.circle(frame, (x, y), 4, yellow, 1)
+            cv2.polylines(frame, [np.array([(x-3, y+3), (x, y+7), (x+3, y+3)])], False, yellow, 1)
+        cv2.drawMarker(frame, (960, 540), yellow, cv2.MARKER_CROSS, 48, 2)
+        cv2.rectangle(frame, (830, 440), (839, 453), yellow, -1)
+        pin(1750, 910)
+        self.assertIsNone(scene_pin_x(frame))
+        pin(700, 498)
+        self.assertAlmostEqual(scene_pin_x(frame), 700, delta=1)
+        pin(1200, 460)
+        self.assertIsNone(scene_pin_x(frame))
+
+
 class TrainingMapVisionTests(unittest.TestCase):
     def setUp(self):
         self.vision = TrainingMapVision(lambda name: cv2.imread('image/' + name))

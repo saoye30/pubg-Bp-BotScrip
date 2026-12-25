@@ -303,6 +303,82 @@ class GroundSafetyTests(unittest.TestCase):
         self.down.assert_any_call('ctrl')
         self.assertEqual(route.excluded, [(650, 620)])
 
+    def test_training_scene_pin_requires_radar_and_two_consistent_frames(self):
+        from core.landing_map import HouseRoute
+        self.bot._training_route = HouseRoute.from_waypoint((665, 654), 10.)
+        def frames():
+            # 无测距、跳变或单帧黄点均不走；连续确认后恢复，消失后立即松键。
+            for i, moving in enumerate((False, False, False, True, False)):
+                yield i * .1
+                self.assertEqual(self.bot._ground_keys['w'], moving)
+        with patch('logic.bot.scene_pin_x', side_effect=[710, 960, 962, None]) as pin:
+            self.run_frames(frames(), distances=[None, 120, 120, 119, 118])
+        self.assertEqual(pin.call_count, 4)
+
+    def run_training_house_takeover(self, *, hide_pin):
+        from itertools import count
+        from core.landing_map import House, HouseRoute
+        bot = self.bot
+        route = bot._training_route = HouseRoute()
+        house = House((600, 600), (665, 654))
+        route.marked(house, 10.)
+        bot.prepare_training_map = Mock(return_value=False)
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        bot.observer.detect.return_value = []
+        bot.human_click = Mock()
+
+        def equip(play, *, check_only):
+            self.assertTrue(check_only)
+            play.weapon = ('2', 'AKM')
+
+        resumed = []
+
+        def frames():
+            ticks = count(0., .25)
+            bot.find_target_on_compass.return_value = 960
+            bot.get_radar_distance.return_value = 40
+            yield next(ticks)  # 核验武器
+            yield next(ticks)
+            self.assertTrue(bot._ground_keys['w'])
+
+            # 偏离准星的人物连续接管 16 秒，每帧仍在 320ms 有效期内。
+            bot.observer.detect.return_value = [(1100, 420, 1180, 640, .95)]
+            if hide_pin:
+                bot.find_target_on_compass.return_value = None
+            for _ in range(64):
+                yield next(ticks)
+                self.assertFalse(bot._ground_keys['w'])
+
+            bot.observer.detect.return_value = []
+            if hide_pin:
+                for _ in range(4):
+                    yield next(ticks)
+                    self.assertFalse(bot._ground_keys['w'])
+                bot.find_target_on_compass.return_value = 960
+            # 原标重新可见，距离仍为 40；继续回放超过精标重试间隔。
+            for _ in range(6):
+                yield next(ticks)
+                resumed.append(bot._ground_keys['w'])
+
+        with patch('logic.solo.cursor_visible', return_value=False), \
+                patch('logic.bot.SoloPlay.loot', autospec=True, side_effect=equip) as loot:
+            self.run_frames(frames(), training=True)
+        loot.assert_called_once()
+        bot.prepare_training_map.assert_not_called()
+        self.assertIs(bot._training_route, route)
+        self.assertTrue(route.active)
+        self.assertEqual(resumed, [True] * 6)
+        self.assertEqual(route.waypoint, house.world)
+        self.assertEqual(self.down.call_args_list.count(call('w')), 2)
+
+    def test_training_resumes_same_house_after_long_person_takeover(self):
+        self.run_training_house_takeover(hide_pin=False)
+
+    def test_training_waits_for_pin_to_reappear_after_long_person_takeover(self):
+        self.run_training_house_takeover(hide_pin=True)
+
     def test_training_lost_pin_rechecks_training_map_without_visual_fallback(self):
         from core.landing_map import House, HouseRoute
         route = self.bot._training_route = HouseRoute()

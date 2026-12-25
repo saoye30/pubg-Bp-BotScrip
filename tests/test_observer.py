@@ -134,6 +134,41 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(obs.visual, (10.1, {'中'}))
             load.assert_not_called()
 
+    def test_training_detail_replaces_small_central_false_positive_and_keeps_edges(self):
+        obs = Observer(123, False)
+        obs.training = True
+        obs.training_detector = Mock()
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        obs.training_detector.detect.side_effect = [
+            [Detection(1018, 480, 1072, 545, .70, CLASS_BODY),
+             Detection(165, 475, 193, 525, .83, CLASS_BODY)],
+            [Detection(292, 276, 322, 319, .85, CLASS_BODY),
+             Detection(0, 300, 22, 375, .95, CLASS_BODY),
+             Detection(600, 270, 613, 283, .95, CLASS_HEAD)]]
+        with patch('core.observer.time.monotonic', return_value=10.05):
+            boxes = obs.detect(frame, 10.)
+        self.assertCountEqual(boxes, [(676, 492, 706, 535, .85), (165, 475, 193, 525, .83)])
+        self.assertEqual(obs.training_detector.detect.call_args.args[0].shape, (648, 1152, 3))
+
+    def test_training_empty_full_frame_gets_detail_but_stale_result_is_dropped(self):
+        obs = Observer(123, False)
+        obs.training = True
+        obs.training_detector = Mock()
+        obs.training_detector.detect.side_effect = [[], [Detection(292, 276, 322, 319, .85, CLASS_BODY)]]
+        with patch('core.observer.time.monotonic', side_effect=[10., 10.05, 10.33]):
+            self.assertEqual(obs.detect(np.zeros((1080, 1920, 3), np.uint8), 10.), [])
+        self.assertEqual(obs.training_detector.detect.call_count, 2)
+        self.assertIsNone(obs.visual)
+
+    def test_training_detail_skipped_when_frame_budget_is_low(self):
+        obs = Observer(123, False)
+        obs.training = True
+        obs.training_detector = Mock()
+        obs.training_detector.detect.return_value = []
+        with patch('core.observer.time.monotonic', return_value=10.25):
+            self.assertEqual(obs.detect(np.zeros((1080, 1920, 3), np.uint8), 10.), [])
+        obs.training_detector.detect.assert_called_once()
+
     def test_training_lazy_load_once_and_no_yolo_for_empty_or_head_only(self):
         obs = Observer(123, True)
         obs.training = True

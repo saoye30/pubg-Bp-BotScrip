@@ -100,6 +100,31 @@ class SoloTests(unittest.TestCase):
         self.clock.return_value = at+age
         return self.play.engage([box] if box else [], (800, 1000, 3), at, self.stop)
 
+    def test_training_small_target_turns_on_first_frame_but_requires_new_pair_to_fire(self):
+        self.bot.observer.training = True
+        left = (350, 365, 372, 397, .85)
+        center = (489, 386, 511, 418, .85)
+        self.assertTrue(self.tick(10., left))
+        self.bot.rotate_mouse_raw.assert_called_once()
+        self.assertLess(self.bot.rotate_mouse_raw.call_args.args[0], 0)
+        self.assertTrue(self.tick(10.05, center))
+        self.mouse.assert_not_called()
+        self.assertTrue(self.tick(10.10, center))
+        self.assertEqual(self.mouse.call_count, 2)
+        self.assertFalse(self.tick(10.15))
+        self.assertFalse(self.tick(10.20, (350, 365, 370, 385, .95)))
+        self.assertFalse(self.tick(10.25, left, age=.4))
+        self.bot.rotate_mouse_raw.assert_called_once()
+
+    def test_training_weaker_target_still_waits_for_confirmation_before_turn(self):
+        self.bot.observer.training = True
+        left = (300, 325, 390, 525, .71)
+        self.assertTrue(self.tick(10., left))
+        self.bot.rotate_mouse_raw.assert_not_called()
+        self.tick(10.1, left)
+        self.bot.rotate_mouse_raw.assert_called_once()
+        self.mouse.assert_not_called()
+
     def test_two_frames_fire_then_cooldown(self):
         self.assertTrue(self.tick(10, self.center))
         self.mouse.assert_not_called()

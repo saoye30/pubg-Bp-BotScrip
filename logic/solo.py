@@ -23,10 +23,11 @@ def _overlaps(a, b):
     return intersection >= .3 * ((r-x)*(bottom-y) + (s-u)*(t-v) - intersection)
 
 
-def _target(boxes, w, h):
-    candidates = [(x, y, r, b) for x, y, r, b, conf in boxes
+def _target(boxes, w, h, *, training):
+    min_height = (.035 if training else .045) * h
+    candidates = [(x, y, r, b, conf) for x, y, r, b, conf in boxes
                   if .68 <= conf <= 1 and 0 <= x < r <= w and 0 <= y < b <= h
-                  and .045*h <= b-y <= .8*h and .13 <= (r-x)/(b-y) <= 1.4
+                  and min_height <= b-y <= .8*h and .13 <= (r-x)/(b-y) <= 1.4
                   and not (b > .84*h and .16*w < (x+r)/2 < .7*w)]
     return min(candidates, key=lambda a: (a[0]+a[2]-w)**2 + (a[1]+a[3]-h)**2, default=None)
 
@@ -214,25 +215,29 @@ class SoloPlay:
         previous, self.previous = self.previous, None
         if not self.weapon or not 0 <= now-at <= .32 or not self.active() or cursor_visible():
             return False
-        box = _target(boxes, w, h)
+        training = self.observer.training is True
+        box = _target(boxes, w, h, training=training)
         if box is None:
             return False
         stop_moving()
         self.previous = (at, box)
-        if not previous or not 0 < at-previous[0] <= .45 or not _overlaps(previous[1], box):
-            return True
-        x, y, r, b = box
+        confirmed = previous and 0 < at-previous[0] <= .45 and _overlaps(previous[1], box)
+        x, y, r, b, confidence = box
         dx = (x+r-w)/2
         dy = y + .43*(b-y) - h/2
         centered = abs(dx) <= .28*(r-x) and abs(dy) <= .19*(b-y)
+        # 靶场强候选首帧可转向，但不能开火；每次转向后仍需两张新帧。
+        if not confirmed and (centered or not training or confidence < .8):
+            return True
         with self.bot._input_lock:
             if not self.active() or cursor_visible() or time.monotonic()-at > .32:
                 self.previous = None
                 return True
             if not centered:
                 self.previous = None
-                self.bot.rotate_mouse_raw(round(max(-110, min(110, .45*dx))),
-                                          round(max(-75, min(75, .45*dy))), duration=.05, sway=False)
+                gain, limit, duration = (.65, 170, .025) if training else (.45, 110, .05)
+                self.bot.rotate_mouse_raw(round(max(-limit, min(limit, gain*dx))),
+                                          round(max(-75, min(75, gain*dy))), duration=duration, sway=False)
             elif now >= self.next_fire:
                 if self.shots >= 15:
                     self._tap('r')

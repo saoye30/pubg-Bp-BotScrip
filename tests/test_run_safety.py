@@ -31,7 +31,7 @@ class RunSafetyTests(unittest.TestCase):
         self.processes = self.enterContext(patch('core.mixins.psutil.process_iter', return_value=[]))
         self.kill = self.enterContext(patch('core.mixins.os.system'))
         self.launch = self.enterContext(patch('core.mixins.os.startfile'))
-        self.enterContext(patch('core.mixins.has_keyboard_focus', return_value=True))
+        self.keyboard_focus = self.enterContext(patch('core.mixins.has_keyboard_focus', return_value=True))
         self.foreground = self.enterContext(patch('logic.bot.win32gui.GetForegroundWindow', return_value=101))
         self.enterContext(patch('logic.bot.win32gui.IsIconic', return_value=False))
         self.down = self.enterContext(patch('logic.bot.pydirectinput.keyDown', return_value=True))
@@ -114,6 +114,63 @@ class RunSafetyTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.bot.bring_pubg_to_front.assert_called_once()
         self.bot.human_key_tap.assert_not_called()
+
+    def test_startup_accepts_delayed_keyboard_focus_without_reactivating_foreground(self):
+        bot = self.bot
+        del bot.bring_pubg_to_front
+        bot._monitor_focus = False
+        bot.find_pubg_window = Mock(return_value=101)
+        self.keyboard_focus.return_value = False
+
+        def settle(_):
+            if request.called:
+                self.keyboard_focus.return_value = True
+
+        self.sleep.side_effect = settle
+        with patch('core.mixins.win32gui.IsWindow', return_value=True), \
+                patch('core.mixins.win32gui.BringWindowToTop') as top, \
+                patch('core.mixins.win32gui.SetForegroundWindow') as activate, \
+                patch('core.mixins.request_keyboard_focus') as request, patch('builtins.print') as log:
+            self.assertTrue(bot._launch_or_wait_for_pubg(window_only=True))
+            request.assert_called_once_with(101)
+            top.assert_not_called()
+            activate.assert_not_called()
+            self.assertNotIn('等待 PUBG 键盘焦点', str(log.call_args_list))
+            bot.human_click.assert_not_called()
+            bot.human_key_tap.assert_not_called()
+
+    def test_startup_distinguishes_missing_window_from_blocked_focus_and_recovers(self):
+        bot = self.bot
+        windows = iter([0, 101, 101, 101])
+
+        def try_window():
+            bot.pubg_hwnd = next(windows)
+            return bot.bring_pubg_to_front.call_count == 4
+
+        bot.bring_pubg_to_front.side_effect = try_window
+        self.foreground.side_effect = lambda: 101 if bot.bring_pubg_to_front.call_count == 4 else 999
+        with patch('builtins.print') as log:
+            self.assertTrue(bot._launch_or_wait_for_pubg(window_only=True))
+        messages = '\n'.join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn('等待 PUBG 窗口创建', messages)
+        self.assertEqual(messages.count('等待 PUBG 切到前台'), 1)
+        self.assertIn('Alt+Tab', messages)
+        self.assertNotIn('游戏仍在加载中', messages)
+        bot.capture_game_screen.assert_not_called()
+        bot.human_click.assert_not_called()
+
+    def test_unstable_keyboard_focus_never_hands_off_or_reports_loading(self):
+        bot = self.bot
+        bot.bring_pubg_to_front.return_value = True
+        self.keyboard_focus.return_value = False
+        with patch('builtins.print') as log:
+            self.assertFalse(bot._launch_or_wait_for_pubg())
+        messages = '\n'.join(str(c.args[0]) for c in log.call_args_list)
+        self.assertIn('等待 PUBG 键盘焦点', messages)
+        self.assertNotIn('游戏仍在加载中', messages)
+        bot.capture_game_screen.assert_not_called()
+        bot.human_key_tap.assert_not_called()
+        bot.human_click.assert_not_called()
 
     def check_cold_start_handoff(self, *, window_only, stop=False):
         bot = self.bot

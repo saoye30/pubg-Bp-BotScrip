@@ -1,5 +1,6 @@
 # 过滤 Python 自动生成的缓存文件（数量极多）
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.pyd

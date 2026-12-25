@@ -127,6 +127,10 @@ class ClientArea:
 def find_pubg_window():
     """只接受 TslGame.exe 的可见游戏窗口；控制台、文件夹和 Steam 也可能带 PUBG 字样。"""
     candidates = []
+    try:
+        foreground = win32gui.GetForegroundWindow()
+    except (win32gui.error, OSError):
+        foreground = 0
 
     def collect(hwnd, _):
         try:
@@ -141,7 +145,12 @@ def find_pubg_window():
             if not pid or psutil.Process(pid).name().casefold() != 'tslgame.exe':
                 return
             _, _, w, h = win32gui.GetClientRect(hwnd)
-            candidates.append((unreal, w * h, hwnd))
+            minimized = win32gui.IsIconic(hwnd)
+            if not minimized and (w <= 0 or h <= 0):
+                return
+            # 最小化窗口仅供恢复；同类可用窗口中，前台优先于启动窗口的面积。
+            active = not minimized and hwnd == foreground
+            candidates.append((not minimized, unreal, active, w * h, hwnd))
         except (win32gui.error, psutil.Error, OSError):
             # 窗口可在枚举期间退出；无法核验来源时不向它发送输入。
             return
@@ -150,7 +159,7 @@ def find_pubg_window():
         win32gui.EnumWindows(collect, None)
     except (win32gui.error, OSError):
         return 0
-    return max(candidates)[2] if candidates else 0
+    return max(candidates)[-1] if candidates else 0
 
 
 def client_area(hwnd):

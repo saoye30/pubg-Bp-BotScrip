@@ -66,6 +66,7 @@ class DisplayTests(unittest.TestCase):
                   4: 'PUBG: BATTLEGROUNDS', 5: 'PUBG：绝地求生 '}
         self.gui.GetWindowText.side_effect = titles.get
         self.gui.GetClassName.side_effect = lambda h: 'UnrealWindow' if h in (4, 5) else 'TkTopLevel'
+        self.gui.GetForegroundWindow.return_value = 4
         handles = [1, 2, 3, 4]
         self.gui.EnumWindows.side_effect = lambda callback, arg: [callback(h, arg) for h in handles]
         names = {1: 'pythonw.exe', 2: 'explorer.exe', 3: 'steam.exe', 4: 'other.exe', 5: 'TslGame.exe'}
@@ -78,6 +79,47 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(find_pubg_window(), 5)
             self.gui.IsWindowVisible.side_effect = lambda h: h != 5
             self.assertEqual(find_pubg_window(), 0)
+
+    def _mock_game_windows(self, handles, foreground):
+        self.gui.EnumWindows.side_effect = lambda callback, arg: [callback(h, arg) for h in handles]
+        self.gui.IsWindowVisible.return_value = True
+        self.gui.GetClassName.return_value = 'UnrealWindow'
+        self.gui.GetWindowText.return_value = 'PUBG'
+        self.gui.GetForegroundWindow.return_value = foreground
+        self.enterContext(patch('core.display.win32process.GetWindowThreadProcessId', return_value=(1, 42)))
+        proc = self.enterContext(patch('core.display.psutil.Process'))
+        proc.return_value.name.return_value = 'TslGame.exe'
+
+    def test_discovery_prefers_foreground_game_over_larger_or_equal_startup_window(self):
+        self._mock_game_windows([20, 10], foreground=10)
+        for startup_size in [(1920, 1080), (1280, 720)]:
+            with self.subTest(startup_size=startup_size):
+                rects = {10: (0, 0, 1280, 720), 20: (0, 0, *startup_size)}
+                self.gui.GetClientRect.side_effect = rects.__getitem__
+                self.assertEqual(find_pubg_window(), 10)
+
+    def test_discovery_prefers_usable_unreal_over_foreground_title_match(self):
+        self._mock_game_windows([10, 20], foreground=20)
+        self.gui.GetClassName.side_effect = lambda h: 'UnrealWindow' if h == 10 else 'Startup'
+        self.assertEqual(find_pubg_window(), 10)
+
+    def test_discovery_empty_foreground_unreal_does_not_hide_usable_title_match(self):
+        self._mock_game_windows([10, 20], foreground=20)
+        self.gui.GetClassName.side_effect = lambda h: 'UnrealWindow' if h == 20 else 'Startup'
+        rects = {10: (0, 0, 1280, 720), 20: (0, 0, 0, 720)}
+        self.gui.GetClientRect.side_effect = rects.__getitem__
+        self.assertEqual(find_pubg_window(), 10)
+
+    def test_discovery_minimized_window_is_only_a_restore_fallback(self):
+        handles = [10, 20]
+        self._mock_game_windows(handles, foreground=20)
+        self.gui.IsIconic.side_effect = lambda h: h == 20
+        rects = {10: (0, 0, 1280, 720), 20: (0, 0, 1920, 1080)}
+        self.gui.GetClientRect.side_effect = rects.__getitem__
+        self.assertEqual(find_pubg_window(), 10)
+        handles.remove(10)
+        rects[20] = (0, 0, 0, 0)
+        self.assertEqual(find_pubg_window(), 20)
 
     def test_startup_falls_back_to_window_focus_without_mouse_input(self):
         self.bot.find_pubg_window = lambda: 12
@@ -103,6 +145,23 @@ class DisplayTests(unittest.TestCase):
             gui.GetForegroundWindow.return_value = 12
             self.assertFalse(self.bot.bring_pubg_to_front())
             self.focus.assert_called_once_with(12)
+
+    def test_stop_during_delayed_focus_does_not_accept_or_retry(self):
+        self.bot.find_pubg_window = lambda: 12
+        self.has_focus.return_value = False
+
+        def stop(_):
+            self.bot.running = False
+            self.has_focus.return_value = True
+
+        with patch('core.mixins.win32gui') as gui, patch('core.mixins.time.sleep', side_effect=stop) as sleep:
+            gui.IsWindow.return_value = True
+            gui.IsIconic.return_value = False
+            gui.GetForegroundWindow.return_value = 12
+            self.assertFalse(self.bot.bring_pubg_to_front())
+            self.focus.assert_called_once_with(12)
+            sleep.assert_called_once()
+            gui.SetForegroundWindow.assert_not_called()
 
     def test_restore_minimized_game_does_not_request_focus_again_if_already_active(self):
         self.bot.find_pubg_window = lambda: 12

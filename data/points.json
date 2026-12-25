@@ -1,0 +1,773 @@
+{
+  "count": 96,
+  "points": [
+    {
+      "map": "艾伦格",
+      "point_type": "exp",
+      "point_id": 94,
+      "x": 677,
+      "y": 675,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "exp",
+      "point_id": 98,
+      "x": 1049,
+      "y": 636,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "exp",
+      "point_id": 95,
+      "x": 1163,
+      "y": 463,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "exp",
+      "point_id": 96,
+      "x": 1247,
+      "y": 411,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 45,
+      "x": 722,
+      "y": 627,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 37,
+      "x": 1006,
+      "y": 521,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 35,
+      "x": 1184,
+      "y": 444,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 39,
+      "x": 1193,
+      "y": 297,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 139,
+      "x": 584,
+      "y": 701,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 136,
+      "x": 1012,
+      "y": 522,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 138,
+      "x": 893,
+      "y": 834,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 142,
+      "x": 1306,
+      "y": 442,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 140,
+      "x": 1073,
+      "y": 789,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 117,
+      "x": 1334,
+      "y": 574,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 2,
+      "x": 1058,
+      "y": 637,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 6,
+      "x": 1146,
+      "y": 424,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 113,
+      "x": 653,
+      "y": 492,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 108,
+      "x": 1175,
+      "y": 735,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 111,
+      "x": 1116,
+      "y": 302,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 112,
+      "x": 1027,
+      "y": 353,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 16,
+      "x": 779,
+      "y": 631,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 14,
+      "x": 954,
+      "y": 672,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 15,
+      "x": 869,
+      "y": 745,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 17,
+      "x": 1139,
+      "y": 388,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 20,
+      "x": 1020,
+      "y": 354,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 102,
+      "x": 522,
+      "y": 434,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 99,
+      "x": 1068,
+      "y": 607,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 100,
+      "x": 1136,
+      "y": 352,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 104,
+      "x": 1095,
+      "y": 753,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 114,
+      "x": 623,
+      "y": 781,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 65,
+      "x": 737,
+      "y": 715,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 53,
+      "x": 863,
+      "y": 316,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 56,
+      "x": 1238,
+      "y": 294,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 59,
+      "x": 1152,
+      "y": 451,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 64,
+      "x": 641,
+      "y": 562,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 28,
+      "x": 781,
+      "y": 629,
+      "priority": 5
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 26,
+      "x": 1029,
+      "y": 590,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 21,
+      "x": 971,
+      "y": 339,
+      "priority": 10
+    },
+    {
+      "map": "萨诺",
+      "point_type": "exp",
+      "point_id": 133,
+      "x": 798,
+      "y": 435,
+      "priority": 10
+    },
+    {
+      "map": "萨诺",
+      "point_type": "exp",
+      "point_id": 134,
+      "x": 1340,
+      "y": 622,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "exp",
+      "point_id": 97,
+      "x": 1168,
+      "y": 161,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 33,
+      "x": 631,
+      "y": 557,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 32,
+      "x": 816,
+      "y": 545,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 44,
+      "x": 754,
+      "y": 619,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 40,
+      "x": 938,
+      "y": 510,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 42,
+      "x": 1089,
+      "y": 416,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 34,
+      "x": 1097,
+      "y": 433,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 126,
+      "x": 576,
+      "y": 400,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 135,
+      "x": 730,
+      "y": 599,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 137,
+      "x": 768,
+      "y": 896,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 125,
+      "x": 1272,
+      "y": 254,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 143,
+      "x": 894,
+      "y": 309,
+      "priority": 20
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 8,
+      "x": 792,
+      "y": 514,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 4,
+      "x": 974,
+      "y": 546,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 5,
+      "x": 1104,
+      "y": 501,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 3,
+      "x": 1022,
+      "y": 769,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 10,
+      "x": 842,
+      "y": 399,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 106,
+      "x": 701,
+      "y": 256,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 107,
+      "x": 1052,
+      "y": 594,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 13,
+      "x": 1058,
+      "y": 617,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 103,
+      "x": 975,
+      "y": 385,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 101,
+      "x": 889,
+      "y": 664,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 51,
+      "x": 617,
+      "y": 226,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 62,
+      "x": 931,
+      "y": 539,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 55,
+      "x": 1243,
+      "y": 306,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 57,
+      "x": 1273,
+      "y": 296,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 54,
+      "x": 982,
+      "y": 326,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 25,
+      "x": 844,
+      "y": 399,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 27,
+      "x": 1206,
+      "y": 612,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 23,
+      "x": 1034,
+      "y": 389,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 144,
+      "x": 1220,
+      "y": 606,
+      "priority": 20
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 36,
+      "x": 1024,
+      "y": 592,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 141,
+      "x": 1263,
+      "y": 435,
+      "priority": 20
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 24,
+      "x": 841,
+      "y": 414,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 38,
+      "x": 1235,
+      "y": 351,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 11,
+      "x": 936,
+      "y": 609,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "exp",
+      "point_id": 105,
+      "x": 1077,
+      "y": 859,
+      "priority": 20
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 58,
+      "x": 1269,
+      "y": 525,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 31,
+      "x": 945,
+      "y": 259,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 41,
+      "x": 881,
+      "y": 592,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 129,
+      "x": 934,
+      "y": 171,
+      "priority": 10
+    },
+    {
+      "map": "维寒迪",
+      "point_type": "bp",
+      "point_id": 22,
+      "x": 990,
+      "y": 370,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 30,
+      "x": 987,
+      "y": 321,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 109,
+      "x": 852,
+      "y": 617,
+      "priority": 10
+    },
+    {
+      "map": "艾伦格",
+      "point_type": "bp",
+      "point_id": 29,
+      "x": 963,
+      "y": 311,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 66,
+      "x": 698,
+      "y": 748,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 60,
+      "x": 1188,
+      "y": 657,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 7,
+      "x": 980,
+      "y": 591,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 68,
+      "x": 956,
+      "y": 712,
+      "priority": 5
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 63,
+      "x": 875,
+      "y": 506,
+      "priority": 10
+    },
+    {
+      "map": "荣都",
+      "point_type": "bp",
+      "point_id": 61,
+      "x": 1060,
+      "y": 587,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "bp",
+      "point_id": 18,
+      "x": 1056,
+      "y": 377,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 1,
+      "x": 1001,
+      "y": 633,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "exp",
+      "point_id": 119,
+      "x": 769,
+      "y": 263,
+      "priority": 10
+    },
+    {
+      "map": "米拉玛",
+      "point_type": "exp",
+      "point_id": 110,
+      "x": 1159,
+      "y": 381,
+      "priority": 10
+    },
+    {
+      "map": "泰戈",
+      "point_type": "bp",
+      "point_id": 9,
+      "x": 876,
+      "y": 480,
+      "priority": 10
+    }
+  ]
+}

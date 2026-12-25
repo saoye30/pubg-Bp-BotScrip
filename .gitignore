@@ -45,9 +45,7 @@ damage_history.json
 /ui_settings.json
 /daily_supply_state.json
 
-# 主项目使用的本机地图点库
-/data/points.json
-/data/points_library.json
+# PUBG 任务备份、手动备份与临时文件
 *.afk-backup
 *.manual-backup
 .pubg-afk-*

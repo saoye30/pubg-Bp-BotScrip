@@ -1727,7 +1727,25 @@ def create_root():
     return tk.Tk()
 
 
+_DASHBOARD_MUTEX = r"Local\PubgBpBotDashboard"
+
+
 def main():
+    import win32api
+    import win32event
+    import winerror
+
+    # Hold the named object from before Tk initialization through window shutdown.
+    handle = win32event.CreateMutex(None, False, _DASHBOARD_MUTEX)
+    try:
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            return
+        _run_dashboard()
+    finally:
+        handle.Close()
+
+
+def _run_dashboard():
     try:
         root = create_root()
     except tk.TclError as exc:

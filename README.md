@@ -60,7 +60,7 @@ py -3.13 -m venv .venv
 
 ### 3. 显卡加速与启动
 
-如需 CUDA 加速，请在同一虚拟环境中安装与显卡驱动匹配的 PyTorch 和 torchvision。配置完成后双击 `Start.cmd` 启动控制台。
+如需 CUDA 加速，请在同一虚拟环境中安装与显卡驱动匹配的 PyTorch 和 torchvision。配置完成后双击 `Start.cmd` 启动控制台。同一 Windows 会话只开一个控制台。启动中或运行时再次双击不会打开新窗口，关闭后可重新启动。
 
 ## 大厅启动（F10 / F8）
 

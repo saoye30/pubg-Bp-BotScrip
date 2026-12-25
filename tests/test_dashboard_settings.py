@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from core.strategy import StrategySettings
@@ -19,6 +20,22 @@ def children(parent):
 
 
 class TkStartupTests(unittest.TestCase):
+    def setUp(self):
+        # Use a real Windows mutex without conflicting with a running dashboard.
+        self.enterContext(patch('main._DASHBOARD_MUTEX', rf'Local\PubgBpTest-{uuid4()}'))
+
+    def test_duplicate_launch_is_ignored_until_dashboard_exits(self):
+        from main import main
+        first, reopened = Mock(), Mock()
+        first.mainloop.side_effect = main
+        with patch('main.create_root', side_effect=[first, reopened]) as factory, \
+                patch('main.DashboardApp') as app:
+            main()
+            factory.assert_called_once_with()
+            app.assert_called_once_with(first)
+            main()
+            reopened.mainloop.assert_called_once_with()
+
     def test_retry_only_script_read_errors_and_propagate_persistent_failure(self):
         ready = object()
         for message in ("Can't find a usable init.tcl", "Can't find a usable tk.tcl",
@@ -47,6 +64,9 @@ class TkStartupTests(unittest.TestCase):
                 main()
             dialog.assert_called_once()
             app.assert_not_called()
+        with patch('main.create_root') as factory, patch('main.DashboardApp'):
+            main()
+            factory.return_value.mainloop.assert_called_once_with()
 
 
 class DashboardSettingsTests(unittest.TestCase):

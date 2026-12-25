@@ -5,6 +5,14 @@ import cv2
 import numpy as np
 
 
+def nearest_group(boxes, height):
+    """同类框越高通常越近；高度差在 10% 内视为同一距离，减少检测抖动引起的切换。"""
+    if len(boxes) < 2:
+        return boxes
+    cutoff = .9 * max(map(height, boxes))
+    return [box for box in boxes if height(box) >= cutoff]
+
+
 def _match(region, template):
     h, w = template.shape
     if region.shape[0] < h or region.shape[1] < w:

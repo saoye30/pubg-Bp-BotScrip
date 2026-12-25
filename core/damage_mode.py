@@ -3,7 +3,7 @@
 
 - 识别模型：models/v26.onnx（Ultralytics YOLO26s，2 类 head/body，320×320，FP16/FP32 输入均可）。
   输出 [1, 300, 6]：每行 [x1, y1, x2, y2, conf, cls]（cls: 0=head, 1=body，已内嵌 NMS）。
-- 选靶：优先锁头；没有头时打躯干（瞄准点 = 躯干中心偏下 0.5 框高处）。
+- 选靶：优先近处人物，优先锁该人物的头；没有头时打躯干（瞄准点 = 躯干中心偏下 0.5 框高处）。
 - 开火：准星进入目标框的 FIRE_READY_RADIUS（20px）内才点射，点射间隔 0.3s，每 15 发换弹。
 - 安全：暂停/停止/失去焦点/鼠标可见（背包、地图打开）不操作；
   每 0.5s 才扫描一次，发现目标后完成整套点射再回到空档。
@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from core import humanize
+from core.ground import nearest_group
 
 CLASS_HEAD = 0
 CLASS_BODY = 1
@@ -116,38 +117,33 @@ def aim_point(det, frame_h=1080):
 
 def select_target(detections, center=None, frame_w=1920, frame_h=1080, previous=None, *,
                   head_frames=0):
-    """在候选里挑离准星最近的目标：头优先（头部未连续确认时允许躯干）。
-
-    - 头框：直接可锁；没有头框时选水平/垂直都接近准星中心的躯干框。
-    - previous：上一帧锁定目标，若仍存在且与准星距离 <= POST_MOVE_REACQUIRE_RADIUS 则继续锁定。
-    """
-    cx, cy = center if center else (frame_w / 2.0, frame_h / 2.0)
+    """先选近处人物，再在同距离候选里优先头部、已跟踪目标和准星附近目标。"""
     if not detections:
         return None
-
-    def score(det):
-        ax, ay = aim_point(det, frame_h)
-        dist = math.hypot(ax - cx, ay - cy)
-        bonus = -60.0 if det.cls == CLASS_HEAD else 0.0
-        return dist + bonus - det.conf * 10.0
+    cx, cy = center if center else (frame_w / 2.0, frame_h / 2.0)
+    bodies = nearest_group([d for d in detections if d.cls == CLASS_BODY], lambda d: d.height)
+    heads = [d for d in detections if d.cls == CLASS_HEAD]
+    if bodies:
+        # 头框可能在躯干上方或与上沿重叠，不能让远处独立的头框抢走近处人物。
+        heads = [head for head in heads if any(
+            body.x1 <= head.center[0] <= body.x2
+            and body.y1 - head.height <= head.center[1] <= body.y1 + .35 * body.height
+            for body in bodies)]
+    else:
+        heads = nearest_group(heads, lambda d: d.height)
+    candidates = heads or bodies
 
     if previous is not None:
-        px, py = aim_point(previous, frame_h)
-        candidates = [d for d in detections if d.cls == previous.cls
-                      and math.hypot(aim_point(d, frame_h)[0] - px, aim_point(d, frame_h)[1] - py)
-                      <= POST_MOVE_REACQUIRE_RADIUS]
-        if candidates:
-            return max(candidates, key=lambda d: d.conf)
-    heads = [d for d in detections if d.cls == CLASS_HEAD]
-    if heads and head_frames >= 1:
-        return min(heads, key=score)
-    bodies = [d for d in detections if d.cls == CLASS_BODY]
-    if heads:
-        # 头刚出现：直接锁最靠近准星的头
-        return min(heads, key=score)
-    if bodies:
-        return min(bodies, key=score)
-    return None
+        point = aim_point(previous, frame_h)
+        tracked = [d for d in candidates if d.cls == previous.cls
+                   and math.dist(aim_point(d, frame_h), point) <= POST_MOVE_REACQUIRE_RADIUS]
+        if tracked:
+            return max(tracked, key=lambda d: d.conf)
+
+    def score(det):
+        return math.dist(aim_point(det, frame_h), (cx, cy)) - det.conf * 10.0
+
+    return min(candidates, key=score, default=None)
 
 
 class OnnxHeadBodyDetector:

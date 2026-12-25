@@ -7,6 +7,7 @@ import win32api
 import win32con
 import win32gui
 
+from core.ground import nearest_group
 from core.inventory import CALIBER, read_inventory
 
 ROOM_STAY_SECONDS = 45.0
@@ -16,11 +17,11 @@ def cursor_visible():
     return bool(win32gui.GetCursorInfo()[0] & win32con.CURSOR_SHOWING)
 
 
-def _overlaps(a, b):
+def _iou(a, b):
     x, y, r, bottom = a[:4]
     u, v, s, t = b[:4]
     intersection = max(0, min(r, s)-max(x, u)) * max(0, min(bottom, t)-max(y, v))
-    return intersection >= .3 * ((r-x)*(bottom-y) + (s-u)*(t-v) - intersection)
+    return intersection / ((r-x)*(bottom-y) + (s-u)*(t-v) - intersection)
 
 
 def _target(boxes, w, h, *, training):
@@ -29,6 +30,7 @@ def _target(boxes, w, h, *, training):
                   if .68 <= conf <= 1 and 0 <= x < r <= w and 0 <= y < b <= h
                   and min_height <= b-y <= .8*h and .13 <= (r-x)/(b-y) <= 1.4
                   and not (b > .84*h and .16*w < (x+r)/2 < .7*w)]
+    candidates = nearest_group(candidates, lambda box: box[3]-box[1])
     return min(candidates, key=lambda a: (a[0]+a[2]-w)**2 + (a[1]+a[3]-h)**2, default=None)
 
 
@@ -221,7 +223,13 @@ class SoloPlay:
             return False
         stop_moving()
         self.previous = (at, box)
-        confirmed = previous and 0 < at-previous[0] <= .45 and _overlaps(previous[1], box)
+        confirmed = False
+        if previous and 0 < at-previous[0] <= .45:
+            overlap = _iou(previous[1], box)
+            # 远近两人重叠时，旧框若更匹配另一人，不能借用那一帧确认新目标。
+            confirmed = overlap >= .3 and not any(
+                .68 <= other[4] <= 1 and other[2] > other[0] and other[3] > other[1]
+                and _iou(previous[1], other) > overlap for other in boxes)
         x, y, r, b, confidence = box
         dx = (x+r-w)/2
         dy = y + .43*(b-y) - h/2

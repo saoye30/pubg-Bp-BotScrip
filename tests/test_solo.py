@@ -100,6 +100,42 @@ class SoloTests(unittest.TestCase):
         self.clock.return_value = at+age
         return self.play.engage([box] if box else [], (800, 1000, 3), at, self.stop)
 
+    def test_training_near_left_wins_over_centered_person_then_reconfirms_after_loss(self):
+        self.bot.observer.training = True
+        near = (95, 610, 215, 910, .88)
+        far = (925, 505, 995, 585, .96)
+        def frame(at, *boxes):
+            self.clock.return_value = at + .02
+            self.assertTrue(self.play.engage(boxes, (1080, 1920, 3), at, self.stop))
+        frame(10., far)
+        frame(10.1, far, near)
+        self.bot.rotate_mouse_raw.assert_called_once()
+        self.assertLess(self.bot.rotate_mouse_raw.call_args.args[0], 0)
+        frame(10.2, far)
+        self.mouse.assert_not_called()
+        frame(10.3, far)
+        self.assertEqual(self.mouse.call_count, 2)
+
+    def test_overlapping_nearer_person_needs_own_confirmation(self):
+        far = (470, 348, 530, 468, .90)
+        self.tick(10., far)
+        self.clock.return_value = 10.12
+        self.play.engage([far, self.center], (800, 1000, 3), 10.1, self.stop)
+        self.mouse.assert_not_called()
+        self.tick(10.2, self.center)
+        self.assertEqual(self.mouse.call_count, 2)
+
+    def test_solo_near_group_filters_invalid_boxes_before_ranking(self):
+        from logic.solo import _target
+        near = (70, 270, 190, 570, .75)
+        weak = (650, 140, 850, 620, .60)
+        own = (315, 270, 560, 790, .99)
+        similar = (200, 292, 300, 502, .95)
+        for training in (True, False):
+            for boxes in ([weak, self.center, own, near], [near, own, self.center, weak]):
+                self.assertEqual(_target(boxes, 1000, 800, training=training), near)
+            self.assertEqual(_target([similar, self.center], 1000, 800, training=training), self.center)
+
     def test_training_small_target_turns_on_first_frame_but_requires_new_pair_to_fire(self):
         self.bot.observer.training = True
         left = (350, 365, 372, 397, .85)

@@ -56,6 +56,16 @@ class ParseTests(unittest.TestCase):
 
 
 class SelectTests(unittest.TestCase):
+    def test_nearer_person_overrides_previous_distant_head(self):
+        far_head = det(CLASS_HEAD, 947, 505, 973, 531)
+        far = det(CLASS_BODY, 930, 520, 990, 616)
+        near = det(CLASS_BODY, 95, 610, 215, 910)
+        near_head = det(CLASS_HEAD, 135, 585, 189, 639)
+        self.assertEqual(select_target([far, far_head, near], previous=far_head), near)
+        self.assertEqual(select_target([near, far, far_head, near_head], previous=far_head), near_head)
+        self.assertEqual(select_target([far, near], previous=far), near)
+        self.assertEqual(select_target([far_head, near_head], previous=far_head), near_head)
+
     def test_head_preferred_over_body(self):
         head = det(CLASS_HEAD, 930, 500, 990, 560)
         body = det(CLASS_BODY, 900, 560, 1020, 800)

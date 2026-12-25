@@ -298,7 +298,7 @@ class LandingMap:
 
 class HouseRoute:
     """区域标和精标独立计次；只有已验证的标记才允许导航。"""
-    def __init__(self, jump=None, *, coarse=False):
+    def __init__(self, jump=None, *, coarse=False, recovery_delays=()):
         self.excluded = [] if jump is None else [jump]
         self.entry_until = None
         self.remaining = 3
@@ -307,6 +307,7 @@ class HouseRoute:
         self.coarse = coarse
         self.area = None
         self.waypoint = jump
+        self.recovery_delays = iter(recovery_delays)
 
     @classmethod
     def from_jump(cls, jump, now):
@@ -338,9 +339,26 @@ class HouseRoute:
 
     def _start(self, now):
         self.active = True
-        self.started = self.last_seen = self.progress = now
+        self.started = self.last_seen = now
+        self.restart_progress(now)
+
+    def restart_progress(self, now):
+        # 绕行可能暂时远离目标，重新建立距离基准，但不延长单点总时限。
+        self.progress = now
         self.near_since = None
         self.closest = math.inf
+
+    def _schedule_recheck(self, now):
+        # 仅为已确认且尚未完成精标的同一栋房屋安排额外复核，不重新选区。
+        if self.waypoint is None or self.waypoint in self.excluded:
+            return False
+        delay = next(self.recovery_delays, None)
+        if delay is None:
+            return False
+        self.remaining = 1
+        self.retry_at = now + delay
+        print(f'导航：暂未恢复跟标，停步等待 {delay} 秒后复核原屋顶 {self.waypoint}。')
+        return True
 
     def marked(self, target, now):
         self.remaining -= 1
@@ -351,7 +369,7 @@ class HouseRoute:
             if not self.coarse:
                 self.excluded.append(target.world)
             self._start(now)
-        elif not self.remaining:
+        elif not self.remaining and not self._schedule_recheck(now):
             print('导航：标点重试用尽，停步，不追旧标或搜索附近建筑。')
 
     def exclude_combat_time(self, elapsed):
@@ -382,15 +400,20 @@ class HouseRoute:
             self.near_since = now
         arrived = self.near_since is not None and now - self.near_since >= .6
         stalled = (self.coarse or self.closest < math.inf) and now - self.progress >= 14
-        if arrived or stalled or now - self.last_seen >= 7 or now - self.started >= 55:
+        lost = now - self.last_seen >= 7
+        if arrived or stalled or lost or now - self.started >= 55:
             self.active = False
+            if not arrived:
+                reason = '连续 7 秒未见黄标' if lost else '14 秒无测距进展' if stalled else '跟标满 55 秒'
+                reading = '未知' if distance is None else f'{distance:.1f} 像素'
+                print(f'导航：{reason}，当前小地图距离 {reading}。')
             if self.coarse:
                 self.retry_at = now
                 if arrived:
                     self.begin_detail()
                 elif self.remaining:
-                    print('导航：区域标丢失或无进展，停步开全图复核距离。')
-                else:
+                    print('导航：停步开全图复核区域标距离。')
+                elif not self._schedule_recheck(now):
                     print('导航：区域标重试用尽，停步，不搜索附近建筑。')
             elif arrived:
                 # 到达屋顶标并不代表已进屋。保留这个目标，给门和外墙识别留出时间。

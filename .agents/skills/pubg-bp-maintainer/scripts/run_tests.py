@@ -14,7 +14,7 @@ GROUPS = {
     "safety": ("run_safety", "ground_safety", "display", "humanize"),
     "lobby": ("lobby", "activity", "strategy", "run_safety"),
     "pin": ("secondary_password", "lobby", "activity", "run_safety"),
-    "training": ("training", "training_map", "run_safety"),
+    "training": ("training", "training_map", "training_radar", "run_safety"),
     "navigation": ("flight", "landing_map", "ground_navigation", "ground_safety",
                    "circle", "circle_runner", "resource_walker", "solo"),
     "vision": ("camera_vision", "display", "aim", "yolo_overlay"),

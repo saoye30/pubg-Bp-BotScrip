@@ -9,6 +9,7 @@ import numpy as np
 
 from core.display import map_to_virtual, map_view
 from core.map_vision import player_candidates
+from core.training_radar import pin_at_roof
 from core.landing_map import House, LandingMap, yellow_count
 
 # 参考图原始像素，不是 1080 画布坐标。每栋只登记一个实心屋顶内点；
@@ -194,6 +195,22 @@ class TrainingMap(LandingMap):
         finally:
             self._click_target = None
 
+    def _verify_original_pin(self, base, info, target):
+        # 两帧均须配准同一栋楼，且空心图钉尖端就在原屋顶。
+        anchor, world = target.pixel, target.world
+        if not pin_at_roof(base, anchor, self.bot.radar_templates):
+            print('训练岛：原屋顶附近有未确认的黄色图标，不复用。')
+            return None
+        fresh, current = self._sample(.16)
+        if (fresh is None or current != info or self.view.player is None or self.view.ambiguous
+                or math.dist(self.view.project(world), anchor) > 1.5
+                or math.dist(self.view.player_world(), world) <= 40
+                or not pin_at_roof(fresh, anchor, self.bot.radar_templates)):
+            print('训练岛：第二帧未确认原屋顶黄标，停步复核。')
+            return None
+        print(f'训练岛：确认原黄标仍在屋顶 {world}，继续跟随。')
+        return target
+
     def _select(self, route, area):
         name = route.area or area
         world = route.waypoint
@@ -222,7 +239,10 @@ class TrainingMap(LandingMap):
     def remark(self, info, area, route):
         if area == '不自动标点' or not self._ready():
             return None
-        self.bot._ground_press('delete')
+        # 先保留已验证的初标。否则图钉若尚未消失，会挡住待核验的屋顶。
+        recheck = route.coarse and route.waypoint is not None
+        if not recheck:
+            self.bot._ground_press('delete')
         center = (540, 540)
         if not self._wheel(info, center, -12):
             return None
@@ -242,12 +262,20 @@ class TrainingMap(LandingMap):
             return None
         if route.coarse:
             target = House(anchor, world)
-            if self._mark(base, info, target):
+            if recheck and yellow_count(base, anchor) >= 25:
+                return self._verify_original_pin(base, info, target)
+            if not recheck or _on_roof(base, anchor, self.view.transform.diagonal()):
+                if not self._mark(base, info, target):
+                    return None
                 route.area = name
                 print(f'训练岛：已确认屋顶初标 {name} {world}，接近后再放大精标。')
                 return target
-            return None
-        # 全图只提供放大锚点。精标失败返回 None，关图和有限重试由调用端负责。
+            # 仅限已确认过的同一栋楼。用放大图复核屋顶，不把远距离复核当成抵达。
+            print(f'训练岛：全图无法确认原屋顶 {world}，放大复核初标。')
+        elif recheck:
+            # 本次全图复核才发现已经接近，需要清除原标再放大精标。
+            self.bot._ground_press('delete')
+        # 全图只提供放大锚点。失败时由调用端统一关图和计次。
         base_scale = self.view.transform.diagonal()
         steps = 3
         if not self._wheel(info, anchor, steps):
@@ -258,12 +286,12 @@ class TrainingMap(LandingMap):
             if current != info or not self._ready():
                 return None
             if detail is None:
-                print('训练岛：未确认地图放大或唯一玩家，取消精标。')
+                print('训练岛：未确认地图放大或唯一玩家，取消放大标点。')
                 return None
             # 放大可能同时平移和非等比缩放，重新配准同一参考点，绝不按玩家重排。
             pixel = tuple(map(round, self.view.project(world)))
             if not (all(32 <= v < 1048 for v in pixel) and math.dist(pixel, self.view.player) >= 24):
-                print('训练岛：原屋顶越界或与玩家图标重叠，取消精标。')
+                print('训练岛：原屋顶越界或与玩家图标重叠，取消放大标点。')
                 return None
             scale = float(self.view.transform[0, 0])
             target = House(pixel, world)
@@ -278,7 +306,8 @@ class TrainingMap(LandingMap):
                 overview, current = self._restore_overview(info, center, steps)
         if (overview is None or current != info
                 or not np.allclose(self.view.transform.diagonal(), base_scale, rtol=.05)):
-            print('训练岛：精标后无法确认地图恢复，不跟随标点。')
+            print('训练岛：放大标点后无法确认地图恢复，不跟随标点。')
             return None
-        print(f'训练岛：已确认房区精标 {name} {world}，地图倍率 {scale:.1f}×。')
+        stage = '屋顶初标' if route.coarse else '房区精标'
+        print(f'训练岛：已确认{stage} {name} {world}，地图倍率 {scale:.1f}×。')
         return target

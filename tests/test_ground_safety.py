@@ -303,6 +303,18 @@ class GroundSafetyTests(unittest.TestCase):
         self.down.assert_any_call('ctrl')
         self.assertEqual(route.excluded, [(650, 620)])
 
+    def test_training_detour_restarts_progress_not_total_timeout(self):
+        from core.landing_map import HouseRoute
+        route = self.bot._training_route = HouseRoute.from_waypoint((685, 706), 10.)
+        self.bot.prepare_training_map = Mock(return_value=False)
+        with patch('logic.bot.LocalRoute.update', side_effect=[None, 'vault', 'back', 'a', 'resume', None, None]):
+            self.run_frames([10, 12, 13, 15, 15.1, 16, 17], compass=[960]*3, distances=[119, 122, 121])
+        self.bot.prepare_training_map.assert_not_called()
+        self.assertTrue(route.active)
+        self.assertEqual(route.closest, 122)
+        self.assertEqual(route.started, 10.)
+        self.assertFalse(route.follow(65., 95, True))
+
     def test_training_scene_pin_requires_radar_and_two_consistent_frames(self):
         from core.landing_map import HouseRoute
         self.bot._training_route = HouseRoute.from_waypoint((665, 654), 10.)

@@ -222,6 +222,71 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.move.assert_called_once_with((1077, 691))
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
 
+    def test_far_recheck_keeps_verified_warehouse_pin_without_deleting_or_clicking(self):
+        route = HouseRoute(coarse=True)
+        route.area, route.waypoint = '训练仓库', (685, 706)
+        pin, mask = self.bot._load_template_with_mask('image/target2.png')
+        self.bot.radar_templates = [dict(template=pin, mask=mask)]
+        marked = self.island.copy()
+        marked[717:737, 1108:1124] = pin
+        target = self.remark(route, marked, marked)
+        self.assertEqual(target.world, route.waypoint)
+        self.assertTrue(route.coarse)
+        self.bot.human_key_tap.assert_not_called()
+        self.bot.human_click.assert_not_called()
+
+        # 第二帧黄标消失、位置错开或变成实心图标，均不能直接复用。
+        wrong = self.island.copy()
+        wrong[717:737, 1117:1133] = pin
+        solid = self.island.copy()
+        cv2.rectangle(solid, (1111, 721), (1120, 736), (0, 230, 255), -1)
+        for other in (self.island, wrong, solid):
+            self.assertIsNone(self.remark(route, marked, other))
+        self.bot.human_click.assert_not_called()
+
+    def test_obscured_far_roof_rechecks_zoom_without_claiming_arrival(self):
+        route = HouseRoute(coarse=True)
+        route.area, route.waypoint = '训练仓库', (685, 706)
+        base = self.island.copy()
+        base[730:755, 1141:1168] = 45
+        zoom = cv2.getRotationMatrix2D((1115, 736), 0, 2.)
+        detail = cv2.warpAffine(base, zoom, (1920, 1080))
+        cv2.circle(base, (1170, 746), 9, (0, 230, 255), -1)
+        cv2.circle(detail, (1225, 756), 9, (0, 230, 255), -1)
+        base[731:741, 1110:1120] = 65
+        marked = self.pin_on_click(detail)
+        target = self.remark(route, base, detail, detail, marked, marked, base)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.world, route.waypoint)
+        self.assertTrue(route.coarse)
+        self.assertEqual(route.excluded, [])
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, 3, -3])
+        np.testing.assert_allclose(self.move.call_args.args[0], (1115, 736), atol=1)
+
+    def test_training_exhausted_recheck_recovers_only_original_target_with_backoff(self):
+        self.assertTrue(self.replay(*self.success()))
+        route = self.bot._training_route
+        now = route.started
+        self.assertFalse(route.follow(now + 15, None, True))
+        route.marked(None, now + 16)
+        route.marked(None, now + 20)
+        self.assertFalse(route.due(now + 34.9))
+        self.assertTrue(route.due(now + 35))
+        self.assertFalse(route.follow(now + 35, 100, True))
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in self.success()]
+        self.assertTrue(self.bot.prepare_training_map(route))
+        self.assertTrue(route.active)
+        self.assertEqual(route.waypoint, (666, 651))
+        now = route.started
+        self.assertFalse(route.follow(now + 8, None, False))
+        self.assertFalse(route.due(now + 37))
+        self.assertTrue(route.due(now + 38))
+        route.marked(None, now + 38)
+        self.assertFalse(route.due(now + 97))
+        self.assertTrue(route.due(now + 98))
+        route.marked(None, now + 98)
+        self.assertFalse(route.due(now + 1000))
+
     def test_near_recheck_and_retry_reproject_original_roof_not_nearer_building(self):
         # 目标距玩家约 36 个底图像素，但同区另一栋和隔壁仓库都更近。
         base, detail = self.detail_frames(player_x=1112)

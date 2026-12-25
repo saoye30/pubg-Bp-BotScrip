@@ -57,6 +57,7 @@ from core.damage_mode import CLASS_BODY, DamageRunner, OnnxHeadBodyDetector
 from core.prestart import PreStartSetup
 from core.training import TrainingVision
 from core.training_map import TrainingMap, TrainingMapVision, scene_pin_x
+from core.training_radar import training_radar_distance
 from core.lobby import LobbyModeVision, LobbyTabs, MODE_LABELS, ready_status
 from core.activity import ActivityPopup
 from core.strategy import StrategySettings
@@ -230,7 +231,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 roi = frame
         return cv2.minMaxLoc(cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED))[1]
 
-    def get_radar_distance(self, game_img):
+    def get_radar_distance(self, game_img, *, training=False):
+        if training:
+            return training_radar_distance(game_img, self.radar_templates)
         if game_img is None: return None
         h_real, w_real = game_img.shape[:2]
         base_size = int(h_real * 0.42)
@@ -1362,7 +1365,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         """F8 进场和重选均验证专用地图，确认回到地面后才允许移动。"""
         area = self.strategy.training_area
         if route is None:
-            self._training_route = route = None if area == '不自动标点' else HouseRoute(coarse=True)
+            self._training_route = route = None if area == '不自动标点' else HouseRoute(
+                coarse=True, recovery_delays=(15, 30, 60))
         if area == '不自动标点':
             print('训练岛：按设置跳过开图标点。')
             return True
@@ -1529,6 +1533,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         next_detection = 0.
         next_overlay = 0.
         marker_logged = False
+        next_distance_log = 0.
         engagement_interval = .008 if training else .025
         previous_pin = None
         combat_frame = None
@@ -2087,6 +2092,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     # W 在后退和横移阶段必须松开，不能用它单独判断导航是否还在进行。
                     navigating = is_sprinting and (keys_pressed['w'] or bool(route.until))
                     action = route.update(game_img, time.monotonic(), navigating)
+                    if training and houses is not None and houses.active and action in ('vault', 'resume'):
+                        houses.restart_progress(captured_at)
                     if action == 'vault':
                         print('跑图：前方受阻，保持前进尝试翻越（空格键）。')
                         self._ground_press('space')
@@ -2113,7 +2120,12 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                 if bot_state == "COMPASS_RUSH":
                     # 两次跟标都要连续测距。精标还需先对准，避免在多栋楼之间选错入口。
-                    dist = None if training and houses is None else self.get_radar_distance(game_img)
+                    dist = None if training and houses is None else self.get_radar_distance(game_img, training=training)
+                    if training and houses is not None and houses.active and captured_at >= next_distance_log:
+                        reading = '未知' if dist is None else f'{dist:.1f} 像素'
+                        stage = '初标' if houses.coarse else '精标'
+                        print(f'靶场：{stage}小地图距离 {reading}。')
+                        next_distance_log = captured_at + 5
                     tx_compass = self.find_target_on_compass(game_img)
                     # 训练岛有时只在场景中显示图钉。仅补偿已验证的自动标点，
                     # 同时要求小地图有测距、连续两帧位置一致，不能追单帧黄色亮斑。

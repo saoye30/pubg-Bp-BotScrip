@@ -38,6 +38,75 @@ def door_candidate(x1, y1, x2, y2, height):
     return w <= .60 * h and (y1 if w > .50 * h else y1 + h/2) >= .43 * height
 
 
+def stair_center(frame, box):
+    """只检查竖框下方：多层横沿要跨过门心，不能把单独的窗台当作踏步。"""
+    height, width = frame.shape[:2]
+    x, w, h = box['x'], box['w'], box['h']
+    bottom = box['y'] + h/2
+    if not (.18*height < h < .72*height and .24*h <= w <= .60*h
+            and .54*height <= bottom < .86*height and w < x < width-w):
+        return None
+    x0, x1 = max(0, round(x-1.4*w)), min(width, round(x+1.4*w))
+    y0, y1 = round(bottom-.03*h), min(height, round(bottom+.55*h))
+    gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (224, 120), interpolation=cv2.INTER_AREA)
+    lines = cv2.createLineSegmentDetector().detect(small)[0]
+    if lines is None:
+        return None
+    levels = []
+    for a, b, c, d in lines[:, 0]:
+        left, right = sorted((a, c))
+        if (right-left >= 55 and left < 101 and right > 123 and abs(b-d) < .24*(right-left)
+                and 3 < left and right < 221):
+            levels.append(((b+d)/2, (left+right)/2))
+    steps = []
+    for y, cx in sorted(levels):
+        if not steps or y-steps[-1][0] >= 10:
+            steps.append((y, cx))
+    if (len(steps) < 3 or steps[0][0] > 40 or steps[-1][0]-steps[0][0] < 35
+            or np.ptp([cx for _, cx in steps]) > 48):
+        return None
+    return float(x0 + np.mean([cx for _, cx in steps[-2:]]) * (x1-x0)/224)
+
+
+class DoorTrack:
+    """短时复核门槛附近的纹理。跟踪帧不能更新模板或延长跟踪时限。"""
+    def __init__(self):
+        self.patch = None
+
+    def update(self, frame, door, now):
+        height, width = frame.shape[:2]
+        if door is not None:
+            self.patch = None
+            x, w, h = door['x'], door['w'], door['h']
+            bottom = door['y'] + h/2
+            if not (.16*height <= h <= .8*height and w < x < width-w and bottom < .94*height):
+                return door
+            self.left, self.top = round(x-.75*w), max(0, round(bottom-.4*h))
+            region = frame[self.top:round(bottom+.12*h), self.left:round(x+.75*w)]
+            patch = cv2.cvtColor(region[::3, ::3], cv2.COLOR_BGR2GRAY)
+            if patch.std() >= 9:
+                self.patch, self.box, self.seen = patch, door, now
+            return door
+        if self.patch is None or not 0 < now-self.seen <= .45:
+            return None
+        ph, pw = self.patch.shape
+        x0, y0 = max(0, self.left-2*pw), max(0, self.top-ph)
+        area = frame[y0:self.top+4*ph:3, x0:self.left+5*pw:3]
+        if area.shape[0] < ph or area.shape[1] < pw:
+            return None
+        gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+        _, score, _, (u, v) = cv2.minMaxLoc(cv2.matchTemplate(gray, self.patch, cv2.TM_CCOEFF_NORMED))
+        if score < .82:
+            self.patch = None
+            return None
+        dx = x0+3*u-self.left
+        found = dict(self.box, x=self.box['x']+dx, y=self.box['y']+y0+3*v-self.top)
+        if 'stairs' in found:
+            found['stairs'] += dx
+        return found
+
+
 def ground_level_doors(doors):
     """同排的竖窗也像门；相邻且顶沿接近时，保留更接近地面的框。"""
     def higher(a, b):
@@ -229,25 +298,48 @@ def detour_side(gray):
 
 
 def _low_obstacle(gray):
-    # 避开角色。两肩外要同时看到方向一致的长横沿，且上下沿反差相反；
-    # 单条地平线、墙脚、细缝和多层窗格都不足以触发翻越。
+    """返回横沿的明暗方向、横杆数和顶行，供短退时复核；不确定返回 None。"""
     smooth = cv2.GaussianBlur(gray, (5, 3), 0)
     dy = cv2.Sobel(smooth, cv2.CV_16S, 0, 1)
 
     def horizontal(mask):
-        return (mask[:, 76:108].mean(axis=1) > .6) & (mask[:, 132:164].mean(axis=1) > .6)
+        # 透视下两肩的同一条边不在同一行。仅纵向容差两像素，不补水平断口。
+        spread = cv2.dilate(mask.astype(np.uint8), np.ones((5, 1), np.uint8))
+        hits = (spread[:, 76:108].mean(1) > .55) & (spread[:, 132:164].mean(1) > .55)
+        changes = np.diff(hits[42:111].astype(np.int8), prepend=0, append=0)
+        return 42 + (np.flatnonzero(changes > 0) + np.flatnonzero(changes < 0) - 1) // 2
 
     light, dark = horizontal(dy > 100), horizontal(dy < -100)
-    rows = np.flatnonzero((light | dark)[42:111]) + 42
-    gaps = np.flatnonzero(np.diff(rows) > 1)
-    if len(gaps) != 1:
-        return False
-    top, bottom = rows[gaps[0]], rows[gaps[0] + 1]
-    if not (64 <= top <= 90 and 6 <= bottom - top <= 27 and light[top] != light[bottom]):
-        return False
-    # 上方还要有净空，密集竖纹或杂乱边缘按不可翻越处理。
-    edges = cv2.Canny(smooth[42:top-3], 40, 100)
-    return max(edges[:, 76:108].mean(), edges[:, 132:164].mean()) < 25
+    if len(light) != len(dark) or len(light) not in (1, 2):
+        return None
+    sign = 1 if light[0] < dark[0] else -1
+    tops, bottoms = (light, dark) if sign == 1 else (dark, light)
+    top = tops[0]
+    if not 64 <= top <= 90:
+        return None
+    if len(tops) == 1:
+        if not 6 <= bottoms[0] - top <= 27:
+            return None
+    elif not (14 <= tops[1] - top <= 32 and all(4 <= b - a <= 7 for a, b in zip(tops, bottoms))):
+        # 两条带须是分开的同向细杆，不接受多层窗格或单条细缝。
+        return None
+
+    # 用未模糊的原列确认中间有实体，而非草地纹理或被平滑连起来的字幕。
+    for a, b in zip(tops, bottoms):
+        mid = gray[a+2:b-1].mean(0)
+        contrast = np.minimum(sign * (mid - gray[a-5:a-2].mean(0)),
+                              sign * (mid - gray[b+2:b+5].mean(0)))
+        if min((contrast[x:x+32] > 25).mean() for x in (76, 132)) <= .55:
+            return None
+    # 栏顶上方和双杆之间都应有净空，不能把密集竖格当作少量支柱。
+    gaps = [smooth[42:top-3]]
+    if len(tops) == 2:
+        gaps.append(smooth[bottoms[0]+3:tops[1]-2])
+    for gap in gaps:
+        edges = cv2.Canny(gap, 40, 100)
+        if max(edges[:, 76:108].mean(), edges[:, 132:164].mean()) >= 34:
+            return None
+    return sign, len(tops), top
 
 
 class LocalRoute:
@@ -260,8 +352,18 @@ class LocalRoute:
         self.sample_at = self.not_before = self.until = 0.
         self.still = self.moving = self.attempt = 0
         self.can_vault = True
+        self.near_bar = None
+        self.back_started = 0.
         self.side = None
         self.backing = self.blocked = False
+
+    def _vault(self, now):
+        # 仅返回一帧。调用方先松 S、横移键，再按 W 和空格。
+        self.backing = self.can_vault = False
+        self.near_bar = None
+        self.until = 0.
+        self.not_before = now + .9
+        return 'vault'
 
     def update(self, frame, now, forward, *, stuck=False, allow_vault=True):
         """外部确认的停滞可跳过采样，但不能打断正在执行的后退或侧移。"""
@@ -273,16 +375,21 @@ class LocalRoute:
         if self.backing:
             self.can_vault = self.can_vault and allow_vault
             if now < self.until:
+                # 贴栏时完整后退会让横沿退出视野。在仍够得着时用新帧复核，
+                # 丢失、换景或采样过迟都不能凭旧画面起跳。
+                if (self.can_vault and self.near_bar is not None
+                        and self.back_started + .1 <= now <= self.back_started + .3):
+                    current = _low_obstacle(_route_gray(frame))
+                    if (current is not None and current[:2] == self.near_bar[:2]
+                            and abs(current[2] - self.near_bar[2]) <= 5):
+                        return self._vault(now)
+                    self.near_bar = None
                 return 'back'
             self.backing = False
             if not self.attempt:
                 gray = _route_gray(frame)
-                if self.can_vault and _low_obstacle(gray):
-                    # 调用方在这一帧松 S、按 W 和空格；下一帧可随导航停步。
-                    self.can_vault = False
-                    self.until = 0.
-                    self.not_before = now + .9
-                    return 'vault'
+                if self.can_vault and _low_obstacle(gray) is not None:
+                    return self._vault(now)
                 self.side = detour_side(gray)
             else:
                 self.side = 'd' if self.side == 'a' else 'a'
@@ -304,6 +411,8 @@ class LocalRoute:
         self.still = self.moving = 0
         self.can_vault = self.can_vault and allow_vault
         self.backing = True
+        self.back_started = now
+        self.near_bar = _low_obstacle(_route_gray(frame)) if self.can_vault and not self.attempt else None
         self.until = now + .85
         return 'back'
 
@@ -328,9 +437,58 @@ class LocalRoute:
         return self.still >= 4
 
 
+def room_view(frame):
+    """进门朝向的低分辨率参照，避开罗盘、小地图和底部状态栏。"""
+    gray = _route_gray(frame)
+    view = gray[46:110, 36:173]
+    return view.copy() if view.std() > 8 else None
+
+
+def _same_view(reference, frame):
+    if reference is None:
+        return False
+    current = room_view(frame)
+    return current is not None and _match(current, reference[4:-4, 5:-5]) >= .76
+
+
+class RoomProbe:
+    """沿刚才穿门的方向短探一次，换位后才能再搜；原路退回时不转镜头。"""
+    def __init__(self, reference):
+        self.reference = reference
+        self.started = self.returning = None
+        self.searched = False
+
+    def update(self, frame, now):
+        from core.buildings import indoors
+        if self.searched:
+            if self.returning is None:
+                self.returning = now
+            if now - self.returning >= 1.35 or _same_view(self.reference, frame):
+                return 'stop'
+            return 's' if indoors(frame) else 'stop'
+        if self.started is None:
+            if not _same_view(self.reference, frame) or not indoors(frame):
+                return 'stop'
+            self.started = now
+            self.before = DoorEntry._sides(frame)
+        if now - self.started < .85:
+            return 'w'
+        if not indoors(frame) or not DoorEntry.moved(self.before, frame):
+            return 'stop'
+        self.searched = True
+        return 'loot'
+
+
 class ShelterExit:
     """仅在确认需要转移后寻门。见到开门后的提示才迈过门槛。"""
-    def __init__(self, now):
+    def __init__(self, now, entry_view=None):
+        self.entry_view = entry_view
+        self.reverse = False
+        self.turns = 0
+        self.realign_until = None
+        self.candidate = None
+        self.aim_dx = 0
+        self.approach_until = None
         self.deadline = now + 6
         self.next_turn = now
         self.last = None
@@ -338,30 +496,79 @@ class ShelterExit:
         self.walk_until = None
         self.before = None
 
+    def _approach(self, frame, now):
+        from core.buildings import exit_opening
+        if self.approach_until is not None:
+            if now < self.approach_until:
+                return 'approach'
+            return None  # 每轮至多一次，不能仅凭亮区持续前进。
+        previous, self.candidate = self.candidate, exit_opening(frame)
+        if self.candidate is None:
+            return None
+        width = frame.shape[1]
+        if previous is None or abs(previous - self.candidate) > width * .025:
+            return 'wait'
+        error = self.candidate - width/2
+        self.candidate = None
+        if abs(error) > width * .025:
+            self.aim_dx = round(max(-155, min(155, error * .9)))
+            return 'aim'
+        self.approach_until = now + .65
+        self.next_turn = self.approach_until + .25
+        return 'approach'
+
     def update(self, prompt, now, frame):
         from core.buildings import indoors
         if frame is None:
             return 'retry'
+        if self.realign_until is not None:
+            if prompt == 'push' or now >= self.realign_until:
+                return 'retry'
+            if not _same_view(self.entry_view, frame):
+                return 'wait'
+            self.realign_until = None
+            self.before = DoorEntry._sides(frame)
+            self.walk_until = now + 1.25
+            return 'reverse'
         if self.walk_until is not None:
             if prompt == 'push':
                 return 'retry'
             if now < self.walk_until:
-                return 'walk'
+                return 'reverse' if self.reverse else 'walk'
             if not DoorEntry.moved(self.before, frame) or indoors(frame):
                 return 'retry'
             return 'outside'
         if now >= self.deadline:
             return 'retry'
+        if not self.turns:
+            self.reverse = _same_view(self.entry_view, frame)
+        if prompt is not None:
+            self.candidate = None
+            if self.approach_until is not None:
+                self.approach_until = now
+        elif not self.pressed and not self.reverse and self.entry_view is not None:
+            action = self._approach(frame, now)
+            if action:
+                self.last = None
+                return action
         stable = prompt is not None and self.last == prompt
         self.last = prompt
         if stable and prompt == 'close':
+            # 门提示也会出现在角色身后。若从入室视角只转了一两步就看到提示，
+            # 先还原视角并重新核对室内参照，不能朝着房内的箱子和窗户走。
+            if self.reverse and self.turns:
+                self.realign_until = now + 1.0
+                return 'realign'
             self.before = DoorEntry._sides(frame)
             self.walk_until = now + 1.25
-            return 'walk'
+            return 'reverse' if self.reverse else 'walk'
         if stable and prompt == 'push' and not self.pressed:
             self.pressed = True
             return 'open'
         if prompt is None and not self.pressed and now >= self.next_turn:
+            self.turns += 1
+            if self.turns > 2:
+                self.reverse = False
             self.next_turn = now + .48
             return 'turn'
         return 'wait'

@@ -110,6 +110,23 @@ class DoorEntryTests(unittest.TestCase):
                 with self.subTest(scale=scale, box=box):
                     self.assertEqual(door_candidate(*(v * scale for v in box), 1080 * scale), expected)
 
+    def test_raised_door_needs_steps_and_current_visual_evidence(self):
+        from core.ground import stair_center, DoorTrack
+        frame = np.full((1080, 1920, 3), 95, np.uint8)
+        door = dict(x=995, y=433, w=200, h=600)
+        cv2.rectangle(frame, (895, 133), (1095, 733), (45, 45, 45), -1)
+        self.assertIsNone(stair_center(frame, door))
+        for y in (745, 805, 865):
+            cv2.rectangle(frame, (828, y), (1160, y+16), (160, 160, 160), -1)
+        self.assertAlmostEqual(stair_center(frame, door), 994, delta=10)
+        track = DoorTrack()
+        track.update(frame, door, 0.)
+        shifted = np.roll(frame, -30, axis=1)
+        self.assertAlmostEqual(track.update(shifted, None, .1)['x'], 965, delta=6)
+        self.assertIsNone(track.update(frame, None, .55))
+        track.update(frame, door, 1.)
+        self.assertIsNone(track.update(np.zeros_like(frame), None, 1.1))
+
     def test_oblique_window_is_wider_and_higher_than_adjacent_door(self):
         from core.ground import ground_level_doors, marked_entrance
         window = dict(x=990, y=750, w=75, h=136)
@@ -166,6 +183,46 @@ class DoorEntryTests(unittest.TestCase):
 
 
 class ExitTests(unittest.TestCase):
+    def test_side_prompt_is_not_a_forward_exit(self):
+        from core.ground import ShelterExit, room_view
+        inside, window, outside = np.random.default_rng(12).integers(0, 255, (3, 135, 240, 3), dtype=np.uint8)
+        leaving = ShelterExit(0, room_view(inside))
+        self.assertEqual(leaving.update(None, 0, inside), 'turn')
+        self.assertEqual(leaving.update('close', .3, window), 'wait')
+        self.assertEqual(leaving.update('close', .4, window), 'realign')
+        self.assertEqual(leaving.update(None, .6, window), 'wait')
+        self.assertEqual(leaving.update(None, .8, inside), 'reverse')
+        self.assertEqual(leaving.update(None, 1, inside), 'reverse')
+        with patch('core.buildings.indoors', return_value=False):
+            self.assertEqual(leaving.update(None, 2.2, outside), 'outside')
+
+    def test_reverse_requires_verified_opening_and_restored_heading(self):
+        from core.ground import ShelterExit, room_view
+        inside, window = np.random.default_rng(7).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        leaving = ShelterExit(0, room_view(inside))
+        self.assertEqual(leaving.update(None, 0, inside), 'turn')
+        self.assertEqual(leaving.update('push', .3, window), 'wait')
+        self.assertEqual(leaving.update('push', .4, window), 'open')
+        self.assertEqual(leaving.update('close', .6, window), 'wait')
+        self.assertEqual(leaving.update('close', .7, window), 'realign')
+        self.assertEqual(leaving.update(None, 2, window), 'retry')
+
+    def test_room_probe_only_rechecks_after_moving_and_stops_on_return(self):
+        from core.ground import RoomProbe, room_view
+        original, moved = np.random.default_rng(99).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        with patch('core.buildings.indoors', return_value=True):
+            probe = RoomProbe(room_view(original))
+            self.assertEqual(probe.update(original, 0), 'w')
+            self.assertEqual(probe.update(original, 1), 'stop')
+            probe = RoomProbe(room_view(original))
+            self.assertEqual(probe.update(original, 0), 'w')
+            self.assertEqual(probe.update(moved, .4), 'w')
+            self.assertEqual(probe.update(moved, 1), 'loot')
+            self.assertEqual(probe.update(moved, 3), 's')
+            self.assertEqual(probe.update(original, 3.8), 'stop')
+        with patch('core.buildings.indoors', return_value=False):
+            self.assertEqual(RoomProbe(room_view(original)).update(original, 0), 'stop')
+
     def test_only_open_after_confirmation_then_cross(self):
         from core.ground import ShelterExit
         exit = ShelterExit(0)
@@ -184,6 +241,33 @@ class ExitTests(unittest.TestCase):
                 self.assertEqual(exit.update('close', 0, a), 'wait')
                 self.assertEqual(exit.update('close', .1, a), 'walk')
                 self.assertEqual(exit.update(None, 1.4, frame), expected)
+
+    def test_distant_exit_needs_stable_floor_opening_then_a_fresh_prompt(self):
+        from core.ground import ShelterExit, room_view
+        from core.buildings import exit_opening
+        reference = room_view(np.random.default_rng(9).integers(0, 255, (135, 240, 3), np.uint8))
+        frame = np.full((270, 480, 3), 55, np.uint8)
+        frame[149:181, 250:282] = 158  # 只到窗台，不是落地门洞。
+        self.assertIsNone(exit_opening(frame))
+        frame[181:222, 250:282] = 107
+        self.assertAlmostEqual(exit_opening(frame), 266, delta=2)
+        leaving = ShelterExit(0, reference)
+        self.assertEqual(leaving.update(None, 0, frame), 'wait')
+        self.assertEqual(leaving.update(None, .1, frame), 'aim')
+        self.assertGreater(leaving.aim_dx, 0)
+        centered = np.roll(frame, -26, axis=1)
+        self.assertEqual(leaving.update(None, .3, centered), 'wait')
+        self.assertEqual(leaving.update(None, .4, centered), 'approach')
+        self.assertEqual(leaving.update(None, .6, centered), 'approach')
+        self.assertEqual(leaving.update('close', .7, centered), 'wait')
+        self.assertEqual(leaving.update('close', .8, centered), 'walk')
+        leaving = ShelterExit(0, reference)
+        self.assertEqual(leaving.update(None, 0, centered), 'wait')
+        self.assertEqual(leaving.update(None, .1, centered), 'approach')
+        self.assertEqual(leaving.update(None, .9, centered), 'wait')
+        self.assertNotIn(leaving.update(None, 2, centered), ('approach', 'walk', 'outside'))
+        frame[149:222, 250:282] = 150  # 单色墙板缺少纵深。
+        self.assertIsNone(exit_opening(frame))
 
     def test_unconfirmed_door_never_walks(self):
         from core.ground import ShelterExit

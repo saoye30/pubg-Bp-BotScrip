@@ -65,6 +65,7 @@ def parse_inventory(zh, en):
     slots = {'1': set(), '2': set()}
     nearby = []
     for words in (zh, en):
+        typo_y = stock_y = None
         # 饮料罐会被读成高约 40px 的「1」。拼行前去掉图标列内的大框，
         # 保留原始文字框定位，不从物品名中猜删前缀数字。
         labels = ((t, x, y, w, h) for t, x, y, w, h in words
@@ -74,10 +75,14 @@ def parse_inventory(zh, en):
             text = re.sub(r'[\s\-‐–_]', '', text.upper()).replace(',', '.')
             if 50 <= x < 330 and 40 <= y < 100 and text in _NEARBY_HEADERS:
                 seen_nearby = True
+            elif text == '咐近' and 115 <= x <= 150 and 60 <= y <= 85:
+                typo_y = y
             elif 50 <= x < 330 and 90 <= y < 120 and text in ('地面', 'GROUND'):
                 seen_ground = True
             elif 365 <= x < 640 and 40 <= y < 100 and text in ('库存', '物品栏', 'INVENTORY'):
                 seen_inventory = True
+                if text == '库存' and 385 <= x <= 420:
+                    stock_y = y
             elif 40 <= x < 365 and 120 <= y < 980:
                 # 仅在附近弹药的完整口径匹配中容许「子」误读为「孑」。
                 name = text if text in CALIBER else _ammo(text.replace('孑弹', '子弹')) or _supply(text)
@@ -93,6 +98,9 @@ def parse_inventory(zh, en):
                     for name, caliber in CALIBER.items():
                         if gun.startswith(name) and _ammo(gun[len(name):]) == caliber:
                             slots[slot].add(name)
+        # 开包淡入时「附近」偶尔被读成「咐近」，仅同一引擎读到对齐的「库存」才采信。
+        if typo_y is not None and stock_y is not None and abs(typo_y - stock_y) <= 6:
+            seen_nearby = True
     if not (seen_nearby or (seen_ground and seen_inventory)):
         return None
     weapon = next(((key, next(iter(names))) for key, names in slots.items() if len(names) == 1), None)

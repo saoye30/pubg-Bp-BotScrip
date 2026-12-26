@@ -1,5 +1,6 @@
 """训练岛和正式地图共用的玩家图标识别。"""
 import cv2
+import numpy as np
 
 
 def _ring_and_disk(band, disk):
@@ -59,6 +60,50 @@ def _split_player(mask, x, y, w, h):
     return x + (w - 1) / 2, top + (w - 1) / 2
 
 
+def _side_split_player(mask, hsv, x, y, w, h):
+    """黄标下的圆盘被竖向暗线切断。只在主体一侧找窄弧，不闭合整图。"""
+    pad = h // 2
+    start = max(0, x - pad)
+    middle = mask[y+h//3:y+h-h//3, start:x+w+pad]
+    dx, _, d, _ = cv2.boundingRect(middle)
+    left = start + dx
+    top = y + h - d
+    if not .90 * h <= d <= 1.1 * h or top < round(.7 * d):
+        return None
+    if left == x:
+        step = -1
+    elif left + d == x + w:
+        step = 1
+    else:  # 两侧都有额外黄块，无法确定哪一块属于玩家。
+        return None
+
+    # 将窄弧统一放到左边。断口本身仍须是暗黄色，不能跨过地图底色拼接黄块。
+    side = middle[:, dx:dx+d][:, ::step][:, :d-w]
+    _, _, arc, _ = cv2.boundingRect(side)
+    if arc < 2 or not 1 <= d - w - arc <= 2 or (side[:, :arc] != 0).mean() < .65:
+        return None
+    disk = mask[top:y+h, left:left+d][:, ::step] != 0
+    seam = hsv[top:y+h, left:left+d][:, ::step][:, arc:d-w]
+    dark = cv2.inRange(seam, (21, 135, 85), (36, 255, 134)) != 0
+    if dark[d//3:d-d//3].mean() < .8:
+        return None
+    disk[:, arc:d-w] |= dark
+
+    # 必须同时有上方空心环和下方完整圆形；位置只取圆盘中心。
+    cap = mask[top-round(.7*d):top-round(.4*d), left+d//3:left+d-d//3]
+    if cv2.countNonZero(cap) < .25 * d:
+        return None
+    band = mask[top-round(.4*d):top-round(.1*d), left:left+d]
+    rx, _, rw, _ = cv2.boundingRect(band)
+    if rw < .65 * d or not _ring_and_disk(band[:, rx:rx+rw] != 0, disk):
+        return None
+    offset = (d - 1) / 2
+    yy, xx = np.ogrid[:d, :d]
+    circle = (xx - offset)**2 + (yy - offset)**2 <= (d / 2)**2
+    if (circle == disk).mean() >= .90:
+        return left + offset, top + offset
+
+
 def player_candidates(image):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (21, 135, 135), (36, 255, 255))
@@ -76,6 +121,8 @@ def player_candidates(image):
                 players.append(point)
         elif 12 <= w <= 32 and h > w:
             point = _numbered_player(mask, int(x), int(y), int(w), int(h))
+            if point is None and h <= 32 and .60 <= w / h < .78 and area >= .68 * w * h:
+                point = _side_split_player(mask, hsv, int(x), int(y), int(w), int(h))
             if point is not None:
                 players.append(point)
     return players

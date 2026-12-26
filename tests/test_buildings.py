@@ -1,4 +1,5 @@
 """只用合成场景和仓库外墙参考图，不读取玩家录像或游戏窗口。"""
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -91,3 +92,48 @@ class FacadeTests(unittest.TestCase):
     def test_no_facade_in_flat_or_interior_scene(self):
         self.assertIsNone(buildings.facade(np.zeros_like(self.frame)))
         self.assertIsNone(buildings.facade(room()))
+
+
+class FacadeWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.frame = room()
+        self.result = (dict(x=160, y=130, h=140, w=240), None)
+
+    def test_one_snapshot_no_queue_or_duplicate_and_no_wait(self):
+        gate = threading.Event()
+        calls = []
+        def detect(frame):
+            gate.wait(2)
+            calls.append(frame.copy())
+            return self.result
+        worker = buildings.FacadeWorker(detect)
+        self.addCleanup(worker.close)
+        self.addCleanup(gate.set)
+        first = self.frame.copy()
+        self.assertIsNone(worker.update(first, 0., 0., 'a'))
+        first[:] = 0
+        task = worker.pending
+        self.assertIsNone(worker.update(self.frame, .32, .32, 'a'))
+        self.assertIs(worker.pending, task)
+        self.assertFalse(task.done())
+        gate.set()
+        task.result(timeout=2)
+        self.assertTrue(np.array_equal(calls[0], self.frame))
+        self.assertIs(worker.update(self.frame, .33, .33, 'a'), self.result)
+        worker.pending.result(timeout=2)
+        self.assertIs(worker.update(self.frame, .38, .38, 'a'), self.result)
+        self.assertIsNone(worker.update(self.frame, .40, .40, 'a'))
+        self.assertEqual(len(calls), 2)
+
+    def test_stale_changed_invalidated_or_other_house_cannot_steer(self):
+        for reason in ('old', 'scene', 'pause', 'house'):
+            with self.subTest(reason=reason):
+                worker = buildings.FacadeWorker(lambda frame: self.result)
+                self.addCleanup(worker.close)
+                worker.update(self.frame, 0., 0., 'a')
+                if reason == 'pause':
+                    worker.invalidate()
+                worker.pending.result(timeout=2)
+                frame = np.zeros_like(self.frame) if reason == 'scene' else self.frame
+                now = .8 if reason == 'old' else .25
+                self.assertIsNone(worker.update(frame, .2, now, 'b' if reason == 'house' else 'a'))

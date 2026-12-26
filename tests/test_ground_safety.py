@@ -193,7 +193,7 @@ class GroundSafetyTests(unittest.TestCase):
         self.down.assert_called_once_with('f', _pause=False)
         self.up.assert_called_once_with('f', _pause=False)
 
-    def run_frames(self, times, *, training=True, boxes=(), compass=None, cursor=False, distances=None):
+    def run_frames(self, times, *, training=True, boxes=(), compass=None, cursor=False, distances=None, images=None):
         bot = self.bot
         bot.yolo_model = Mock()
         bot.radar_templates = []
@@ -216,7 +216,7 @@ class GroundSafetyTests(unittest.TestCase):
                 bot.request_stop()
                 return None, None
             clock.return_value = 10. + at
-            return frame, {}
+            return (next(images) if images is not None else frame), {}
         bot.capture_game_screen = capture
         with patch('logic.bot.cursor_visible', return_value=cursor), patch('logic.bot.time.sleep'):
             bot.start_auto_run(training=training)
@@ -571,6 +571,63 @@ class GroundSafetyTests(unittest.TestCase):
         self.down.assert_any_call('d')
         self.assertNotIn(call('f', _pause=False), self.down.call_args_list)
 
+    def test_formal_dim_compass_needs_live_radar_and_unique_tip(self):
+        from core.landing_map import House
+        self.bot.initial_target_coords = (440, 510)
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[32:36, 954:964] = (90, 180, 190)
+        frame[36:38, 957:961] = (90, 180, 190)
+        duplicate = frame.copy()
+        duplicate[:, 1050:1070] = frame[:, 950:970]
+        def times():
+            yield from range(5)
+            self.assertTrue(self.bot._ground_keys['shift'])
+            yield 5
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.assertTrue(self.bot._ground_keys['shift'])
+            yield 6
+            self.assertFalse(self.bot._ground_keys['w'])
+            yield 7
+            self.assertFalse(self.bot._ground_keys['w'])
+        with patch('logic.bot.LandingMap.remark', return_value=House((580, 621), (470, 530))):
+            self.run_frames(times(), training=False, compass=[960]*4+[None]*3,
+                            distances=[150, 50, 45, 80, 39, 38, None], images=iter([frame]*6+[duplicate, frame]))
+
+    def test_formal_ctrl_only_for_doors_not_travel_between_houses(self):
+        from core.landing_map import House
+        self.bot.initial_target_coords = (440, 510)
+        self.bot._radar_offset = Mock(return_value=(-12, 0))
+        def times():
+            yield from range(8)
+            self.assertTrue(self.bot._ground_keys['d'])
+            self.bot._detections.return_value = [(895, 133, 1095, 733, .81, 1)]
+            yield 8
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.assertFalse(self.bot._ground_keys['d'])
+            self.assertTrue(self.bot._ground_keys['ctrl'])
+            yield from (50, 50.1)  # 第一栋找门超时，重标第二栋前必须松键。
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            self.up.assert_any_call('ctrl', _pause=False)
+            for t in (51, 52, 53):
+                yield t
+                self.assertTrue(self.bot._ground_keys['w'])
+                self.assertFalse(self.bot._ground_keys['ctrl'])
+                self.assertEqual(self.bot._ground_keys['shift'], t < 53)
+            yield from (54, 55, 56)
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.assertTrue(self.bot._ground_keys['ctrl'])
+            self.assertFalse(self.bot._ground_keys['shift'])
+        targets = [House((580, 621), (470, 530)), House((612, 480), (510, 472))]
+        with patch('logic.bot.LandingMap.remark', side_effect=targets) as mark, \
+                patch('logic.bot.facade', return_value=None):
+            frame = np.full((1080, 1920, 3), 95, np.uint8)
+            for y in (745, 805, 865):
+                cv2.rectangle(frame, (828, y), (1160, y+16), (160, 160, 160), -1)
+            self.run_frames(times(), training=False, compass=[960]*17, images=iter([frame]*17),
+                            distances=[150, 50, 45, 80, 12, 12, 90, 39, 28, 16, 15])
+        self.assertEqual(mark.call_count, 2)
+        self.assertEqual(self.down.call_args_list.count(call('ctrl')), 2)
+
     def test_fine_pin_measures_from_player_then_searches_even_without_a_wall_box(self):
         from core.landing_map import House
         self.bot.initial_target_coords = (440, 510)
@@ -712,6 +769,48 @@ class GroundSafetyTests(unittest.TestCase):
         self.up.assert_any_call('w', _pause=False)
         loot.assert_called_once_with(room_search=True)
         self.bot.find_target_on_compass.assert_not_called()
+
+    def test_empty_entry_rechecks_after_moving_then_retraces_verified_open_door(self):
+        from core.inventory import Inventory
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        outside, entry, boxes, side = np.random.default_rng(27).integers(0, 255, (4, 135, 240, 3), np.uint8)
+        walker = bot._resource_walker = Mock(screen_changed=False)
+        walker.tick.return_value = False
+        armed = Inventory(('1', 'M416'), ())
+        def search(**kwargs):
+            self.assertFalse(any(bot._ground_keys.values()))
+            return armed if kwargs.get('keep_hands') else Inventory(None, ())
+        # 进入、门口搜包、向前换位、复搜、退回；到期后侧看见门提示，再对准入室视角。
+        times = [0, .1, .55, 1.5, 1.6, 1.9, 2, 2.4, 3, 3.1, 4, 5, 48, 49, 49.1, 49.3, 49.4, 49.7, 51, 51.2]
+        frames = [outside]*3 + [entry]*4 + [boxes]*4 + [entry]*4 + [side]*2 + [entry]*2 + [outside]
+        prompts = ['push', 'push', 'close', 'close', None, None, 'close', 'close', None, None, None]
+        with patch('core.buildings.indoors', side_effect=lambda frame: frame is not outside), \
+                patch('logic.bot.DoorPrompt.read', side_effect=prompts), \
+                patch('logic.bot.SoloPlay.loot', side_effect=search) as loot:
+            self.run_frames(times, training=False, images=iter(frames))
+        self.assertEqual(loot.call_args_list, [call(room_search=True), call(room_search=True, keep_hands=True)])
+        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w'), call('w'), call('s'), call('s')])
+        self.assertEqual([c.args[0] for c in bot.rotate_mouse_raw.call_args_list], [650, -650])
+        walker.record_inventory.assert_called_once_with(armed)
+
+    def test_lost_frame_during_room_probe_releases_keys_and_does_not_reopen(self):
+        from core.inventory import Inventory
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        outside, entry = np.random.default_rng(17).integers(0, 255, (2, 135, 240, 3), np.uint8)
+        frames = [outside]*3 + [entry]*4 + [None, entry, entry]
+        with patch('core.buildings.indoors', return_value=True), \
+                patch('logic.bot.DoorPrompt.read', side_effect=['push', 'push', 'close', 'close', None]), \
+                patch('logic.bot.SoloPlay.loot', return_value=Inventory(None, ())) as loot:
+            self.run_frames([0, .1, .55, 1.5, 1.6, 1.9, 2, 2.4, 3, 5], training=False, images=iter(frames))
+        loot.assert_called_once_with(room_search=True)
+        self.assertEqual(self.down.call_args_list.count(call('w')), 2)
+        self.assertEqual(self.up.call_args_list.count(call('w', _pause=False)), 2)
 
     def test_stop_then_close_once_before_room_search(self):
         sides = np.eye(50, dtype=np.uint8)*255

@@ -1,4 +1,5 @@
 """本地外墙参考图补充两类检测器；以几何一致的特征定位，不能据此发送交互键。"""
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -44,6 +45,32 @@ def indoors(frame):
     if sloped.sum() < 4 or lower.sum() < 2 or np.ptp((x[lower]+r[lower]) / 2) < 55:
         return False
     return bool(lower.sum() >= 5 or np.any(lower & (dy > .11*dx)))
+
+
+def exit_opening(frame):
+    """暗室内的明亮落地门洞。只供寻门时短距离靠近，不能作为开门或出屋证据。"""
+    small = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small[77:239, 90:345], cv2.COLOR_BGR2GRAY)
+    mask = (gray >= max(90, np.median(gray) + 21)).astype(np.uint8)
+    # 去掉细字和水平窗棂，只弥合门内树叶等造成的小断口。
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 2), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 5), np.uint8))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    candidates = []
+    for x, y, w, h, area in stats[1:]:
+        bottom = y+h
+        if not (6 <= x and x+w+6 <= gray.shape[1] and y > 0 and 125 <= bottom < len(gray)
+                and 46 <= h <= 125 and .32 <= w/h <= .60 and area >= .54*w*h):
+            continue
+        inner = gray[y:bottom, x+w//4:x+3*w//4]
+        floor = inner[-(h//4):-3]
+        threshold = gray[bottom:bottom+6, x+w//4:x+3*w//4]
+        sides = [gray[y:bottom, i:i+6] for i in (x-6, x+w)]
+        if (inner.std() > 18 and np.median(floor) > np.median(threshold) + 22
+                and np.median(floor) > max(np.median(side) for side in sides) + 15
+                and (floor >= 85).mean() > .70):
+            candidates.append(x + w/2 + 90)
+    return candidates[0] * frame.shape[1]/480 if len(candidates) == 1 else None
 
 
 # 只有确实看见底层入口的参考面才标注门，坐标相对于外墙裁剪框。
@@ -173,3 +200,56 @@ def facade(frame):
                 return dict(x=(2*x+pw)/factor, y=(2*y+ph)/factor, w=2*pw/factor,
                             h=2*ph/factor, facade=name), None
     return None
+
+
+class FacadeWorker:
+    """每段导航仅允许一个外墙任务。后台只读截图，结果只由导航线程消费一次。"""
+    def __init__(self, detector):
+        self.detector = detector
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='facade')
+        self.pending = self.snapshot = None
+        self.next_check = 0.
+
+    def invalidate(self):
+        # 不丢掉在途任务的句柄，避免中断后积压新任务。
+        self.snapshot = None
+
+    def close(self):
+        self.invalidate()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _unchanged(self, frame, box):
+        x, y = box['x'], box['y']
+        dx, dy = box['w']*.45, box['h']*.45
+        roi = np.s_[max(0, round(y-dy)):max(0, round(y+dy)), max(0, round(x-dx)):max(0, round(x+dx))]
+        if min(frame[roi].shape[:2]) < 12:
+            return False
+        a, b = [cv2.resize(img[roi], (64, 64), interpolation=cv2.INTER_AREA)
+                for img in (self.snapshot, frame)]
+        return (cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).std() >= 6
+                and cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0] >= .80)
+
+    def update(self, frame, captured, now, context):
+        result = None
+        if self.pending is not None:
+            if context != self.context or now-self.captured > .55:
+                self.invalidate()
+            if not self.pending.done():
+                return None
+            task, self.pending = self.pending, None
+            try:
+                found = task.result()
+            except (cv2.error, OSError) as exc:
+                print(f'导航：外墙辅助识别失败，暂用当前画面检测：{exc}')
+                self.next_check = now + 3
+                found = None
+            if (found and self.snapshot is not None and frame.shape == self.snapshot.shape
+                    and self._unchanged(frame, found[1] or found[0])):
+                result = found
+            self.invalidate()
+        if captured >= self.next_check and 0 <= now-captured <= .25:
+            self.snapshot = frame.copy()
+            self.context, self.captured = context, captured
+            self.pending = self.pool.submit(self.detector, self.snapshot)
+            self.next_check = captured + .30
+        return result

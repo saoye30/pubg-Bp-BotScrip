@@ -13,6 +13,16 @@ from logic.solo import SoloPlay
 
 
 class InventoryTests(unittest.TestCase):
+    def test_fading_nearby_typo_requires_matching_inventory_heading(self):
+        left = [('咐', 107, 60, 24, 25), ('近', 134, 60, 25, 24)]
+        right = [('库存', 376, 60, 54, 24)]
+        self.assertEqual(parse_inventory(left + right, []), Inventory(None, ()))
+        self.assertIsNone(parse_inventory(left, right))
+        for headers in (left, left + [('库存', 376, 35, 54, 24)],
+                        [('咐近', 250, 60, 52, 25)] + right, [('附近的', 107, 60, 75, 25)] + right):
+            with self.subTest(headers=headers):
+                self.assertIsNone(parse_inventory(headers + [('AKM', 169, 140, 32, 13)], []))
+
     def test_drink_icon_is_not_part_of_the_label_or_click_position(self):
         rows = [('附近', 106, 60, 56, 24), ('库存', 376, 60, 52, 24),
                 ('1', 120, 124, 23, 40), ('能', 169, 140, 12, 12), ('量', 184, 140, 12, 12),
@@ -269,10 +279,29 @@ class SoloTests(unittest.TestCase):
     def test_formal_empty_room_closes_bag_before_switching_to_hands(self):
         self.setup_inventory()
         inv = Inventory(None, ())
-        with patch('logic.solo.read_inventory', return_value=inv):
+        with patch('logic.solo.read_inventory', return_value=inv), patch('builtins.print') as log:
             self.assertEqual(self.play.loot(room_search=True), inv)
+        log.assert_any_call('背包：附近栏未识别到支持的物品。')
+        self.bot.human_move_cursor.assert_not_called()
+        self.mouse.assert_not_called()
         self.assertIsNone(self.play.weapon)
         self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('x')])
+
+    def test_empty_second_spot_does_not_toggle_hands_again(self):
+        self.setup_inventory()
+        inv = Inventory(None, ())
+        with patch('logic.solo.read_inventory', return_value=inv):
+            self.assertEqual(self.play.loot(room_search=True, keep_hands=True), inv)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_unmatched_ammo_is_not_reported_as_empty_or_clicked(self):
+        self.setup_inventory()
+        inv = Inventory(None, (Item('7.62', 190, 146),))
+        with patch('logic.solo.read_inventory', return_value=inv), patch('builtins.print') as log:
+            self.assertEqual(self.play.loot(room_search=True), inv)
+        log.assert_any_call('背包：附近栏已识别 1 行物品，均不符合拾取条件。')
+        self.bot.human_move_cursor.assert_not_called()
+        self.mouse.assert_not_called()
 
     def test_formal_unknown_inventory_does_not_switch_to_hands(self):
         self.setup_inventory()

@@ -384,6 +384,53 @@ class LandingMap:
             self._restore(center, zoomed)
 
 
+def dim_compass_pin(frame):
+    """归一化 HUD 中偏暗的罗盘图钉。只复核准星附近、下端收窄的唯一黄色尖角。"""
+    h, w = frame.shape[:2]
+    if (w, h) != (1920, 1080):
+        return None
+    roi = frame[31:41, 740:1180]
+    mask = cv2.inRange(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), (18, 75, 125), (40, 255, 255))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    found = None
+    for x, y, bw, bh, area in stats[1:]:
+        if not (7 <= bw <= 15 and 5 <= bh <= 9 and 6 <= y+bh <= 9 and 22 <= area <= 72):
+            continue
+        tip = mask[y:y+bh, x:x+bw] != 0
+        if (tip.sum(axis=1).max() < 7 or tip[-2:].mean() > .67
+                or tip[-2:, bw//3:bw-bw//3].mean() < .6):
+            continue
+        if found is not None:
+            return None
+        found = int(740+x+bw//2)
+    return found
+
+
+def near_roof_pin(frame, compass_x):
+    """只在已到楼前时用近处空心场景标佐证罗盘方向，不据此推算距离或绕楼角度。"""
+    h, w = frame.shape[:2]
+    if compass_x is None or abs(compass_x - w/2) > .18*w:
+        return False
+    # 靠近屋顶时图钉会落到视野下部，比远处的图钉更大。排除右下小地图。
+    roi = frame[h//2:5*h//6, w//10:3*w//4]
+    mask = cv2.inRange(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), (21, 95, 140), (36, 255, 255))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    matches = 0
+    for x, y, bw, bh, area in stats[1:]:
+        if not (14 <= bw <= 21 and 18 <= bh <= 26 and .60 <= bw/bh <= .92 and .20 < area/(bw*bh) < .72):
+            continue
+        dx = x + bw/2 + w//10 - w/2
+        if dx * (compass_x-w/2) < 0 and abs(dx) > .06*w:
+            continue
+        pin = mask[y:y+bh, x:x+bw]
+        ring = pin[bh//4:bh//2]
+        third = bw//3
+        if (ring[:, :third].any() and ring[:, -third:].any() and not ring[:, third:-third].any()
+                and pin[-2:, third:-third].any() and not pin[-2:, :third].any() and not pin[-2:, -third:].any()):
+            matches += 1
+    return matches == 1
+
+
 class EntranceSearch:
     """先在能看清立面的距离绕楼；只有一层门候选才允许离开观察圈直走。"""
     def __init__(self, now):
@@ -392,7 +439,9 @@ class EntranceSearch:
         self.circling = False
         self.back_since = None
         self.bearing = None
-        self.turn = 0.
+        self.turn = self.best_turn = 0.
+        self.limit = now + 96
+        self.last_step = now
         self.approaching = self.rejected = False
         self.door_seen = self.door_progress = now
         self.door_height = 0.
@@ -413,13 +462,19 @@ class EntranceSearch:
         self.bearing = angle
         return self.turn >= math.radians(340)
 
-    def step(self, now, width, height, pin, wall, door, offset):
+    def step(self, now, width, height, pin, wall, door, offset, *, near_pin=False, strafing=False):
         """返回水平偏差、纵向按键和是否向右绕行。F 提示在调用前独立核验。"""
+        # 只在连续画面中补回没有横移的时间，不能让暂停或失焦形成无限续期。
+        elapsed, self.last_step = now - self.last_step, now
         center = width / 2
         distance = math.hypot(*offset) if offset is not None else math.inf
         if offset is not None:
             self.last_near = now if distance <= 24 else -math.inf
-        near = now - self.last_near <= 3.5
+        near = now - self.last_near <= 3.5 or (offset is None and near_pin)
+
+        if (self.circling and not strafing and 0 < elapsed <= .5
+                and (door or wall or (pin is not None and near))):
+            self.deadline = min(self.limit, self.deadline + elapsed)
 
         # 不以 F 作为靠近的前提。门框持续变大说明还在接近，不能按固定秒数打断。
         if door is not None:
@@ -433,9 +488,13 @@ class EntranceSearch:
                 error = door['x'] - center
                 if not self.approaching or door['h'] > self.door_height * 1.08:
                     self.door_height, self.door_progress = door['h'], now
-                    self.deadline = max(self.deadline, now + 4)
+                    self.deadline = min(self.limit, max(self.deadline, now + 4))
                 self.approaching = True
                 if now - self.door_progress < 2.5:
+                    if 'stairs' in door:
+                        # 先走到踏步正面；靠近门槛后只以门心为准。
+                        weight = max(0., min(.65, 1.4 - 2*door['h']/height))
+                        error += weight * (door['stairs'] - door['x'])
                     aligned = abs(error) <= max(35, min(90, door['w'] * .4))
                     return error, 'w' if aligned else None, False
                 self.approaching, self.rejected = False, True
@@ -456,12 +515,16 @@ class EntranceSearch:
             return None, None, False
         if not self.circling:
             self.circling = True
-            self.deadline = now + 32
+            self.deadline = min(self.limit, now + 32)
             print('导航：与房屋保持观察距离，绕楼寻找一层入口。')
         if self.lap_complete(offset):
             self.deadline = now
             print('导航：已绕本栋约一圈，仍未确认入口。')
             return None, None, False
+        # 只有净绕行进度创出新高才续期；同一面墙前反复摆动不计。
+        if self.turn >= self.best_turn + math.radians(20):
+            self.best_turn = self.turn
+            self.deadline = min(self.limit, max(self.deadline, now + 32))
         if abs(error) > .18 * width:
             return error, None, False
         backing = self.back_since is not None
@@ -504,6 +567,8 @@ class HouseRoute:
         self.waypoint = jump
         self.coarse_mark = None  # 选中的候选屋顶不一定已成功打过初标。
         self.recovery_delays = iter(recovery_delays)
+        self.map_misses = 0
+        self.has_detail = False
 
     @classmethod
     def from_jump(cls, jump, now):
@@ -581,10 +646,20 @@ class HouseRoute:
         print(f'导航：暂未恢复跟标，停步等待 {delay} 秒后复核原屋顶 {self.waypoint}。')
         return True
 
-    def marked(self, target, now):
-        self.remaining -= 1
+    def marked(self, target, now, *, map_retry=False):
         self.active = False
         self.retry_at = now + 3
+        # 正式局换楼时，地图复核失败不等同于走访了一栋楼。首标和训练岛另有复核策略。
+        if map_retry and target is None and not self.coarse and self.has_detail:
+            self.map_misses += 1
+            if self.map_misses < 3:
+                print(f'导航：换楼标点未确认（{self.map_misses}/3），停步 3 秒后重新核对地图。')
+                return
+            self.remaining = 0
+            print('导航：换楼连续 3 次未确认新标，停步，不追旧标。')
+            return
+        self.map_misses = 0
+        self.remaining -= 1
         if target is not None:
             self.overview_failed = False
             self.waypoint = target.world
@@ -592,6 +667,7 @@ class HouseRoute:
             if not self.coarse:
                 self.retry_jump = False
                 self.detail_steps = 6
+                self.has_detail = True
                 self.excluded.append(target.world)
             self._start(now)
         elif not self.remaining and not self._schedule_recheck(now):
@@ -606,6 +682,7 @@ class HouseRoute:
             self.near_since = None
         elif self.at_house:
             self.search.deadline += elapsed
+            self.search.limit += elapsed
             self.search.door_progress += elapsed
             self.search.last_near = -math.inf
 
@@ -621,7 +698,11 @@ class HouseRoute:
             # 近处落地也要先有接近进展；已在 30 像素内时不为凑距离越过图钉。
             self.coarse_radius = min(65, max(30, distance - 6))
             print(f'导航：落地初标距离 {distance:.1f} 像素，接近到 {self.coarse_radius:.1f} 像素后复核。')
-        if distance is not None and distance < self.closest - 4:
+        # 临时丢标、无法测距或转向时没有连续前进证据，不能因此后退。
+        if distance is None or not aligned:
+            self.progress = now
+            self.advanced = False
+        if distance is not None and distance < self.closest - 1.5:
             self.advanced = self.closest < math.inf
             self.closest = distance
             self.progress = now

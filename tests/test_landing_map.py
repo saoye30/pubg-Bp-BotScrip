@@ -491,6 +491,72 @@ class MapReplayTests(unittest.TestCase):
 
 
 class HouseRouteTests(unittest.TestCase):
+    def test_half_lap_earns_time_but_jitter_does_not(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        for t, angle in enumerate(range(0, 181, 6)):
+            a = math.radians(angle)
+            search.step(t, 1920, 1080, 960, None, None, (12*math.cos(a), -12*math.sin(a)))
+        deadline = search.deadline
+        self.assertGreater(deadline, 45)
+        for t in range(31, 45):
+            search.step(t, 1920, 1080, 960, None, None, (-12, t % 2))
+        self.assertEqual(search.deadline, deadline)
+
+    def test_turn_and_backoff_preserve_orbit_budget_but_not_indefinitely(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        for i in range(80):
+            search.step(i/4, 1920, 1080, 500, None, None, (-12, 0))
+        self.assertGreater(search.deadline, 50)
+        deadline = search.deadline
+        for i in range(80, 100):
+            search.step(i/4, 1920, 1080, None, None, None, None)
+        self.assertEqual(search.deadline, deadline)
+        for i in range(100, 380):
+            search.step(i/4, 1920, 1080, 500, None, None, (-12, 0))
+        self.assertEqual(search.deadline, 96.)
+
+    def test_recovered_map_follows_only_new_verified_house(self):
+        route = HouseRoute()
+        for i in range(2):
+            route.marked(House((500, 500), (300+i*30, 500)), i)
+            route.follow(i, 15, True)
+            route.follow(i+.7, 15, True)
+            route.finish_house(i+.8)
+        route.marked(None, 4, map_retry=True)
+        self.assertFalse(route.follow(5, 12, True))
+        route.marked(House((450, 450), (380, 500)), 7, map_retry=True)
+        self.assertTrue(route.follow(8, 72, True))
+        self.assertEqual(route.waypoint, (380, 500))
+        self.assertEqual(route.remaining, 0)
+
+    def test_failed_map_read_after_second_house_does_not_spend_last_roof(self):
+        route = HouseRoute()
+        for i in range(2):
+            route.marked(House((500, 500), (300+i*30, 500)), i)
+            route.follow(i, 15, True)
+            route.follow(i+.7, 15, True)
+            route.finish_house(i+.8)
+        for now in (3, 6):
+            route.marked(None, now, map_retry=True)
+            self.assertFalse(route.active)
+            self.assertEqual(route.remaining, 1)
+            self.assertFalse(route.due(now+2))
+            self.assertTrue(route.due(now+3))
+        route.marked(None, 9, map_retry=True)
+        self.assertFalse(route.due(100))
+        self.assertEqual(len(route.excluded), 2)
+
+    def test_slow_approach_and_brief_loss_do_not_trigger_backtracking(self):
+        route = HouseRoute()
+        route.marked(House((500, 500), (500, 500)), 0.)
+        for t, distance in enumerate((45, 45, 44, 44, 43, 43, 42, 42, 41, None, 41)):
+            route.follow(t, distance, distance is not None)
+            self.assertFalse(route.stalled)
+        route.follow(17, 41, True)
+        self.assertTrue(route.stalled)
+
     def test_visible_coarse_and_fine_pins_have_no_follow_deadline(self):
         for coarse in (True, False):
             route = HouseRoute(coarse=coarse)
@@ -504,6 +570,21 @@ class HouseRouteTests(unittest.TestCase):
             self.assertFalse(route.follow(302, 17, True))
             self.assertEqual(route.at_house, not coarse)
             self.assertEqual(route.due(302), coarse)
+
+    def test_overlapping_minimap_pin_can_be_confirmed_by_near_scene_marker(self):
+        from core.landing_map import EntranceSearch, near_roof_pin
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        yellow = (50, 205, 210)
+        cv2.circle(frame, (733, 759), 7, yellow, 2)
+        cv2.fillConvexPoly(frame, np.array([(727, 764), (739, 764), (733, 772)]), yellow)
+        self.assertTrue(near_roof_pin(frame, 918))
+        self.assertFalse(near_roof_pin(frame, 1100))
+        search = EntranceSearch(0.)
+        self.assertEqual(search.step(6, 1920, 1080, 918, None, None, None), (None, None, False))
+        self.assertEqual(search.step(7, 1920, 1080, 918, None, None, None, near_pin=True), (-42, None, True))
+        self.assertEqual(search.turn, 0.)
+        cv2.circle(frame, (733, 759), 7, yellow, -1)
+        self.assertFalse(near_roof_pin(frame, 918))
 
     def test_corner_without_visual_or_pin_stops_then_resumes_same_side(self):
         from core.landing_map import EntranceSearch

@@ -85,6 +85,11 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False, check_only=Fals
         item = (replace(inv, nearby=remaining).next_item() if solo else
                 min(remaining, key=lambda row: row.y, default=None))
         if not item:
+            if hover and step == 0:
+                if inv.nearby:
+                    print(f'背包：附近栏已识别 {len(inv.nearby)} 行物品，均不符合拾取条件。')
+                else:
+                    print('背包：附近栏未识别到支持的物品。')
             return inv
         point = bot.virtual_to_real_screen(item.x, item.y, info)
         if None in point:
@@ -202,7 +207,7 @@ class SoloPlay:
         return pickup_nearby(self.bot, self.active, self._wait, solo=True, check_only=check_only,
                              hover=hover, menu_status=menu_status)
 
-    def loot(self, *, check_only=False, room_search=False):
+    def loot(self, *, check_only=False, room_search=False, keep_hands=False):
         """F10 只在确认进屋后传入 room_search；F8 不自动切空手。"""
         generation = getattr(self.bot, '_pause_generation', 0)
         self.previous = self.weapon = None
@@ -232,6 +237,8 @@ class SoloPlay:
         if not self._wait(.4) or cursor_visible():
             return
         if not equipped:
+            if keep_hands:  # 门口已经切过空手，换位后不要重复切换。
+                return inventory
             if self._tap('x', generation=generation):
                 print('全自动：进屋搜索后没有主武器，已按 X 切换为空手。')
                 return inventory

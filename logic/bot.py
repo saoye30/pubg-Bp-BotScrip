@@ -2242,8 +2242,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         else:
                             set_key('ctrl', False)
                             set_key('w', True)
-                            # 接近精标房屋时步行，避免疾跑越过门口。
-                            is_sprinting = not (houses is not None and not houses.coarse
+                            # 近处落地和接近精标房屋时步行，避免疾跑越过标点。
+                            is_sprinting = not (houses is not None and (not training or not houses.coarse)
                                                 and dist is not None and dist <= 45)
                             set_key('shift', is_sprinting)
 

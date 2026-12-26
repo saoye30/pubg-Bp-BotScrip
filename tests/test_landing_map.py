@@ -32,6 +32,45 @@ class VisionTests(unittest.TestCase):
                 self.assertGreaterEqual(math.dist(target.world, origin), 8)
                 self.assertGreaterEqual(math.dist(target.pixel, current), 32)
 
+    def _zoom_pair_with_pin(self, ratio, *, unrelated=False):
+        image = cv2.imread(str(Path(__file__).resolve().parents[1] / 'image' / 'map.png'))
+        base = cv2.resize(image, (1080, 1080))
+        player, current = (302, 627), (512, 490)
+        anchor = (710, 460) if unrelated else player
+        matrix = cv2.getRotationMatrix2D(anchor, 0, ratio)
+        matrix[:, 2] += np.subtract(current, anchor)
+        zoomed = cv2.warpAffine(base, matrix, (1080, 1080))
+        # 图标大小不变，原标点相对玩家的位移随地形放大。
+        for frame, center, scale in ((base, player, 1), (zoomed, current, ratio)):
+            x, y = center
+            pin = (x + round(22 * scale), y - round(12 * scale))
+            cv2.circle(frame, center, 10, (0, 230, 255), -1)
+            cv2.circle(frame, pin, 6, (0, 230, 255), 3)
+        return base, player, zoomed, current
+
+    def test_high_zoom_ratio_with_displaced_pin(self):
+        for ratio in (12.5, 16):
+            with self.subTest(ratio=ratio):
+                base, player, zoomed, current = self._zoom_pair_with_pin(ratio)
+                actual = zoom_ratio(base, player, zoomed, current)
+                self.assertIsNotNone(actual)
+                self.assertAlmostEqual(actual, ratio, delta=ratio * .05)
+
+    def test_zoom_ratio_rejects_unrelated_terrain_and_pan_with_pin(self):
+        for ratio, unrelated in ((16, True), (1, False)):
+            with self.subTest(ratio=ratio, unrelated=unrelated):
+                frames = self._zoom_pair_with_pin(ratio, unrelated=unrelated)
+                self.assertIsNone(zoom_ratio(*frames))
+
+    def test_high_zoom_accepts_warehouse_roofs_not_nearer_specks(self):
+        detail = np.zeros((1080, 1080, 3), np.uint8)
+        for x, y, w, h in [(640, 536, 7, 8), (652, 536, 6, 7),
+                           (458, 664, 74, 46), (550, 666, 80, 44)]:
+            detail[y:y+h, x:x+w] = (110, 191, 210)
+        house = choose_house(detail, (500, 540), (620, 638), 16, [], [(629, 636)])
+        self.assertIsNotNone(house)
+        self.assertIn(house.pixel, [(494, 686), (590, 688)])
+
     def test_unchanged_textured_map_is_not_a_zoom(self):
         image = np.zeros((400, 400, 3), np.uint8)
         cv2.rectangle(image, (110, 90), (290, 310), (110, 191, 210), -1)
@@ -245,6 +284,48 @@ class MapReplayTests(unittest.TestCase):
         self.flow.remark(route)
         self.assertEqual(self.wheel.call_args_list[1], call(self.info, (554, 531), 6))
 
+    def test_failed_detail_zooms_back_off_then_recheck_jump_once(self):
+        route = HouseRoute.from_jump((554, 531), 0)
+        self.assertTrue(route.follow(0, 26, True))
+        self.assertFalse(route.follow(.7, 26, True))
+        self.bot.capture_game_screen.return_value = (self.base, self.info)
+        with patch('core.landing_map.zoom_ratio', return_value=None):
+            for now in (1, 4, 7):
+                self.assertTrue(route.due(now))
+                self.assertIsNone(self.flow.remark(route))
+                route.marked(None, now)
+            self.assertFalse(route.due(10))
+            self.assertTrue(route.due(22))
+            self.assertTrue(route.coarse)
+            for now in (22, 25, 28):
+                self.assertTrue(route.due(now))
+                self.assertIsNone(self.flow.remark(route))
+                route.marked(None, now)
+        self.assertFalse(route.due(1000))
+        self.assertFalse(route.active)
+        self.bot._click_verified_action.assert_not_called()
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list if c.args[2] > 0],
+                         [6, 4, 3, 5, 4, 3])
+
+    def test_smaller_zoom_must_confirm_new_pin_before_following(self):
+        route = HouseRoute.from_jump((554, 531), 0)
+        self.assertTrue(route.follow(0, 26, True))
+        self.assertFalse(route.follow(.7, 26, True))
+        self.bot.capture_game_screen.return_value = (self.base, self.info)
+        self.assertIsNone(self.flow.remark(route))  # 能定位但没有屋顶
+        route.marked(None, 1)
+        self.assertFalse(route.follow(2, 38, True))
+        marked = self.detail.copy()
+        cv2.circle(marked, (1053, 539), 7, (0, 245, 245), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in
+            (self.base, self.base, self.detail, marked, marked, self.base)]
+        target = self.flow.remark(route)
+        self.assertIsNotNone(target)
+        self.assertIn(call(self.info, (554, 531), 4), self.wheel.call_args_list)
+        route.marked(target, 5)
+        self.assertTrue(route.follow(6, 80, True))
+        self.assertFalse(route.coarse)
+
     def test_wheel_refuses_to_zoom_if_cursor_missed_pin(self):
         self.bot.convert_to_screen.return_value = (950, 520)
         with patch('core.landing_map.win32api.SetCursorPos'), patch('win32gui.GetCursorPos', return_value=(946, 520)), \
@@ -323,7 +404,10 @@ class HouseRouteTests(unittest.TestCase):
             self.assertIsNone(route.near_since)
         self.assertTrue(route.coarse)
         self.assertTrue(route.follow(7, 40, True))
-        self.assertFalse(route.follow(8, 41, True))
+        self.assertTrue(route.follow(8, 41, True))  # 刚落地但距离没缩短
+        self.assertIsNone(route.near_since)
+        self.assertTrue(route.follow(9, 33, True))
+        self.assertFalse(route.follow(10, 32, True))
         self.assertFalse(route.coarse)
 
     def test_unconfirmed_marker_cannot_be_followed(self):

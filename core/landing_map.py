@@ -19,6 +19,40 @@ class House:
     point_id: int | None = None
 
 
+def _wide_zoom_ratio(base, player, zoomed, current, threshold):
+    # 16 倍时，360 像素局部图只对应全图 22.5 像素，几乎全被玩家图标遮住。
+    # 改用地图主体；缩放中心是原标而非玩家，按两帧实际玩家位置对齐。
+    h, w = zoomed.shape[:2]
+    side = min(960, h, w)
+    if side < 720:
+        return None
+    left, top = (w - side) // 2, (h - side) // 2
+    terrain = cv2.cvtColor(zoomed[top:top+side, left:left+side], cv2.COLOR_BGR2GRAY)
+    terrain = cv2.resize(terrain, (side // 2, side // 2), interpolation=cv2.INTER_AREA)
+    overview = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY)
+    pins = cv2.inRange(cv2.cvtColor(base, cv2.COLOR_BGR2HSV), (18, 135, 135), (37, 255, 255))
+    usable = cv2.bitwise_not(cv2.dilate(pins, np.ones((5, 5), np.uint8)))
+    best, ratio = max(.45, threshold), None
+    for size in range(max(48, side // 20), side // 7 + 1):
+        scale = side / size
+        x = round(player[0] - (current[0] - left) / scale)
+        y = round(player[1] - (current[1] - top) / scale)
+        if x < 4 or y < 4 or x + size + 4 > base.shape[1] or y + size + 4 > base.shape[0]:
+            continue
+        sample = overview[y-4:y+size+4, x-4:x+size+4]
+        reduced = cv2.resize(terrain, (size, size), interpolation=cv2.INTER_AREA)
+        # 排除全图中大小不随缩放改变的玩家图标和重叠黄标，只比较外围地形。
+        mask = usable[y:y+size, x:x+size].copy()
+        cv2.circle(mask, (round(player[0]-x), round(player[1]-y)), 17, 0, -1)
+        if cv2.countNonZero(mask) < size * size / 2 or cv2.meanStdDev(reduced, mask=mask)[1][0, 0] < 5:
+            continue
+        scores = cv2.matchTemplate(sample, reduced, cv2.TM_CCOEFF_NORMED, mask=mask)
+        score = scores.max()
+        if np.isfinite(score) and score > best:
+            best, ratio = score, scale
+    return ratio
+
+
 def zoom_ratio(base, player, zoomed, current):
     """在玩家附近匹配地形；不假定每个滚轮刻度固定放大多少。"""
     def patch(image, center, side):
@@ -42,27 +76,35 @@ def zoom_ratio(base, player, zoomed, current):
         score = cv2.matchTemplate(sample, reduced, cv2.TM_CCOEFF_NORMED).max()
         if score > best[0]:
             best = (score, 360 / side)
+    if best[0] < .65:
+        wide = _wide_zoom_ratio(base, player, zoomed, current, best[0])
+        if wide is not None:
+            return wide
     return best[1]
 
 
-def roofs(image):
+def roofs(image, scale=1.):
     # 低饱和的奶白屋顶与偏黄屋顶。屋顶必须有实心内部，细路、字形、图钉不能成为落点。
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (12, 16, 150), (37, 148, 255))
     pins = cv2.inRange(hsv, (18, 150, 145), (37, 255, 255))
     mask[cv2.dilate(pins, np.ones((5, 5), np.uint8)) != 0] = 0
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
+    # 大倍率下仓库长边能超过 62 像素，同时排除被放大的碎亮斑和细线。
+    min_side = 3 if scale <= 8 else scale
+    max_side = max(62, 8 * scale)
     result = []
     for i, ((x, y, w, h, area), center) in enumerate(zip(stats[1:], centers[1:]), 1):
-        if not (3 <= min(w, h) and max(w, h) <= 62 and max(w, h) <= 4 * min(w, h)
+        if not (min_side <= min(w, h) and max(w, h) <= max_side and max(w, h) <= 4 * min(w, h)
                 and area >= max(9, .45 * w * h)):
             continue
         patch = (labels[y:y+h, x:x+w] == i).astype(np.uint8)
         depth = cv2.distanceTransform(np.pad(patch, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
-        if depth.max() < 2 or (area > 60 and depth.max() < 3):
+        min_depth = max(min_side / 2, 3 if area > 60 else 2)
+        if depth.max() < min_depth:
             continue
         cx, cy = map(round, center)
-        if depth[cy-y, cx-x] < 2:  # L 形楼的质心可能在楼外。
+        if depth[cy-y, cx-x] < min_depth:  # L 形楼的质心可能在楼外。
             dx, dy = cv2.minMaxLoc(depth)[3]
             cx, cy = int(x + dx), int(y + dy)
         result.append((cx, cy))
@@ -82,7 +124,7 @@ def choose_house(image, player, origin, scale, points, excluded):
         return 20 <= x < image.shape[1] - 20 and 30 <= y < image.shape[0] - 20
 
     houses = [(p['x'], p['y'], p['id']) for p in points if p.get('kind') == 'house']
-    nearby = [xy for xy in roofs(image) if visible(*xy) and math.dist(xy, player) <= 120 * scale]
+    nearby = [xy for xy in roofs(image, scale) if visible(*xy) and math.dist(xy, player) <= 120 * scale]
     choices = []
     for x, y in nearby:
         world = (origin[0] + (x - player[0]) / scale, origin[1] + (y - player[1]) / scale)
@@ -266,12 +308,12 @@ class LandingMap:
                     target = House(route.waypoint, route.waypoint)
                     return target if self._mark(base, info, target) else None
                 route.begin_detail()
-            excluded = route.excluded
+            steps = route.detail_steps
             anchor = route.waypoint if route.waypoint is not None else origin
-            print(f'落地：已定位玩家 {tuple(map(round, origin))}，在标点 {tuple(map(round, anchor))} 放大地图搜索房区。')
+            print(f'落地：已定位玩家 {tuple(map(round, origin))}，在标点 {tuple(map(round, anchor))} 放大 {steps} 格搜索房区。')
             zoomed = True
             self._partial_zoom = 0
-            if self._wheel(info, anchor, 6):
+            if self._wheel(info, anchor, steps):
                 detail, current = self._sample(.4)
                 if current != info:
                     return None
@@ -279,14 +321,22 @@ class LandingMap:
                 detail = None
             else:
                 return None
-            player = player_position(detail) if detail is not None else None
-            scale = zoom_ratio(base, origin, detail, player) if player is not None else None
-            target = choose_house(detail, player, origin, scale, bot.target_points, excluded) if scale else None
+            if detail is None:
+                route.detail_failed('未识别到放大地图')
+                self._restore_overview(info, center, self._partial_zoom or steps)
+                zoomed = False
+                return None
+            player = player_position(detail)
+            if player is None:
+                route.detail_failed('放大图未确认唯一玩家')
+                return None
+            scale = zoom_ratio(base, origin, detail, player)
+            if scale is None:
+                route.detail_failed('全图与放大图地形不匹配，未确认倍率')
+                return None
+            target = choose_house(detail, player, origin, scale, bot.target_points, route.excluded)
             if target is None:
-                print('落地：放大图未确认玩家、倍率或屋顶，不用全图房区代替单栋房屋。')
-                if detail is None:
-                    self._restore_overview(info, center, self._partial_zoom or 6)
-                    zoomed = False
+                route.detail_failed(f'已识别倍率 {scale:.1f}×，未确认可用屋顶')
                 return None
             if not self._mark(detail, info, target):
                 return None
@@ -305,6 +355,9 @@ class HouseRoute:
         self.retry_at = 0.
         self.active = False
         self.coarse = coarse
+        self.coarse_radius = 65
+        self.detail_steps = 6
+        self.retry_jump = False
         self.area = None
         self.waypoint = jump
         self.coarse_mark = None  # 选中的候选屋顶不一定已成功打过初标。
@@ -313,7 +366,10 @@ class HouseRoute:
     @classmethod
     def from_jump(cls, jump, now):
         # 飞行期间已经完成首标。落地才开始地面导航计时。
-        return cls.from_waypoint(jump, now)
+        route = cls.from_waypoint(jump, now)
+        route.coarse_radius = None  # 首次有效测距后确定，训练岛、跑圈和补点不变。
+        route.retry_jump = True
+        return route
 
     @classmethod
     def from_waypoint(cls, waypoint, now):
@@ -338,6 +394,12 @@ class HouseRoute:
         self.remaining = 3
         print('导航：已接近区域标，停步重新开图，放大搜索房区。')
 
+    def detail_failed(self, reason):
+        # 每次都从全图重新定位，只有看清地图却无法选屋时才改变缩放档位。
+        self.detail_steps = 4 if self.detail_steps > 4 else 3
+        retry = f'下次放大 {self.detail_steps} 格。' if self.remaining > 1 else ''
+        print(f'落地：{reason}，未标点。{retry}')
+
     def _start(self, now):
         self.active = True
         self.started = self.last_seen = now
@@ -350,7 +412,16 @@ class HouseRoute:
         self.closest = math.inf
 
     def _schedule_recheck(self, now):
-        # 仅为已确认且尚未完成精标的同一栋房屋安排额外复核，不重新选区。
+        # 首次精标连续失败，只额外复核一次跳伞区域。重新核验玩家，远处须重新打标。
+        if self.retry_jump and not self.coarse and self.detail_steps == 3:
+            self.retry_jump = False
+            self.coarse = True
+            self.remaining = 1
+            self.retry_at = now + 15
+            self.detail_steps = 5
+            print('导航：落地精标失败，停步等待 15 秒后重新核对玩家与原区域标距离。')
+            return True
+        # 训练岛仅为已确认且尚未完成精标的同一栋房屋安排额外复核。
         if self.waypoint is None or self.waypoint in self.excluded:
             return False
         delay = next(self.recovery_delays, None)
@@ -369,6 +440,8 @@ class HouseRoute:
             self.waypoint = target.world
             self.coarse_mark = target.world if self.coarse else None
             if not self.coarse:
+                self.retry_jump = False
+                self.detail_steps = 6
                 self.excluded.append(target.world)
             self._start(now)
         elif not self.remaining and not self._schedule_recheck(now):
@@ -392,11 +465,15 @@ class HouseRoute:
         # 不能把单独的小地图亮点或非有限的模板结果当成到达证据。
         if not visible or distance is None or not math.isfinite(distance) or distance < 0:
             distance = None
+        if self.coarse and self.coarse_radius is None and distance is not None:
+            # 近处落地也要先有接近进展；已在 30 像素内时不为凑距离越过图钉。
+            self.coarse_radius = min(65, max(30, distance - 6))
+            print(f'导航：落地初标距离 {distance:.1f} 像素，接近到 {self.coarse_radius:.1f} 像素后复核。')
         if distance is not None and distance < self.closest - 4:
             self.closest = distance
             self.progress = now
         # 区域标只需进入附近，不必跑到图钉下才重新开图。
-        if distance is None or distance > (65 if self.coarse else 20) or (not self.coarse and not aligned):
+        if distance is None or distance > (self.coarse_radius if self.coarse else 20) or (not self.coarse and not aligned):
             self.near_since = None
         elif self.near_since is None:
             self.near_since = now

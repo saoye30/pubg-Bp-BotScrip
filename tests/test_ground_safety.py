@@ -256,6 +256,14 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertEqual(bot.current_target_id, 82)
         self.down.assert_any_call('w')
 
+    def test_landing_inside_old_radius_walks_toward_pin_before_refining(self):
+        self.bot.initial_target_coords = (629, 636)
+        with patch('logic.bot.LandingMap.remark') as mark:
+            self.run_frames([0, 1, 2], training=False, compass=[987]*3, distances=[38, 38, 36])
+        mark.assert_not_called()
+        self.down.assert_any_call('w')
+        self.assertNotIn(call('shift'), self.down.call_args_list)
+
     def test_failed_remark_does_not_follow_visible_old_pin(self):
         self.bot.initial_target_coords = (500, 500)
         with patch('logic.bot.LandingMap.remark', return_value=None) as mark:

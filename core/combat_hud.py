@@ -16,13 +16,16 @@ def _health_bar(frame, top):
     return fill >= 145 and fill - max(red[0].mean(), red[-1].mean()) >= 32
 
 
-def _ground_hud(frame):
+def health_panel_visible(frame):
+    """血条和医疗十字在空中也可见，只用于排除遮挡、黑屏等无效帧。"""
     if not _health_bar(frame, 1029):
         return False
     cross = cv2.cvtColor(frame[996:1016, 1096:1118], cv2.COLOR_BGR2GRAY)
-    if np.ptp(cross) < 14 or cv2.matchTemplate(cross, _CROSS, cv2.TM_CCOEFF_NORMED)[0, 0] < .60:
-        return False
-    return _stance(frame)
+    return np.ptp(cross) >= 14 and cv2.matchTemplate(cross, _CROSS, cv2.TM_CCOEFF_NORMED)[0, 0] >= .60
+
+
+def ground_hud_visible(frame):
+    return health_panel_visible(frame) and _stance(frame)
 
 
 def _stance(frame):
@@ -299,7 +302,7 @@ def combat_state(frame) -> str | None:
     if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8
             or frame.shape != (1080, 1920, 3)):
         return None
-    if not _ground_hud(frame):
+    if not ground_hud_visible(frame):
         return _auto_ammo(frame)
     panel = frame[985:1028, 875:1045]
     white = cv2.inRange(panel, (173, 173, 173), (255, 255, 255))

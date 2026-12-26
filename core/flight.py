@@ -1,9 +1,57 @@
-"""从大地图的红色虚线估计有限航段；所有距离均为地图像素。"""
+"""从大地图估计有限航段，按归一化游戏画面的飞行仪表确认落地。"""
 from dataclasses import dataclass
 import math
 
 import cv2
 import numpy as np
+
+from core.combat_hud import ground_hud_visible, health_panel_visible
+
+
+def _binary(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY)[1]
+
+
+class LandingDetector:
+    """一次俯冲的仪表状态；中断只清空连续帧，不丢失曾看见飞行仪表的记录。"""
+    THRESHOLD = .50
+    REQUIRED_FRAMES = 3
+
+    def __init__(self, altitude, speed):
+        self.altitude = _binary(altitude) if altitude is not None else None
+        self.speed = _binary(speed) if speed is not None else None
+        self.seen_flight = False
+        self.streak = 0
+        self.scores = None
+
+    def interrupt(self):
+        self.streak = 0
+        self.scores = None
+
+    @staticmethod
+    def _score(region, template):
+        if template is None:
+            return 0.
+        result = cv2.matchTemplate(_binary(region), template, cv2.TM_CCOEFF_NORMED)
+        return float(result.max())
+
+    def update(self, frame):
+        if not isinstance(frame, np.ndarray) or frame.shape != (1080, 1920, 3) or frame.dtype != np.uint8:
+            self.interrupt()
+            return False
+        # 只在各自的仪表区域查找；右侧小地图快捷键提示不属于飞行仪表。
+        altitude = self._score(frame[670:770, 400:600], self.altitude)
+        speed = self._score(frame[495:590, 1360:1550], self.speed)
+        self.scores = altitude, speed
+        if max(self.scores) >= self.THRESHOLD:
+            self.seen_flight = True
+            self.streak = 0
+        else:
+            # 未见过飞行仪表时，必须额外看到地面姿态，不能仅凭血条判断。
+            visible = health_panel_visible(frame) if self.seen_flight else ground_hud_visible(frame)
+            self.streak = self.streak + 1 if visible else 0
+        return self.streak >= self.REQUIRED_FRAMES
 
 
 @dataclass(frozen=True)

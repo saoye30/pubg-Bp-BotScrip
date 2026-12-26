@@ -44,6 +44,7 @@ from ultralytics import YOLO
 from config import Config
 from core import humanize
 from core.aim import HumanAim
+from core.flight import LandingDetector
 from core.combat_hud import combat_state
 from core.display import map_view, match_hud_template, screen_point
 from core.buildings import FacadeWorker, facade, indoors
@@ -148,6 +149,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.close_template = self._load_img("close.png")
         self.cancel_template = self._load_img("cancle.png")
         self.flying_ui_template = self._load_img("flying_ui.png")
+        self.speed_ui_template = self._load_img("flying_ui2.png")
 
         # ====================================================
         # 🌟 雷达参数与多重目标库加载
@@ -1051,18 +1053,26 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         dive_sweep = HumanAim(gain=1.0, deadzone=0.0, max_step=65.0,
                               latency=(0.22, 0.42), tick=(0.26, 0.50), noise=2.5)
 
-        gray_template = cv2.cvtColor(self.flying_ui_template, cv2.COLOR_BGR2GRAY)
-        _, thresh_template = cv2.threshold(gray_template, 200, 255, cv2.THRESH_BINARY)
-        has_seen_flying_ui = False
-        lost_flying_ui_count = 0
+        landing = LandingDetector(self.flying_ui_template, self.speed_ui_template)
+
+        def confirmed(frame, stage):
+            landed = landing.update(frame)
+            if landing.scores is not None:
+                altitude, speed = landing.scores
+                print(f'{stage} | 海拔 {altitude:.2f} | KM/H {speed:.2f}（阈值 {landing.THRESHOLD:.2f}）'
+                      f' | 落地确认 {landing.streak}/{landing.REQUIRED_FRAMES}', end='\r', flush=True)
+            return landed
+
         print("   🪂 进入俯冲阶段，8 秒后开始检测落地...")
         while time.time() - dive_start < 30:
             if self.is_paused:
+                landing.interrupt()
                 time.sleep(0.1)
                 dive_start += 0.1
                 continue
             if self.check_interrupt() or not self._ground_input_allowed():
                 if self.is_paused and self.running:
+                    landing.interrupt()
                     continue
                 return False
             self._set_ground_key('w', True)
@@ -1071,8 +1081,10 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             if not self.running:
                 return False
             if self.is_paused:
+                landing.interrupt()
                 continue
             if d_img is None:
+                landing.interrupt()
                 self._release_ground_keys()
                 time.sleep(humanize.lognormal_delay(0.05, 0.3, 0.025, 0.085))
                 continue
@@ -1080,30 +1092,10 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             if self.handle_endgame(d_img, current_window_info, moving=True):
                 return False
 
-            # 复用已经二值化的飞行 UI 模板。
             dive_time = time.time() - dive_start
-            if 8.0 < dive_time < 30.0:
-                gray_screen = cv2.cvtColor(d_img, cv2.COLOR_BGR2GRAY)
-                _, thresh_screen = cv2.threshold(gray_screen, 200, 255, cv2.THRESH_BINARY)
-
-                # 2. 匹配度计算
-                res = cv2.matchTemplate(thresh_screen, thresh_template, cv2.TM_CCOEFF_NORMED)
-                _, conf_fly, _, _ = cv2.minMaxLoc(res)
-
-                # 打印仪表盘 (加长空格防止覆盖残留)
-                print(f"   🪂 俯冲 {dive_time:.1f}s | KM/H 匹配度: {conf_fly:.2f} (阈值:0.50)      ", end='\r',
-                      flush=True)
-                # 3. 消失判定逻辑 (阈值设为 0.50)
-                if conf_fly > 0.42:
-                    has_seen_flying_ui = True
-                    lost_flying_ui_count = 0
-                elif has_seen_flying_ui:
-                    lost_flying_ui_count += 1
-                    if lost_flying_ui_count >= 2:
-                        print()  # 换行防覆盖
-                        print("\n   🛬 【飞行计速器瞬间消失】！确认人物已双脚触地！")
-                        print(f"   ⏱️ 极速打断俯冲，为您省下 {30.0 - dive_time:.1f} 秒！")
-                        return True
+            if dive_time > 8.0 and confirmed(d_img, f'俯冲 {dive_time:.1f}s'):
+                print(f'\n俯冲 {dive_time:.1f}s，已连续确认落地。')
+                return True
 
             tx = self.find_target_on_compass(d_img)
             now = time.monotonic()
@@ -1117,6 +1109,26 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     self.rotate_mouse_raw(delta, 0)
             dist = self.get_radar_distance(d_img)
             self._set_ground_key('d', dist is not None and dist <= 20.0)
+
+        # 临近超时时可能只有一两帧触地画面。先松键，再用新帧复核，不继续俯冲。
+        with self._input_lock:
+            self._ensure_keys_released()
+        print('\n俯冲达到时限，已松开飞行按键，正在复核落地。')
+        landing.interrupt()
+        for _ in range(6):
+            if not self._wait_while_running(.1) or self.check_interrupt() or not self._wait_for_game_input():
+                return False
+            frame, info = self.capture_game_screen()
+            if not self.running:
+                return False
+            if self.is_paused or frame is None:
+                landing.interrupt()
+                continue
+            if self.handle_endgame(frame, info, moving=True):
+                return False
+            if confirmed(frame, '落地复核'):
+                print('\n复核已确认落地。')
+                return True
         print('未能在时限内确认落地，跳过地面任务。')
         return False
 

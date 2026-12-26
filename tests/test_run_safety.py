@@ -1,10 +1,12 @@
 """离线回归：不启动游戏，不切换窗口，不发送真实输入。"""
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import numpy as np
 
+from core.flight import LandingDetector
 from core.lobby import LobbyTabs
 from core.strategy import StrategySettings
 from logic.bot import PUBGSmartMarkerV9
@@ -399,7 +401,9 @@ class RunSafetyTests(unittest.TestCase):
 
     def prepare_flight(self):
         bot = self.bot
-        bot.flying_ui_template = np.zeros((2, 2, 3), dtype=np.uint8)
+        bot.image_dir = Path(__file__).resolve().parents[1] / 'image'
+        bot.flying_ui_template = bot._load_img('flying_ui.png')
+        bot.speed_ui_template = bot._load_img('flying_ui2.png')
         bot.find_target_on_compass = Mock(return_value=None)
         bot.get_radar_distance = Mock(return_value=10)
         bot.handle_endgame = Mock(return_value=False)
@@ -446,13 +450,93 @@ class RunSafetyTests(unittest.TestCase):
         self.up.assert_called_once_with('w', _pause=False)
         self.assertIsNone(self.bot._ground_keys)
 
-    def test_confirmed_landing_is_success(self):
+    def landing_frames(self):
+        # 空中和地面都有血条和医疗十字。右侧按键提示处放一个比实录更强的干扰。
+        ground = np.zeros((1080, 1920, 3), np.uint8)
+        ground[1030:1050, 754:1166] = 230
+        ground[996:1016, 1105:1109] = 120
+        ground[1004:1008, 1099:1116] = 120
+        ground[505:520, 1742:1769] = self.bot.flying_ui_template
+        air = ground.copy()
+        air[719:734, 492:519] = self.bot.flying_ui_template
+        air[547:562, 1453:1488] = self.bot.speed_ui_template
+        return air, ground
+
+    def test_confirmed_landing_ignores_right_hand_hint(self):
         self.prepare_flight()
-        self.clock.time.side_effect = [0, 5, 5, 6, 7, 8, 17, 17, 18, 18, 19, 19]
-        with patch('logic.bot.cv2.minMaxLoc', side_effect=[(0, score, None, None) for score in (1, 0, 0)]):
-            self.assertIs(self.bot.execute_ai_bot_behavior(self.window), True)
+        air, ground = self.landing_frames()
+        self.clock.time.side_effect = [0, 5, 5, 6, 7, 8, 17, 17, 18, 18, 19, 19, 20, 20, 39]
+        self.bot.capture_game_screen.side_effect = [(air, {})] * 2 + [(ground, {})] * 3
+        self.assertIs(self.bot.execute_ai_bot_behavior(self.window), True)
+        self.assertEqual(self.bot.capture_game_screen.call_count, 5)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('n'), call('v')])
         self.assertIsNone(self.bot._ground_keys)
         self.assertCountEqual([c.args[0] for c in self.up.call_args_list], ['w', 'shift', 'd'])
+
+    def test_landing_needs_consecutive_valid_frames_without_either_gauge(self):
+        self.prepare_flight()
+        air, ground = self.landing_frames()
+        detector = LandingDetector(self.bot.flying_ui_template, self.bot.speed_ui_template)
+        altitude_only, speed_only = air.copy(), air.copy()
+        altitude_only[547:562, 1453:1488] = 0
+        speed_only[719:734, 492:519] = 0
+        self.assertFalse(detector.update(air))
+        for interrupted in (speed_only, altitude_only, None, np.zeros_like(air)):
+            self.assertFalse(detector.update(ground))
+            self.assertFalse(detector.update(ground))
+            self.assertFalse(detector.update(interrupted))
+        self.assertEqual([detector.update(ground) for _ in range(3)], [False, False, True])
+
+    def test_unseen_flight_requires_ground_stance_not_just_health(self):
+        self.prepare_flight()
+        _, ground = self.landing_frames()
+        detector = LandingDetector(self.bot.flying_ui_template, self.bot.speed_ui_template)
+        for _ in range(5):
+            self.assertFalse(detector.update(ground))
+        ground[979:1021, 720:726] = 230
+        ground[987:991, 714:740] = 230
+        self.assertEqual([detector.update(ground) for _ in range(3)], [False, False, True])
+
+    def test_late_landing_rechecked_with_keys_released(self):
+        self.prepare_flight()
+        air, ground = self.landing_frames()
+        self.clock.time.side_effect = [0, 5, 5, 6, 7, 8, 17, 17, 37, 37, 39]
+
+        def capture():
+            count = self.bot.capture_game_screen.call_count
+            if count > 3:
+                self.assertFalse(any(self.bot._ground_keys.values()))
+            return (air if count <= 2 else ground), {}
+
+        self.bot.capture_game_screen.side_effect = capture
+        self.assertTrue(self.bot.execute_ai_bot_behavior(self.window))
+        self.assertEqual(self.bot.capture_game_screen.call_count, 6)
+        self.bot.human_key_tap.assert_called_with('v')
+
+    def test_recheck_does_not_land_while_still_airborne(self):
+        self.prepare_flight()
+        air, _ = self.landing_frames()
+        self.clock.time.side_effect = [0, 5, 5, 6, 7, 8, 17, 17, 39]
+        self.bot.capture_game_screen.return_value = (air, {})
+        self.assertFalse(self.bot.execute_ai_bot_behavior(self.window))
+        self.assertEqual(self.bot.capture_game_screen.call_count, 8)
+        self.bot.human_key_tap.assert_called_once_with('n')
+        self.assertIsNone(self.bot._ground_keys)
+
+    def test_stop_during_landing_recheck_skips_view_and_ground(self):
+        self.prepare_flight()
+        air, ground = self.landing_frames()
+        self.clock.time.side_effect = [0, 5, 5, 6, 7, 8, 17, 17, 39]
+
+        def capture():
+            if self.bot.capture_game_screen.call_count == 5:
+                self.bot.request_stop()
+            return (air if self.bot.capture_game_screen.call_count <= 2 else ground), {}
+
+        self.bot.capture_game_screen.side_effect = capture
+        self.assertFalse(self.bot.execute_ai_bot_behavior(self.window))
+        self.bot.human_key_tap.assert_called_once_with('n')
+        self.assertIsNone(self.bot._ground_keys)
 
     def test_landing_camera_failure_waits_for_manual_view_without_replaying_keys(self):
         bot = self.bot

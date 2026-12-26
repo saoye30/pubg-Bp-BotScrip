@@ -83,32 +83,48 @@ def zoom_ratio(base, player, zoomed, current):
     return best[1]
 
 
-def roofs(image, scale=1.):
+def _roof_candidates(image, scale):
     # 低饱和的奶白屋顶与偏黄屋顶。屋顶必须有实心内部，细路、字形、图钉不能成为落点。
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (12, 16, 150), (37, 148, 255))
+    # 蓝圈把浅黄屋顶染成淡蓝。仅在周围确有大片深蓝地形时采纳，不把蓝色图标当屋顶。
+    blue = cv2.inRange(hsv, (108, 20, 185), (121, 82, 255))
+    terrain = cv2.inRange(hsv, (105, 95, 55), (125, 255, 200))
+    side = max(51, 2 * round(4 * scale) + 1)
+    blue[cv2.blur(terrain, (side, side)) < 100] = 0
+    mask |= blue
     pins = cv2.inRange(hsv, (18, 150, 145), (37, 255, 255))
     mask[cv2.dilate(pins, np.ones((5, 5), np.uint8)) != 0] = 0
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
     # 大倍率下仓库长边能超过 62 像素，同时排除被放大的碎亮斑和细线。
-    min_side = 3 if scale <= 8 else scale
+    min_side = max(3, scale)
     max_side = max(62, 8 * scale)
     result = []
     for i, ((x, y, w, h, area), center) in enumerate(zip(stats[1:], centers[1:]), 1):
         if not (min_side <= min(w, h) and max(w, h) <= max_side and max(w, h) <= 4 * min(w, h)
-                and area >= max(9, .45 * w * h)):
+                and area >= max(9, 1.5 * scale ** 2, .45 * w * h)):
             continue
         patch = (labels[y:y+h, x:x+w] == i).astype(np.uint8)
         depth = cv2.distanceTransform(np.pad(patch, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
         min_depth = max(min_side / 2, 3 if area > 60 else 2)
-        if depth.max() < min_depth:
+        peak = depth.max()
+        if peak < min_depth:
             continue
         cx, cy = map(round, center)
         if depth[cy-y, cx-x] < min_depth:  # L 形楼的质心可能在楼外。
             dx, dy = cv2.minMaxLoc(depth)[3]
             cx, cy = int(x + dx), int(y + dy)
-        result.append((cx, cy))
+        # 确实够大、内部厚实且贴合旋转矩形的独栋无需邻楼佐证。
+        strong = False
+        if area >= 4 * scale ** 2 and peak >= .8 * scale:
+            a, b = cv2.minAreaRect(cv2.findNonZero(patch))[1]
+            strong = max(a, b) >= 2.3 * scale and area >= .65 * (a + 1) * (b + 1)
+        result.append(((cx, cy), strong))
     return result
+
+
+def roofs(image, scale=1.):
+    return [xy for xy, _ in _roof_candidates(image, scale)]
 
 
 def choose_house(image, player, origin, scale, points, excluded):
@@ -116,27 +132,33 @@ def choose_house(image, player, origin, scale, points, excluded):
     if not math.isfinite(scale) or scale <= 1:
         return None
 
-    def eligible(world):
-        return (max(8, 32 / scale) <= math.dist(origin, world) <= 105
-                and all(math.dist(world, old) >= 8 for old in excluded))
+    def eligible(world, strong):
+        # 16 倍下全图 8 像素覆盖 128 像素，足以误排整组邻楼。清楚的屋顶按图标间距避让。
+        gap = max(2, min(8, 32 / scale)) if strong else 8
+        return (max(gap, 32 / scale) <= math.dist(origin, world) <= 105
+                and all(math.dist(world, old) >= gap for old in excluded))
 
     def visible(x, y):
         return 20 <= x < image.shape[1] - 20 and 30 <= y < image.shape[0] - 20
 
     houses = [(p['x'], p['y'], p['id']) for p in points if p.get('kind') == 'house']
-    nearby = [xy for xy in roofs(image, scale) if visible(*xy) and math.dist(xy, player) <= 120 * scale]
+    nearby = [(xy, strong) for xy, strong in _roof_candidates(image, scale)
+              if visible(*xy) and math.dist(xy, player) <= 120 * scale]
     choices = []
-    for x, y in nearby:
+    for (x, y), strong in nearby:
         world = (origin[0] + (x - player[0]) / scale, origin[1] + (y - player[1]) / scale)
-        if not eligible(world):
+        if not eligible(world, strong):
             continue
         # 只用同图的房区作先验，BP、厕所、经验点都不是房屋证据。
         known = min(((math.dist(world, (hx, hy)), ident) for hx, hy, ident in houses),
                     default=(math.inf, None))
-        neighbors = sum(3 <= math.dist((x, y), other) <= 12 * scale for other in nearby)
-        if not neighbors and known[0] > 9:
+        neighbors = sum(3 <= math.dist((x, y), other) <= 12 * scale for other, _ in nearby)
+        if not strong and not neighbors and known[0] > 9:
             continue
         score = math.dist(origin, world) - min(3, neighbors) * 1.5 - (6 if known[0] <= 9 else 0)
+        # 优先完整屋顶，但不为此舍近求远，跨过整片已经确认的房区。
+        if strong:
+            score -= 8
         choices.append((score, House((x, y), world, known[1] if known[0] <= 9 else None)))
     if choices:
         return min(choices, key=lambda c: c[0])[1]
@@ -195,8 +217,9 @@ class LandingMap:
                         print(f'房区标点：放大第 {i} 格后丢失地图识别，停止继续放大。')
                         self._partial_zoom = i
                     return False
-            if win32gui.GetCursorPos() != point:
-                print('房区标点：光标不在预定位置，取消缩放。')
+            offset = math.dist(win32gui.GetCursorPos(), point)
+            if offset > 2:
+                print(f'房区标点：光标偏离预定位置 {offset:.1f} 像素，取消缩放。')
                 return False
             win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, 120 if steps > 0 else -120, 0)
             if not self.bot._wait_while_running(.045):
@@ -233,6 +256,7 @@ class LandingMap:
         def verify(frame, current):
             fresh = self._image(frame, current)
             if fresh is None:
+                print('房区标点：移动光标后未能复核地图或目标。')
                 return None
             # 游戏内十字线和指针会覆盖目标本身。用外围地形复核，仍拒绝拖动后的旧坐标。
             roi = np.s_[max(0, y-48):y+49, max(0, x-48):x+49]
@@ -240,11 +264,13 @@ class LandingMap:
             yy, xx = np.ogrid[:diff.shape[0], :diff.shape[1]]
             outer = (abs(xx - min(48, x)) > 4) & (abs(yy - min(48, y)) > 4)
             outer &= (abs(xx - min(48, x)) > 20) | (abs(yy - min(48, y)) > 20)
-            if diff[outer].mean() < 8:
+            change = diff[outer].mean()
+            if change < 8:
                 return action
+            print(f'房区标点：目标周围地形变化过大（差值 {change:.1f}），取消旧坐标。')
 
         if not self._ready() or not self.bot._click_verified_action(action, info, verify, button='right', direct=True):
-            print(f'房区标点：地图、窗口或光标复核未通过，未发送右键，目标 {target.pixel}。')
+            print(f'房区标点：本次未发送右键，目标 {target.pixel}。')
             return False
         print(f'房区标点：已发送右键，目标 {target.pixel}，等待新黄标。')
         for _ in range(3):
@@ -306,7 +332,8 @@ class LandingMap:
                 return None
             origin = players[0]
             # 图钉可能正压在玩家上。只有唯一定位后才能清标，不能把原标坐标当作玩家。
-            bot._ground_press('delete')
+            if bot._ground_press('delete') is False:
+                return None
             if route.coarse:
                 # 丢标不等于到达。全图确认仍在远处时只恢复原跳伞区域标。
                 if math.dist(origin, route.waypoint) > 24:

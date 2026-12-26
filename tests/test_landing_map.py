@@ -71,6 +71,45 @@ class VisionTests(unittest.TestCase):
         self.assertIsNotNone(house)
         self.assertIn(house.pixel, [(494, 686), (590, 688)])
 
+    def test_clear_single_roof_beats_specks_and_left_pair_remains_available(self):
+        # 同一视野里，最近的几片亮斑不是房屋；上方独栋没有点库记录或邻楼。
+        detail = np.zeros((1080, 1080, 3), np.uint8)
+        for x, y, w, h in [(378, 584, 7, 4), (365, 588, 6, 6), (380, 594, 7, 4),
+                           (466, 399, 33, 23), (143, 659, 26, 18), (168, 677, 25, 17)]:
+            detail[y-h//2:y-h//2+h, x-w//2:x-w//2+w] = (110, 191, 210)
+        args = detail, (471, 619), (461, 594), 7.93, []
+        upper = choose_house(*args, [(461, 592)])
+        self.assertEqual(upper.pixel, (466, 399))
+        self.assertEqual(choose_house(*args, [upper.world]).pixel, (168, 677))
+        detail[:, :300] = 0
+        self.assertIsNone(choose_house(*args, [upper.world]))
+
+    def test_zoomed_nearby_roofs_are_not_all_excluded_by_the_area_pin(self):
+        # 演示里两栋楼相距约四个全图像素，不能把整片房区当作同一旧标。
+        detail = np.zeros((900, 900, 3), np.uint8)
+        for x, y in [(545, 592), (595, 629), (250, 440)]:
+            detail[y-16:y+17, x-24:x+25] = (110, 191, 210)
+        args = detail, (611, 595), (460, 594), 16, []
+        first = choose_house(*args, [(460, 594)])
+        self.assertEqual(first.pixel, (595, 629))
+        self.assertEqual(choose_house(*args, [first.world]).pixel, (545, 592))
+        self.assertEqual(choose_house(detail, (595, 630), *args[2:], []).pixel, (545, 592))
+
+    def test_isolated_rotated_warehouse_at_full_zoom(self):
+        detail = np.zeros((1080, 1080, 3), np.uint8)
+        poly = cv2.boxPoints(((472, 207), (57, 31), 19)).astype(np.int32)
+        cv2.fillConvexPoly(detail, poly, (110, 191, 210))
+        house = choose_house(detail, (482, 647), (461, 594), 16, [], [(461, 592)])
+        self.assertLess(math.dist(house.pixel, (472, 207)), 2)
+
+    def test_blue_zone_roof_requires_blue_terrain_not_just_blue_text(self):
+        detail = np.zeros((600, 600, 3), np.uint8)
+        detail[160:179, 290:317] = (215, 183, 174)
+        args = detail, (300, 360), (461, 594), 8, [], []
+        self.assertIsNone(choose_house(*args))
+        detail[detail[:, :, 0] == 0] = (140, 74, 45)
+        self.assertEqual(choose_house(*args).pixel, (303, 169))
+
     def test_unchanged_textured_map_is_not_a_zoom(self):
         image = np.zeros((400, 400, 3), np.uint8)
         cv2.rectangle(image, (110, 90), (290, 310), (110, 191, 210), -1)
@@ -326,6 +365,9 @@ class MapReplayTests(unittest.TestCase):
             self.assertTrue(direct)
             self.assertEqual(button, 'right')
             self.assertEqual(verify(self.detail, info), action)
+            changed = self.detail.copy()
+            changed[495:585, 1010:1090] = 160
+            self.assertIsNone(verify(changed, info))
             self.assertIsNone(verify(self.ground, info))
             cv2.circle(marked, tuple(map(int, action[1])), 7, (0, 245, 245), 3)
             return True
@@ -417,6 +459,19 @@ class MapReplayTests(unittest.TestCase):
         route.marked(target, 5)
         self.assertTrue(route.follow(6, 80, True))
         self.assertFalse(route.coarse)
+
+    def test_wheel_tolerates_small_cursor_rounding(self):
+        self.bot.convert_to_screen.return_value = (950, 520)
+        with patch('core.landing_map.win32api.SetCursorPos'), patch('win32gui.GetCursorPos', return_value=(951, 519)), \
+                patch('core.landing_map.win32api.mouse_event') as wheel:
+            self.assertTrue(LandingMap(self.bot)._wheel(self.info, (530, 520), 3))
+        self.assertEqual(wheel.call_count, 3)
+
+    def test_blocked_delete_preserves_pin_without_detail_or_click(self):
+        self.bot._ground_press.return_value = False
+        self.assertIsNone(self.replay(self.base, self.base, self.base))
+        self.wheel.assert_called_once_with(self.info, (540, 540), -12)
+        self.bot._click_verified_action.assert_not_called()
 
     def test_wheel_refuses_to_zoom_if_cursor_missed_pin(self):
         self.bot.convert_to_screen.return_value = (950, 520)

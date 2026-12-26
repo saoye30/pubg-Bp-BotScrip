@@ -14,6 +14,7 @@ from logic.bot import PUBGSmartMarkerV9
 class TrainingTests(unittest.TestCase):
     def setUp(self):
         bot = self.bot = PUBGSmartMarkerV9.__new__(PUBGSmartMarkerV9)
+        bot._key_down = Mock(return_value=False)
         bot.running, bot.is_paused = True, False
         bot._input_lock = RLock()
         bot.pubg_hwnd = 77

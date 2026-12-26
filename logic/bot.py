@@ -425,9 +425,30 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 raise RuntimeError(f'按键状态变更失败：{key}')
             self._ground_keys[key] = state
 
+    def _plain_map_input_allowed(self):
+        # VK_MENU 包括左右 Alt。只检查当前按下状态，不替用户释放按键。
+        if self._key_down(win32con.VK_MENU):
+            print('地图：检测到 Alt 按下，已取消本次操作，避免添加或删除路线标记。请松开 Alt。')
+            return False
+        return True
+
+    def _map_right_click(self, x=None, y=None):
+        """已复核的地图坐标原地点击；跑圈和补点先移动，再检查修饰键。"""
+        if (x is None) != (y is None):
+            return False
+        if x is not None:
+            if not self._ground_input_allowed() or self.human_move_cursor(*humanize.jitter_point(x, y)) is False:
+                return False
+        with self._input_lock:
+            if not self._ground_input_allowed() or not self._plain_map_input_allowed():
+                return False
+            return self.human_click(move=False, button='right') is not False
+
     def _ground_press(self, key):
-        if self._ground_input_allowed():
-            self.human_key_tap(key)
+        if not self._ground_input_allowed() or (key == 'delete' and not self._plain_map_input_allowed()):
+            return False
+        self.human_key_tap(key)
+        return True
 
     def _ground_press_twice(self, key):
         """连按两次：两次之间的间隔随机，避免等距敲击。"""
@@ -1182,15 +1203,22 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 return False
         frame, current = self.capture_game_screen()
         if frame is None or current != info:
+            if button == 'right':
+                print('地图标点：复核截图失败或窗口位置已变化。')
             return False
         fresh = resolve(frame, current)
         if not fresh or fresh[0] != action[0] or math.dist(fresh[1], action[1]) > 5:
             return False
         with self._input_lock:
-            if not self._ground_input_allowed() or math.dist(win32gui.GetCursorPos(), point) > 5:
+            if not self._ground_input_allowed():
+                return False
+            offset = math.dist(win32gui.GetCursorPos(), point)
+            if offset > 5:
+                if button == 'right':
+                    print(f'地图标点：光标偏离目标 {offset:.1f} 像素，取消点击。')
                 return False
             if button == 'right':
-                return self.human_click(move=False, button='right') is not False
+                return self._map_right_click()
             return self.human_click(move=False) is not False
 
     def _click_training(self, action, info):

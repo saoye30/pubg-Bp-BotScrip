@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch, call
 
 import cv2
 import numpy as np
+import win32con
 
 from logic.bot import PUBGSmartMarkerV9
 
@@ -28,6 +29,48 @@ class GroundSafetyTests(unittest.TestCase):
         self.focus = self.enterContext(patch('logic.bot.win32gui.SetForegroundWindow'))
         self.enterContext(patch('logic.bot.win32api.SetCursorPos'))
         self.enterContext(patch('builtins.print'))
+
+    def test_alt_blocks_map_delete_and_right_click_without_releasing_user_keys(self):
+        bot = self.bot
+        bot.human_key_tap = Mock()
+        bot.human_click = Mock()
+        with patch('logic.bot.win32api.GetAsyncKeyState', return_value=-32768) as state:
+            self.assertFalse(bot._ground_press('delete'))
+            self.assertFalse(bot._map_right_click())
+            self.assertEqual(state.call_args_list, [call(win32con.VK_MENU)] * 2)
+        bot.human_key_tap.assert_not_called()
+        bot.human_click.assert_not_called()
+        self.up.assert_not_called()
+        self.down.assert_not_called()
+
+    def test_map_click_checks_alt_after_move_and_ignores_released_alt(self):
+        bot = self.bot
+        bot.human_click = Mock()
+        with patch('logic.bot.win32api.GetAsyncKeyState', return_value=0) as state:
+            def hold_alt(*args):
+                state.return_value = 0x8000
+            bot.human_move_cursor = Mock(side_effect=hold_alt)
+            self.assertFalse(bot._map_right_click(300, 400))
+            bot.human_click.assert_not_called()
+            state.return_value = 1  # 仅低位记录曾经按过，现在已松开。
+            self.assertTrue(bot._map_right_click())
+        bot.human_click.assert_called_once_with(move=False, button='right')
+
+    def test_verified_map_action_stops_if_alt_pressed_during_hover(self):
+        bot = self.bot
+        bot._wait_while_running = Mock(return_value=True)
+        bot.human_click = Mock()
+        action, info = ('房区', (900, 480)), {'map_offset': (435, 15)}
+        bot.capture_game_screen = Mock(return_value=(object(), info))
+        with patch('logic.bot.win32api.GetAsyncKeyState', return_value=0) as state, \
+                patch('logic.bot.screen_point', return_value=action[1]), \
+                patch('logic.bot.win32gui.GetCursorPos', return_value=action[1]):
+            def verify(frame, current):
+                state.return_value = 0x8000
+                return action
+            self.assertFalse(bot._click_verified_action(action, info, verify, direct=True, button='right'))
+        bot.human_click.assert_not_called()
+        self.mouse.assert_not_called()
 
     def test_pause_releases_only_held_keys(self):
         self.bot._set_ground_key('w', True)

@@ -241,8 +241,8 @@ class TrainingMap(LandingMap):
             return None
         # 先保留已验证的初标。否则图钉若尚未消失，会挡住待核验的屋顶。
         recheck = route.coarse and route.waypoint is not None
-        if not recheck:
-            self.bot._ground_press('delete')
+        if not recheck and self.bot._ground_press('delete') is False:
+            return None
         center = (540, 540)
         if not self._wheel(info, center, -12):
             return None
@@ -274,7 +274,8 @@ class TrainingMap(LandingMap):
             print(f'训练岛：全图无法确认原屋顶 {world}，放大复核初标。')
         elif recheck:
             # 本次全图复核才发现已经接近，需要清除原标再放大精标。
-            self.bot._ground_press('delete')
+            if self.bot._ground_press('delete') is False:
+                return None
         # 全图只提供放大锚点。失败时由调用端统一关图和计次。
         base_scale = self.view.transform.diagonal()
         steps = 3

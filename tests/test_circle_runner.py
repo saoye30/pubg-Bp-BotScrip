@@ -38,7 +38,7 @@ class CircleRunnerTests(unittest.TestCase):
         with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=100.0):
             self.assertFalse(runner.tick(100.0))   # 第一次只是确认圈外 1/2
             self.assertTrue(runner.tick(100.0))    # 第二次确认后执行进圈
-        bot._human_click.assert_called_with(1400, 900, button='right')
+        bot._map_right_click.assert_called_with(1400, 900)
         bot._human_key_hold.assert_called_with('m', unittest.mock.ANY)
         bot.compass_align.assert_called_once()
         self.assertEqual(runner.outside, 0)
@@ -65,7 +65,7 @@ class CircleRunnerTests(unittest.TestCase):
         runner = CircleRunner(bot)
         self.assertFalse(runner.tick(50, shelter=True))
         self.assertFalse(runner.tick(65, shelter=True))
-        bot._human_click.assert_not_called()
+        bot._map_right_click.assert_not_called()
 
     def test_player_inside_waits_without_actions(self):
         frame = map_frame(player=(964, 540))
@@ -73,7 +73,7 @@ class CircleRunnerTests(unittest.TestCase):
         runner = CircleRunner(bot, interval=0, run_seconds=0)
         with patch('core.circle_runner.time.sleep'), patch('core.circle_runner.time.monotonic', return_value=100.0):
             self.assertFalse(runner.tick(100.0))
-        bot._human_click.assert_not_called()
+        bot._map_right_click.assert_not_called()
         bot.compass_align.assert_not_called()
 
     def test_circle_loop_disabled_skips(self):

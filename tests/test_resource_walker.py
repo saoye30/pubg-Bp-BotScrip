@@ -65,7 +65,7 @@ class ResourceWalkerTests(unittest.TestCase):
         bot.human_key_tap.assert_not_called()
         # 点位地图坐标 + map_offset(420,0) -> 虚拟客户区 (920, 500)
         bot.virtual_to_real_screen.assert_any_call(920, 500, unittest.mock.ANY)
-        bot._human_click.assert_called_with(920, 500, button='right')
+        bot._map_right_click.assert_called_with(920, 500)
         bot.compass_align.assert_called_once()
         self.assertEqual(walker.executed, {2})
 
@@ -101,7 +101,7 @@ class ResourceWalkerTests(unittest.TestCase):
         with patch('core.resource_walker.find_player_centroid', return_value=None):
             self.assertFalse(walker.tick())
         self.assertEqual(bot._human_key_hold.call_count, 2)
-        bot._human_click.assert_not_called()
+        bot._map_right_click.assert_not_called()
         self.assertFalse(walker.executed)
 
     def test_failed_mark_or_alignment_does_not_run_or_consume_point(self):
@@ -111,7 +111,7 @@ class ResourceWalkerTests(unittest.TestCase):
                 if failure == 'coords':
                     bot.virtual_to_real_screen.side_effect = lambda *args: (None, None)
                 elif failure == 'click':
-                    bot._human_click.return_value = False
+                    bot._map_right_click.return_value = False
                 else:
                     bot.compass_align.return_value = False
                 walker = ResourceWalker(bot, interval=0, run_seconds=0)
@@ -162,7 +162,7 @@ class ResourceWalkerTests(unittest.TestCase):
         walker.record_inventory(Inventory(None, ()))
         self.assertTrue(walker.tick())
         self.assertTrue(walker.screen_changed)
-        bot._human_click.assert_called_once_with(920, 500, button='right')
+        bot._map_right_click.assert_called_once_with(920, 500)
         self.assertFalse(walker.tick())
         self.assertFalse(walker.screen_changed)
         bot.capture_game_screen.assert_called_once()

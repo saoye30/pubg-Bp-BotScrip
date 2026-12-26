@@ -107,6 +107,7 @@ class TrainingMapFlowTests(unittest.TestCase):
         from core.strategy import StrategySettings
         from logic.bot import PUBGSmartMarkerV9
         bot = self.bot = PUBGSmartMarkerV9.__new__(PUBGSmartMarkerV9)
+        bot._key_down = Mock(return_value=False)
         bot.strategy = StrategySettings(training_area='城镇房区')
         bot._input_lock = RLock()
         bot._ground_input_allowed = Mock(return_value=True)

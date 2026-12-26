@@ -145,7 +145,7 @@ class ResourceWalker:
         x, y = self.bot.virtual_to_real_screen(*point, info)
         if x is None or y is None or self._stopped():
             return False
-        return self.bot._human_click(x, y, button='right') is not False and self._wait(0.4)
+        return self.bot._map_right_click(x, y) and self._wait(0.4)
 
     def _run(self):
         return (run_with_obstacles(self.bot, self._set_move, self.run_seconds)

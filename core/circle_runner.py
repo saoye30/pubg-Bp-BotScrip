@@ -170,7 +170,7 @@ class CircleRunner:
         x, y = self.bot.virtual_to_real_screen(*map_to_virtual(info, *target), info)
         if x is None or y is None or self._stopped() or not self.bot._ground_input_allowed():
             return False
-        return self.bot._human_click(x, y, button='right') is not False and self._wait(.4)
+        return self.bot._map_right_click(x, y) and self._wait(.4)
 
     def _stand_up(self):
         # 原版 circle_stand_up_before_run：先空格起身

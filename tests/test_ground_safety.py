@@ -3,6 +3,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch, call
 
+import cv2
 import numpy as np
 
 from logic.bot import PUBGSmartMarkerV9
@@ -255,6 +256,30 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertIsNone(bot.initial_target_coords)
         self.assertEqual(bot.current_target_id, 82)
         self.down.assert_any_call('w')
+
+    def test_landing_distance_uses_nearby_disk_not_capture_center(self):
+        bot = self.bot
+        bot.mm_offset_x, bot.mm_offset_y, bot.mm_size_adjust = -25, -10, 0
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        radar = frame[596:1049, 1442:1895]
+        cv2.circle(radar, (215, 224), 9, (0, 230, 255), -1)
+        pin = np.zeros((21, 21, 3), np.uint8)
+        cv2.circle(pin, (10, 8), 6, (0, 230, 255), 1)
+        cv2.line(pin, (10, 14), (10, 19), (0, 230, 255), 1)
+        radar[187:208, 196:217] = pin
+        bot.radar_templates = [dict(template=pin, mask=None)]
+        self.assertAlmostEqual(bot.get_radar_distance(frame), 35.23, places=2)  # 飞行保持原算法
+        self.assertAlmostEqual(bot.get_radar_distance(frame, landing=True), 28.46, places=2)
+        cv2.circle(radar, (230, 245), 9, (0, 230, 255), -1)
+        self.assertAlmostEqual(bot.get_radar_distance(frame, landing=True), 35.23, places=2)
+
+    def test_landed_at_jump_does_not_walk_before_zoom(self):
+        self.bot.initial_target_coords = (285, 679)
+        with patch('logic.bot.LandingMap.remark', return_value=None) as mark:
+            self.run_frames([0, 1, 2, 3], training=False, compass=[960]*4, distances=[28]*4)
+        mark.assert_called_once()
+        self.assertTrue(self.bot.get_radar_distance.call_args_list[0].kwargs['landing'])
+        self.down.assert_not_called()
 
     def test_landing_inside_old_radius_walks_toward_pin_before_refining(self):
         self.bot.initial_target_coords = (629, 636)

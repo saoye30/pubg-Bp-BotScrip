@@ -110,6 +110,37 @@ def draw_offset_player(frame, center, *, dx=-5, radius=8, digit=False):
 
 
 class NumberedPlayerTests(unittest.TestCase):
+    def _split_player_frame(self, center):
+        frame = np.zeros((80, 100, 3), np.uint8)
+        cv2.circle(frame, center, 9, (0, 230, 245), -1)
+        # 顶部约 1/4 处切断两行，留下 19×13 的主体，宽高比超过 1.25。
+        y = center[1]
+        frame[y-5:y-3] = 0
+        return frame
+
+    def test_split_player_disk_locates_original_center(self):
+        center = (36, 48)
+        frame = self._split_player_frame(center)
+        actual = player_position(frame)
+        self.assertIsNotNone(actual)
+        self.assertLessEqual(math.dist(actual, center), 2, actual)
+
+    def test_split_player_disk_and_second_player_are_ambiguous(self):
+        frame = self._split_player_frame((36, 48))
+        cv2.circle(frame, (75, 40), 9, (0, 230, 245), -1)
+        self.assertIsNone(player_position(frame))
+
+    def test_flat_rectangle_is_not_a_player(self):
+        frame = np.zeros((80, 100, 3), np.uint8)
+        frame[45:58, 27:46] = (0, 230, 245)
+        self.assertIsNone(player_position(frame))
+
+    def test_hollow_pin_is_not_a_player(self):
+        frame = np.zeros((80, 100, 3), np.uint8)
+        cv2.circle(frame, (36, 40), 8, (0, 230, 245), 2)
+        cv2.line(frame, (36, 48), (36, 55), (0, 230, 245), 2)
+        self.assertIsNone(player_position(frame))
+
     def test_offset_number_ring_locates_disk_center(self):
         center = (36, 48)
         for dx, radius in ((-5, 8), (-4, 9)):
@@ -219,8 +250,69 @@ class MapReplayTests(unittest.TestCase):
         self.assertEqual(self.flow.remark(route).world, (620, 540))
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
 
+    def test_recovering_distant_pin_uses_post_delete_baseline(self):
+        route = HouseRoute.from_jump((620, 540), 0)
+        self.assertFalse(route.follow(8, None, False))
+        marked = self.base.copy()
+        cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in
+            (marked, marked, self.base, marked, marked)]
+        self.assertEqual(self.flow.remark(route).world, (620, 540))
+        self.bot._click_verified_action.assert_called_once()
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
+
     def test_open_delete_zoom_confirm_restore_close(self):
         self._assert_zoom_and_mark()
+
+    def test_pin_over_split_disk_zooms_at_verified_jump(self):
+        # 全图上的图钉压住圆盘顶部，放大后能够分开。先核实圆盘再删标。
+        self.base[520:560, 930:990] = 0
+        cv2.circle(self.base, (962, 541), 9, (0, 230, 255), -1)
+        cv2.circle(self.base, (960, 528), 6, (0, 230, 255), 1)
+        self.base[536:538, 940:980] = 0
+        self._assert_zoom_and_mark()
+
+    def test_failed_overview_preserves_jump_and_schedules_one_recheck(self):
+        route = HouseRoute.from_jump((540, 540), 0)
+        self.assertTrue(route.follow(0, 28, True))
+        self.assertFalse(route.follow(.7, 28, True))
+        blank = self.base.copy()
+        blank[500:580, 920:1000] = 0
+        self.bot.capture_game_screen.return_value = (blank, self.info)
+        for now in (1, 4, 7, 22):
+            self.assertTrue(route.due(now))
+            self.assertIsNone(self.flow.remark(route))
+            route.marked(None, now)
+            self.assertFalse(route.active)
+            if now == 7:
+                self.assertFalse(route.due(21.9))
+        self.assertFalse(route.due(1000))
+        self.assertEqual(route.waypoint, (540, 540))
+        self.assertNotIn(call('delete'), self.bot._ground_press.call_args_list)
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12]*4)
+        self.bot._click_verified_action.assert_not_called()
+
+    def test_recheck_finds_overlapping_jump_and_resumes_only_on_new_roof_pin(self):
+        route = HouseRoute.from_jump((540, 540), 0)
+        route.follow(0, 28, True)
+        route.follow(.7, 28, True)
+        ambiguous = self.base.copy()
+        cv2.circle(ambiguous, (1050, 520), 10, (0, 220, 255), -1)
+        self.bot.capture_game_screen.return_value = (ambiguous, self.info)
+        for now in (1, 4, 7):
+            route.marked(self.flow.remark(route), now)
+        self.assertNotIn(call('delete'), self.bot._ground_press.call_args_list)
+        self.assertTrue(route.due(22))
+        marked = self.detail.copy()
+        cv2.circle(marked, (1053, 539), 7, (0, 245, 245), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in
+            (self.base, self.base, self.detail, marked, marked, self.base)]
+        route.marked(self.flow.remark(route), 23)
+        self.assertIn(call(self.info, (540, 540), 6), self.wheel.call_args_list)
+        self.assertFalse(route.coarse)
+        self.assertTrue(route.active)
+        self.assertNotEqual(route.waypoint, (540, 540))
+        self.bot._click_verified_action.assert_called_once()
 
     def test_offset_number_ring_allows_zoom_and_mark(self):
         for frame in (self.base, self.detail):
@@ -269,7 +361,7 @@ class MapReplayTests(unittest.TestCase):
         cv2.circle(self.base, (1050, 520), 10, (0, 220, 255), -1)
         self.assertIsNone(self.replay(self.base, self.base, self.base))
         self.bot._click_verified_action.assert_not_called()
-        self.bot._ground_press.assert_called_with('m')
+        self.bot._ground_press.assert_called_once_with('m')
 
     def test_no_map_no_delete_or_scroll(self):
         self.assertIsNone(self.replay(*([self.ground]*7)))

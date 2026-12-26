@@ -9,7 +9,7 @@ import win32con
 import win32gui
 
 from core.display import map_to_virtual, map_view
-from core.map_vision import player_position
+from core.map_vision import player_candidates, player_position
 
 
 @dataclass(frozen=True)
@@ -294,17 +294,28 @@ class LandingMap:
         center = (bot.MAP_SIZE // 2,) * 2
         zoomed = False
         try:
-            bot._ground_press('delete')
             if not self._wheel(info, center, -12):
                 return None
             base, current = self._sample(.35)
-            origin = player_position(base) if base is not None and current == info else None
-            if origin is None:
-                print('落地：未确认唯一玩家图标，未放大、未标点。')
+            if base is None or current != info or not self._ready():
                 return None
+            players = player_candidates(base)
+            route.overview_failed = len(players) != 1
+            if route.overview_failed:
+                print(f'落地：全图玩家候选 {len(players)} 个，保留原标，不放大、不点击。')
+                return None
+            origin = players[0]
+            # 图钉可能正压在玩家上。只有唯一定位后才能清标，不能把原标坐标当作玩家。
+            bot._ground_press('delete')
             if route.coarse:
                 # 丢标不等于到达。全图确认仍在远处时只恢复原跳伞区域标。
                 if math.dist(origin, route.waypoint) > 24:
+                    # 清标前的全图不能用作新增黄标的计数基线。
+                    if yellow_count(base, route.waypoint) >= 25:
+                        base, current = self._sample(.16)
+                        fresh = player_position(base) if base is not None and current == info else None
+                        if fresh is None or math.dist(fresh, origin) > 3:
+                            return None
                     target = House(route.waypoint, route.waypoint)
                     return target if self._mark(base, info, target) else None
                 route.begin_detail()
@@ -358,6 +369,7 @@ class HouseRoute:
         self.coarse_radius = 65
         self.detail_steps = 6
         self.retry_jump = False
+        self.overview_failed = False
         self.area = None
         self.waypoint = jump
         self.coarse_mark = None  # 选中的候选屋顶不一定已成功打过初标。
@@ -413,12 +425,13 @@ class HouseRoute:
 
     def _schedule_recheck(self, now):
         # 首次精标连续失败，只额外复核一次跳伞区域。重新核验玩家，远处须重新打标。
-        if self.retry_jump and not self.coarse and self.detail_steps == 3:
+        if self.retry_jump and (self.overview_failed or (not self.coarse and self.detail_steps == 3)):
             self.retry_jump = False
             self.coarse = True
             self.remaining = 1
             self.retry_at = now + 15
-            self.detail_steps = 5
+            if not self.overview_failed:
+                self.detail_steps = 5
             print('导航：落地精标失败，停步等待 15 秒后重新核对玩家与原区域标距离。')
             return True
         # 训练岛仅为已确认且尚未完成精标的同一栋房屋安排额外复核。
@@ -437,6 +450,7 @@ class HouseRoute:
         self.active = False
         self.retry_at = now + 3
         if target is not None:
+            self.overview_failed = False
             self.waypoint = target.world
             self.coarse_mark = target.world if self.coarse else None
             if not self.coarse:

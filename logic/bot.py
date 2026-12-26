@@ -49,6 +49,7 @@ from core.buildings import facade, indoors
 from core.ground import (DoorEntry, DoorPrompt, LocalRoute, ShelterExit, door_candidate,
                          ground_level_doors, marked_entrance)
 from core.landing_map import HouseRoute, LandingMap
+from core.map_vision import player_position
 from core.damage import DamageGate, read_settlement
 from core.observer import MODELS, Observer
 from core.daily_supply import DailySupplyGate, DailySupplyRunner
@@ -235,7 +236,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 roi = frame
         return cv2.minMaxLoc(cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED))[1]
 
-    def get_radar_distance(self, game_img, *, training=False):
+    def get_radar_distance(self, game_img, *, training=False, landing=False):
         if training:
             return training_radar_distance(game_img, self.radar_templates)
         if game_img is None: return None
@@ -278,6 +279,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             target_x = best_loc[0] + tw // 2
             target_y = best_loc[1] + th // 2
             dist = math.hypot(target_x - user_x, target_y - user_y)
+            if landing and dist <= 65:
+                # 截图框中心可能偏离实际圆盘十余像素，重叠落地时不为这段误差继续走。
+                player = player_position(minimap)
+                if player is not None and math.dist(player, (user_x, user_y)) <= 20:
+                    return math.dist(player, (target_x, target_y))
             return dist
         return None
 
@@ -2187,7 +2193,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                 if bot_state == "COMPASS_RUSH":
                     # 两次跟标都要连续测距。精标还需先对准，避免在多栋楼之间选错入口。
-                    dist = None if training and houses is None else self.get_radar_distance(game_img, training=training)
+                    landing = not training and houses is not None and houses.coarse and houses.retry_jump
+                    dist = None if training and houses is None else self.get_radar_distance(
+                        game_img, training=training, landing=landing)
                     if training and houses is not None and houses.active and captured_at >= next_distance_log:
                         reading = '未知' if dist is None else f'{dist:.1f} 像素'
                         stage = '初标' if houses.coarse else '精标'

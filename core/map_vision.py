@@ -40,6 +40,25 @@ def _numbered_player(mask, x, y, w, h):
         return cx, y + h - (d + 1) / 2
 
 
+def _split_player(mask, x, y, w, h):
+    """黄标压住圆盘上部时，仅在实心下半块正上方尝试接回一两行断口。"""
+    top = y + h - w
+    if top < 0:
+        return None
+    disk = mask[top:y+h, x:x+w]
+    # 必须有独立的上弧，不能把孤立的扁色块当成圆盘。
+    if cv2.countNonZero(disk[:w-h-1]) < .5 * w:
+        return None
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))
+    joined = cv2.morphologyEx(disk, cv2.MORPH_CLOSE, kernel) != 0
+    edge = w // 5
+    if (joined[w-h-1].mean() < .35 or not .60 <= joined.mean() <= .90
+            or joined[w//3:2*w//3, w//3:2*w//3].mean() < .75
+            or joined[:edge].mean() > .80 or joined[-edge:].mean() > .80):
+        return None
+    return x + (w - 1) / 2, top + (w - 1) / 2
+
+
 def player_candidates(image):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (21, 135, 135), (36, 255, 255))
@@ -47,7 +66,14 @@ def player_candidates(image):
     players = []
     for (x, y, w, h, area), center in zip(stats[1:], centers[1:]):
         if 10 <= w <= 32 and 10 <= h <= 32 and .78 <= w / h <= 1.25 and .58 <= area / (w * h) <= .93:
-            players.append(tuple(center))
+            # 粗边空心图钉的整体填充率也可能达标，仍要核实中心是实心的。
+            core = mask[y+h//3:y+h-h//3, x+w//3:x+w-w//3]
+            if (core != 0).mean() >= .60:
+                players.append(tuple(center))
+        elif 12 <= w <= 32 and 1.25 < w / h <= 1.6 and .60 <= area / (w * h) <= .93:
+            point = _split_player(mask, int(x), int(y), int(w), int(h))
+            if point is not None:
+                players.append(point)
         elif 12 <= w <= 32 and h > w:
             point = _numbered_player(mask, int(x), int(y), int(w), int(h))
             if point is not None:

@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.training_radar import is_yellow_pin, pin_at_roof, training_radar_distance
+from core.training_radar import is_yellow_pin, pin_at_roof, training_radar_distance, training_radar_offset
 
 
 YELLOW = (0, 230, 230)
@@ -34,6 +34,13 @@ class TrainingRadarTests(unittest.TestCase):
                 cv2.circle(self.frame, player, 1, (0, 0, 0), -1)
                 draw_pin(self.frame, *pin)
                 self.assertAlmostEqual(self.distance(), math.dist(player, pin), delta=1)
+
+    def test_roof_bearing_uses_tip_not_center_and_requires_unique_marker(self):
+        cv2.circle(self.frame, (1760, 920), 9, YELLOW, -1)
+        draw_pin(self.frame, 1742, 910)
+        self.assertEqual(training_radar_offset(self.frame, self.templates, roof=True), (-18, 0))
+        draw_pin(self.frame, 1680, 832)
+        self.assertIsNone(training_radar_offset(self.frame, self.templates, roof=True))
 
     def test_offset_team_number_does_not_shift_player_or_count_as_pin(self):
         cv2.circle(self.frame, (1755, 908), 6, YELLOW, 2)

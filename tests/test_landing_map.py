@@ -491,15 +491,81 @@ class MapReplayTests(unittest.TestCase):
 
 
 class HouseRouteTests(unittest.TestCase):
-    def test_lost_arrived_and_stalled_do_not_loop(self):
+    def test_visible_coarse_and_fine_pins_have_no_follow_deadline(self):
+        for coarse in (True, False):
+            route = HouseRoute(coarse=coarse)
+            route.remaining = 1
+            route.marked(House((500, 600), (320, 340)), 0.)
+            for now, distance in [(0, 180), (55, 132), (85, 102), (180, 80), (200, 80), (300, None)]:
+                self.assertTrue(route.follow(now, distance, True))
+                self.assertFalse(route.due(now))
+                self.assertFalse(route.at_house)
+            self.assertTrue(route.follow(301, 18, True))
+            self.assertFalse(route.follow(302, 17, True))
+            self.assertEqual(route.at_house, not coarse)
+            self.assertEqual(route.due(302), coarse)
+
+    def test_corner_without_visual_or_pin_stops_then_resumes_same_side(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        self.assertEqual(search.step(1, 1920, 1080, 960, None, None, (4, 0)), (0, 's', False))
+        self.assertEqual(search.step(2, 1920, 1080, None, None, None, None), (None, None, False))
+        self.assertEqual(search.step(3, 1920, 1080, 540, None, None, (0, -11)), (-420, None, False))
+        self.assertEqual(search.step(4, 1920, 1080, 960, None, None, (0, -12)), (0, None, True))
+        self.assertEqual(search.step(5, 1920, 1080, 960, None, None, (0, -18)), (0, 'w', True))
+
+    def test_backing_against_an_obstacle_switches_to_sideways_view(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        for t, expected in [(0, (0, 's', False)), (1, (0, 's', False)), (2, (0, None, True))]:
+            self.assertEqual(search.step(t, 1920, 1080, 960, None, None, (4, 0)), expected)
+
+    def test_wall_scale_controls_standoff_even_when_roof_is_off_center(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        wall = dict(x=960, h=800)
+        self.assertEqual(search.step(1, 1920, 1080, 960, wall, None, (16, 0)), (0, 's', False))
+        wall['h'] = 520
+        self.assertEqual(search.step(2, 1920, 1080, 960, wall, None, (18, 0)), (0, None, True))
+        self.assertEqual(search.step(3, 1920, 1080, 960, None, None, None), (0, None, True))
+        self.assertEqual(search.step(7, 1920, 1080, 960, None, None, None), (None, None, False))
+
+    def test_door_takes_priority_and_keeps_approaching_while_it_grows(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        search.step(1, 1920, 1080, 960, None, None, (11, 0))
+        wall = dict(x=920, h=820)
+        door = dict(x=1170, h=150, w=68)
+        self.assertEqual(search.step(2, 1920, 1080, 960, wall, door, (10, 0)), (210, None, False))
+        for t, h in [(3, 180), (4, 270), (6, 400), (8, 680)]:
+            door.update(x=969, h=h)
+            self.assertEqual(search.step(t, 1920, 1080, 960, wall, door, (4, 0)), (9, 'w', False))
+        # 顶住假门未再接近，也没提示：重新拉开观察距离，不再周期性地扑向同一扇窗。
+        self.assertEqual(search.step(11, 1920, 1080, 960, wall, door, (4, 0)), (0, 's', False))
+        self.assertEqual(search.step(15, 1920, 1080, 960, None, door, (12, 0)), (0, None, True))
+        other = dict(x=650, h=190, w=95)
+        self.assertEqual(search.step(16, 1920, 1080, 960, None, other, (12, 0)), (-310, None, False))
+        self.assertTrue(search.approaching)
+
+    def test_perimeter_counts_net_turn_not_back_and_forth_or_bad_readings(self):
+        from core.landing_map import EntranceSearch
+        search = EntranceSearch(0.)
+        for offset in [(8, 0), (6, -6), (8, 0), (-8, 0), None, (1, 0), (90, 0)] * 4:
+            self.assertFalse(search.lap_complete(offset))
+        for offset in [(8, 0), (6, -6), (0, -8), (-6, -6), (-8, 0), (-6, 6), (0, 8), (6, 6)]:
+            self.assertFalse(search.lap_complete(offset))
+        self.assertTrue(search.lap_complete((8, 0)))
+
+    def test_lost_pin_still_rechecks_with_bounded_retries(self):
         route = HouseRoute((100, 100))
-        for index, (distance, visible, timeout) in enumerate([(None, False, 7), (None, True, 55), (80, True, 14)]):
+        for index in range(3):
             now = 60 * index
             self.assertTrue(route.due(now))
             route.marked(House((320, 240), (200, 200+index*20)), now)
-            self.assertTrue(route.follow(now, distance, visible))
-            self.assertFalse(route.follow(now+timeout, distance, visible))
-            self.assertFalse(route.follow(now+timeout+1, 50, True))
+            self.assertTrue(route.follow(now, 80, True))
+            self.assertTrue(route.follow(now+6, None, False))
+            self.assertFalse(route.follow(now+7, None, False))
+            self.assertFalse(route.follow(now+8, 50, True))
         self.assertFalse(route.due(1000))
         self.assertEqual(len(route.excluded), 4)
 

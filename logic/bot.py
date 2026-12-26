@@ -59,7 +59,7 @@ from core.damage_mode import CLASS_BODY, DamageRunner, OnnxHeadBodyDetector
 from core.prestart import PreStartSetup
 from core.training import TrainingVision
 from core.training_map import TrainingMap, TrainingMapVision, scene_pin_x
-from core.training_radar import training_radar_distance
+from core.training_radar import training_radar_distance, training_radar_offset
 from core.lobby import LobbyModeVision, LobbyTabs, MODE_LABELS, read_map_name, ready_status
 from core.activity import ActivityPopup
 from core.party import PartyVision
@@ -239,6 +239,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
     def get_radar_distance(self, game_img, *, training=False, landing=False):
         if training:
             return training_radar_distance(game_img, self.radar_templates)
+        offset = self._radar_offset(game_img, landing=landing)
+        return math.hypot(*offset) if offset is not None else None
+
+    def _radar_offset(self, game_img, *, landing=False, roof=False):
+        """地面近标以玩家圆点校正；绕楼用图钉尖端而非悬在屋顶上方的图标中心。"""
         if game_img is None: return None
         h_real, w_real = game_img.shape[:2]
         base_size = int(h_real * 0.42)
@@ -279,12 +284,17 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             target_x = best_loc[0] + tw // 2
             target_y = best_loc[1] + th // 2
             dist = math.hypot(target_x - user_x, target_y - user_y)
-            if landing and dist <= 65:
-                # 截图框中心可能偏离实际圆盘十余像素，重叠落地时不为这段误差继续走。
+            if (landing or roof) and dist <= 65:
                 player = player_position(minimap)
                 if player is not None and math.dist(player, (user_x, user_y)) <= 20:
-                    return math.dist(player, (target_x, target_y))
-            return dist
+                    user_x, user_y = player
+                elif roof:
+                    return None  # 不以偏移的搜索框中心累计绕行角度
+            if roof:
+                if dist > 65:
+                    return None
+                target_y = best_loc[1] + th - 1
+            return target_x - user_x, target_y - user_y
         return None
 
     def _release_ground_keys(self):
@@ -1532,6 +1542,45 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             self._release_ground_keys()
             is_sprinting = False
 
+        def move_ground(*desired):
+            # 切换方向先松开不再使用的键，尤其不能按着 S 翻越或横移着对门。
+            nonlocal is_sprinting
+            for key in ('shift', 'ctrl', 'w', 's', 'a', 'd'):
+                if key not in desired:
+                    set_key(key, False)
+            for key in desired:
+                if key:
+                    set_key(key, True)
+            is_sprinting = False
+
+        def recover(frame, now, moving, *, stuck=False, allow_vault=True):
+            """脱困中也每帧复查方向及交互；返回 True 时本帧不再执行正常导航。"""
+            action = route.update(frame, now, moving or bool(route.until), stuck=stuck, allow_vault=allow_vault)
+            if action is None:
+                return False
+            if action == 'blocked':
+                stop_all()
+                print('跑图：后退并尝试脱困后仍受阻，已暂停，请调整方向后按 HOME。')
+                if self.running and not self.is_paused:
+                    self.toggle_pause()
+                return True
+            if houses is not None and houses.active and action in ('vault', 'resume'):
+                houses.restart_progress(now)
+            # 先松开反向键。恢复时由本帧导航重新决定方向和是否疾跑，不盲目按 Shift+W。
+            key = {'back': 's', 'vault': 'w', 'resume': None}.get(action, action)
+            if action == 'resume':
+                move_ground()
+                print('跑图：脱困动作结束，重新跟随原目标。')
+                return False
+            if not keys_pressed[key]:
+                print('跑图：' + {'s': '前方受阻，先后退观察左右通路。', 'a': '向左绕行。',
+                                 'd': '向右绕行。', 'w': '尝试向前翻越低障碍。'}[key])
+            move_ground(key)
+            if action == 'vault' and keys_pressed['w'] and not self.check_interrupt():
+                self._ground_press('space')
+            time.sleep(.035)
+            return True
+
         # ---- 类人镜头控制器（按用途分参数，各自维护节奏/死区/残余误差） ----
         compass_aim = HumanAim(gain=0.6, deadzone=9.0, max_step=190.0,
                                latency=(0.15, 0.28), tick=(0.11, 0.22), noise=1.5)
@@ -1601,6 +1650,20 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         next_distance_log = 0.
         engagement_interval = .008 if training else .025
         previous_pin = None
+
+        def marker_x(frame, distance):
+            nonlocal previous_pin
+            x = self.find_target_on_compass(frame)
+            # 训练岛只在小地图有测距、连续两帧场景图钉一致时补偿罗盘。
+            if (x is None and training and houses is not None and (houses.active or houses.at_house)
+                    and distance is not None and math.isfinite(distance) and distance >= 0):
+                pin = scene_pin_x(frame)
+                if pin is not None:
+                    previous_pin = (captured_at, pin)
+                    if last_pin and 0 < captured_at-last_pin[0] <= .45 and abs(pin-last_pin[1]) <= 80:
+                        return pin
+            return x
+
         combat_frame = None
         bag_retry_at = None
         if training:
@@ -1749,7 +1812,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         continue
 
                 if (houses is not None and houses.at_house and room is None and entry is None
-                        and captured_at >= houses.entry_until):
+                        and not confirming_push and captured_at >= houses.entry_until):
                     stop_all()
                     houses.finish_house(captured_at)
                     bot_state = 'COMPASS_RUSH'
@@ -2049,7 +2112,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             print(f'靶场：{status}，本帧人物候选 {len(people)}；需连续确认并对准才点射。')
                             next_status = captured_at + 4
                         engaged = not use_damage_mode and solo.engage(people, game_img.shape, captured_at, stop_all)
-                        if engaged and training and houses is not None and room is None:
+                        if engaged and houses is not None and room is None:
                             combat_frame = captured_at
                         if engaged or bot_state == 'AFK':
                             # 接管镜头后不再跑建筑模型；人物框只用于调试显示。
@@ -2145,15 +2208,41 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if found:
                         toilet_box, valid_door_box = found
                         # 本次参考面只确认了建筑，不能把窗框当作入口。
-                        if (not valid_door_box and bot_state not in ('APPROACH_DOOR', 'CIRCLING')
+                        if (houses is None and not valid_door_box and bot_state not in ('APPROACH_DOOR', 'CIRCLING')
                                 and toilet_box['h'] >= h * .26):
                             stop_all()
                             circle_right = toilet_box['x'] >= center_x
                             circle_start = last_circle_pause_time = time.time()
                             bot_state = 'CIRCLING'
-                            print('识别到房屋侧墙，沿墙寻找一层入口。')
+                            print('识别到房屋侧墙，保持距离寻找一层入口。')
                 if captured_at < clear_door_until:
                     valid_door_box = toilet_box = None
+                if houses is not None and houses.at_house:
+                    # 精标路线每帧先查 F，再决定是否前进或横移。不要进入无标模式的
+                    # 长按顶门、丢框回罗盘或阻塞式绕桩，转角暂时丢框也保留本栋进度。
+                    offset = (training_radar_offset(game_img, self.radar_templates, roof=True) if training
+                              else self._radar_offset(game_img, roof=True))
+                    distance = math.hypot(*offset) if offset is not None else None
+                    pin = marker_x(game_img, distance)
+                    search = houses.search
+                    error, longitudinal, sideways = search.step(
+                        captured_at, w, h, pin, toilet_box, valid_door_box, offset)
+                    bot_state = 'CIRCLING' if search.circling else 'RUNNING'
+                    if error is None:
+                        stop_all()
+                    else:
+                        if search.approaching or longitudinal == 's':
+                            # 门出现时立即终止绕行脱困；后退定距不计为前进受阻。
+                            route.reset()
+                        elif recover(game_img, captured_at, keys_pressed['w'] or keys_pressed['d'],
+                                     allow_vault=False):
+                            continue
+                        last_offset = error
+                        steer(door_aim if search.approaching else visual_aim, error)
+                        walk = search.approaching and longitudinal == 'w'
+                        move_ground('ctrl' if walk else None, longitudinal, 'd' if sideways else None)
+                    time.sleep(.04)
+                    continue
                 if valid_door_box:
                     last_offset = valid_door_box['x'] - center_x
                 if toilet_box:
@@ -2188,40 +2277,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 # 🔄 状态机：导航与动作执行
                 # ==========================================
 
-                if bot_state in ('COMPASS_RUSH', 'RUNNING'):
-                    # 每帧重新看门、人物和停止信号；绕行不是阻塞式按键序列。
-                    # W 在后退和横移阶段必须松开，不能用它单独判断导航是否还在进行。
-                    navigating = is_sprinting and (keys_pressed['w'] or bool(route.until))
-                    action = route.update(game_img, time.monotonic(), navigating)
-                    if training and houses is not None and houses.active and action in ('vault', 'resume'):
-                        houses.restart_progress(captured_at)
-                    if action == 'vault':
-                        print('跑图：前方受阻，保持前进尝试翻越（空格键）。')
-                        self._ground_press('space')
-                        continue
-                    if action in ('back', 'a', 'd', 'resume'):
-                        target_key = {'back': 's', 'resume': 'w'}.get(action, action)
-                        if not keys_pressed[target_key]:
-                            print('跑图：' + {'s': '前方受阻，先后退。', 'a': '向左绕行。',
-                                           'd': '向右绕行。', 'w': '恢复前进。'}[target_key])
-                        for key in ('shift', 'w', 's', 'a', 'd'):
-                            if key != target_key:
-                                set_key(key, False)
-                        set_key(target_key, True)
-                        if action == 'resume':
-                            set_key('shift', True)
-                        time.sleep(.035)
-                        continue
-                    if action == 'blocked':
-                        stop_all()
-                        print('跑图：翻越、后退及两侧绕行后仍受阻，已暂停，请调整方向后按 HOME。')
-                        if self.running and not self.is_paused:
-                            self.toggle_pause()
+                if houses is None and bot_state in ('COMPASS_RUSH', 'RUNNING'):
+                    if recover(game_img, captured_at, keys_pressed['w']):
                         continue
 
                 if bot_state == "COMPASS_RUSH":
                     # 两次跟标都要连续测距。精标还需先对准，避免在多栋楼之间选错入口。
-                    landing = not training and houses is not None and houses.coarse and houses.retry_jump
+                    landing = not training and houses is not None and (not houses.coarse or houses.retry_jump)
                     dist = None if training and houses is None else self.get_radar_distance(
                         game_img, training=training, landing=landing)
                     if training and houses is not None and houses.active and captured_at >= next_distance_log:
@@ -2229,28 +2291,20 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         stage = '初标' if houses.coarse else '精标'
                         print(f'靶场：{stage}小地图距离 {reading}。')
                         next_distance_log = captured_at + 5
-                    tx_compass = self.find_target_on_compass(game_img)
-                    # 训练岛有时只在场景中显示图钉。仅补偿已验证的自动标点，
-                    # 同时要求小地图有测距、连续两帧位置一致，不能追单帧黄色亮斑。
-                    if (training and houses is not None and (houses.active or houses.at_house) and tx_compass is None
-                            and dist is not None and math.isfinite(dist) and dist >= 0):
-                        pin = scene_pin_x(game_img)
-                        if pin is not None:
-                            previous_pin = (captured_at, pin)
-                            if (last_pin and 0 < captured_at-last_pin[0] <= .45 and abs(pin-last_pin[1]) <= 80):
-                                tx_compass = pin
+                    tx_compass = marker_x(game_img, dist)
                     if houses is not None:
                         visible = tx_compass is not None
                         aligned = visible and abs(tx_compass - center_x) <= 60
-                        if houses.at_house:
-                            # 未看到门或外墙时只沿精标小步靠近，不能在楼下无标盲探。
-                            hold = not visible or dist is None or not 5 < dist <= 20
-                        else:
-                            following = houses.follow(captured_at, dist, visible, aligned=aligned)
-                            hold = not following or not visible or houses.near_since is not None
-                        if hold:
+                        following = houses.follow(captured_at, dist, visible, aligned=aligned)
+                        if not following or not visible or houses.near_since is not None:
                             stop_all()
                             time.sleep(.05)
+                            continue
+                        # 步行也需要脱困。先复核当前标点，丢标、到达或停止时绝不续按脱困键。
+                        moving = keys_pressed['w']
+                        progressing = houses.advanced and captured_at - houses.progress < 1.5
+                        if recover(game_img, captured_at, moving and not progressing,
+                                   stuck=moving and houses.stalled, allow_vault=aligned):
                             continue
                     if tx_compass is not None:
                         if training and not marker_logged:

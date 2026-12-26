@@ -268,7 +268,8 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.assertTrue(self.replay(*self.success()))
         route = self.bot._training_route
         now = route.started
-        self.assertFalse(route.follow(now + 15, None, True))
+        self.assertTrue(route.follow(now + 7, None, True))
+        self.assertFalse(route.follow(now + 15, None, False))
         route.marked(None, now + 16)
         route.marked(None, now + 20)
         self.assertFalse(route.due(now + 34.9))

@@ -196,6 +196,7 @@ class GroundSafetyTests(unittest.TestCase):
     def run_frames(self, times, *, training=True, boxes=(), compass=None, cursor=False, distances=None):
         bot = self.bot
         bot.yolo_model = Mock()
+        bot.radar_templates = []
         bot._detections = Mock(return_value=boxes)
         bot._interaction_score = Mock(return_value=0.)
         bot._load_img = Mock(return_value=None)
@@ -313,8 +314,10 @@ class GroundSafetyTests(unittest.TestCase):
         bot.radar_templates = [dict(template=pin, mask=None)]
         self.assertAlmostEqual(bot.get_radar_distance(frame), 35.23, places=2)  # 飞行保持原算法
         self.assertAlmostEqual(bot.get_radar_distance(frame, landing=True), 28.46, places=2)
+        self.assertEqual(bot._radar_offset(frame, roof=True), (-9, -17))
         cv2.circle(radar, (230, 245), 9, (0, 230, 255), -1)
         self.assertAlmostEqual(bot.get_radar_distance(frame, landing=True), 35.23, places=2)
+        self.assertIsNone(bot._radar_offset(frame, roof=True))
 
     def test_landed_at_jump_does_not_walk_before_zoom(self):
         self.bot.initial_target_coords = (285, 679)
@@ -379,17 +382,17 @@ class GroundSafetyTests(unittest.TestCase):
         self.down.assert_any_call('ctrl')
         self.assertEqual(route.excluded, [(650, 620)])
 
-    def test_training_detour_restarts_progress_not_total_timeout(self):
+    def test_training_detour_resumes_original_pin_without_total_timeout(self):
         from core.landing_map import HouseRoute
         route = self.bot._training_route = HouseRoute.from_waypoint((685, 706), 10.)
         self.bot.prepare_training_map = Mock(return_value=False)
-        with patch('logic.bot.LocalRoute.update', side_effect=[None, 'vault', 'back', 'a', 'resume', None, None]):
-            self.run_frames([10, 12, 13, 15, 15.1, 16, 17], compass=[960]*3, distances=[119, 122, 121])
+        with patch('logic.bot.LocalRoute.update', side_effect=[None, 'back', 'a', 'resume', None, None, None]):
+            self.run_frames([10, 12, 13, 15, 15.1, 16, 17], compass=[960]*7, distances=[119, 119, 120, 121, 122, 121, 121])
         self.bot.prepare_training_map.assert_not_called()
         self.assertTrue(route.active)
         self.assertEqual(route.closest, 122)
         self.assertEqual(route.started, 10.)
-        self.assertFalse(route.follow(65., 95, True))
+        self.assertTrue(route.follow(160., 95, True))
 
     def test_training_scene_pin_requires_radar_and_two_consistent_frames(self):
         from core.landing_map import HouseRoute
@@ -498,15 +501,89 @@ class GroundSafetyTests(unittest.TestCase):
         route = self.bot._training_route = HouseRoute()
         route.marked(House((582, 600), (680, 615)), 10.)
         self.bot.prepare_training_map = Mock(return_value=False)
-        with patch('logic.bot.facade', return_value=None), patch('logic.bot.indoors', return_value=True), \
+        with patch('logic.bot.training_radar_offset', return_value=(-12, 4)), \
+                patch('logic.bot.facade', return_value=None), patch('logic.bot.indoors', return_value=True), \
                 patch('core.buildings.indoors', return_value=True), patch('logic.bot.RoomInventory') as room:
-            self.run_frames([0, 1, 2, 3, 10, 19, 23, 24], distances=[17]*8, compass=[960]*8)
+            self.run_frames([0, 1, 2, 3, 4, 5, 6, 19, 23, 24, 45, 46], distances=[17]*12, compass=[960]*12)
         self.bot._interaction_score.assert_not_called()
         room.assert_not_called()
-        self.assertEqual(self.bot._detections.call_count, 4)
+        self.assertEqual(self.bot._detections.call_count, 8)
+        self.down.assert_any_call('d')
         self.bot.prepare_training_map.assert_called_once_with(route)
         self.assertEqual(route.excluded, [(680, 615)])
         self.assertFalse(route.at_house)
+
+    def test_orbit_releases_strafe_and_walks_to_door_before_f_appears(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        def frames():
+            yield from (0, 1, 2, 3)
+            self.assertTrue(self.bot._ground_keys['d'])
+            self.bot._detections.return_value = [(910, 420, 1010, 710, .94, 1)]
+            yield 4
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.assertFalse(self.bot._ground_keys['d'])
+            self.assertFalse(self.bot._ground_keys['s'])
+            self.assertNotIn(call('f', _pause=False), self.down.call_args_list)
+            yield 4.5
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 4.7
+        with patch('logic.bot.training_radar_offset', return_value=(-11, 0)), \
+                patch('logic.bot.facade', return_value=None), \
+                patch('logic.bot.DoorPrompt.read', side_effect=[None, None, 'push', 'push']):
+            self.run_frames(frames(), compass=[960]*5, distances=[17]*3)
+        self.assertEqual(self.down.call_args_list.count(call('f', _pause=False)), 1)
+
+    def test_sticky_door_box_cannot_cancel_lap_and_only_confirmed_push_opens(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        self.bot.prepare_training_map = Mock(return_value=False)
+        def replay():
+            yield from range(13)
+            self.assertTrue(self.bot._ground_keys['d'])
+            self.assertNotIn(call('f', _pause=False), self.down.call_args_list)
+            yield 13
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 13.2
+        with patch('logic.bot.DoorPrompt.read', side_effect=[None]*10 + ['push', 'push']):
+            self.run_frames(replay(), boxes=[(810, 210, 1110, 840, .91, 1)],
+                            distances=[12]*15, compass=[960]*15)
+        self.assertEqual(self.down.call_args_list.count(call('f', _pause=False)), 1)
+        self.bot.prepare_training_map.assert_not_called()
+
+    def test_lap_finishes_before_next_mark_and_releases_keys(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        offsets = [(11, 0), (8, -8), (0, -11), (-8, -8), (-11, 0), (-8, 8), (0, 11), (8, 8), (11, 0)]
+        def remark(current):
+            self.assertIs(current, route)
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            return False
+        self.bot.prepare_training_map = Mock(side_effect=remark)
+        with patch('logic.bot.training_radar_offset', side_effect=offsets) as radar, \
+                patch('logic.bot.facade', return_value=None):
+            self.run_frames(range(14), distances=[17]*3, compass=[960]*12)
+        self.assertEqual(radar.call_count, len(offsets))
+        self.bot.prepare_training_map.assert_called_once_with(route)
+        self.down.assert_any_call('d')
+        self.assertNotIn(call('f', _pause=False), self.down.call_args_list)
+
+    def test_fine_pin_measures_from_player_then_searches_even_without_a_wall_box(self):
+        from core.landing_map import House
+        self.bot.initial_target_coords = (440, 510)
+        self.bot._radar_offset = Mock(side_effect=[(-4, -2)] + [(-10, -2)]*6)
+        with patch('logic.bot.LandingMap.remark', return_value=House((580, 621), (470, 530))) as mark, \
+                patch('logic.bot.facade', return_value=None):
+            self.run_frames(list(range(12)), training=False, compass=[960]*12,
+                            distances=[150, 50, 45, 80, 12, 12, 12, 12, 12, 12, 12])
+        self.assertTrue(self.bot.get_radar_distance.call_args.kwargs['landing'])
+        self.down.assert_any_call('s')
+        self.down.assert_any_call('d')
+        mark.assert_called_once()
+        self.assertNotIn(call('f', _pause=False), self.down.call_args_list)
 
     def test_open_door_without_crossing_cannot_start_automatic_room_search(self):
         from core.landing_map import House, HouseRoute
@@ -705,10 +782,44 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertEqual(bot._resource_walker.tick.call_count, 1)
         bot.rotate_mouse_raw.assert_not_called()
 
-    def test_stuck_uses_space_to_vault_before_detouring(self):
-        with patch('logic.bot.LocalRoute.update', side_effect=[None, 'vault', None]):
-            self.run_frames([0, .1, .2], training=False, compass=[960, 960])
-        self.down.assert_any_call('space', _pause=False)
+    def test_walking_stall_backs_up_and_resumes_same_house_without_remarking(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        self.bot.prepare_training_map = Mock(return_value=False)
+        with patch('core.ground.detour_side', return_value='a'):
+            self.run_frames([0, 1, 9, 10, 11, 12, 13, 14, 15], compass=[960]*9, distances=[39]*9)
+        self.assertEqual(self.down.call_args_list[:4], [call('w'), call('s'), call('a'), call('w')])
+        self.assertNotIn(call('shift'), self.down.call_args_list)
+        self.assertNotIn(call('space', _pause=False), self.down.call_args_list)
+        self.bot.prepare_training_map.assert_not_called()
+        self.assertTrue(route.active)
+
+    def test_marker_loss_interrupts_backing_before_a_vault_or_detour(self):
+        from core.landing_map import House, HouseRoute
+        route = self.bot._training_route = HouseRoute()
+        route.marked(House((582, 600), (680, 615)), 10.)
+        def frames():
+            yield from (0, 1, 9, 10)
+            self.assertTrue(self.bot._ground_keys['s'])
+            yield 10.1
+            self.assertFalse(any(self.bot._ground_keys.values()))
+        self.run_frames(frames(), compass=[960]*4 + [None], distances=[39]*5)
+        self.assertEqual(self.down.call_args_list, [call('w'), call('s')])
+        self.assertTrue(route.active)
+
+    def test_low_obstacle_releases_back_before_forward_and_space(self):
+        def frames():
+            yield 0
+            yield .1
+            self.assertTrue(self.bot._ground_keys['s'])
+            self.assertFalse(self.bot._ground_keys['w'])
+            yield 1.1
+            self.assertFalse(self.bot._ground_keys['s'])
+            self.assertTrue(self.bot._ground_keys['w'])
+        with patch('logic.bot.LocalRoute.update', side_effect=[None, 'back', 'vault']):
+            self.run_frames(frames(), training=False, compass=[960]*3)
+        self.assertEqual(self.down.call_args_list.count(call('space', _pause=False)), 1)
         self.up.assert_any_call('space', _pause=False)
 
     def test_already_facing_open_door_does_not_walk_out(self):

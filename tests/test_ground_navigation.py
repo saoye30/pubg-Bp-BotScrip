@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from core.ground import DoorEntry, DoorPrompt, LocalRoute, detour_side
+from core.ground import DoorEntry, DoorPrompt, LocalRoute, detour_side, run_with_obstacles
 from main import DashboardApp
 
 
@@ -93,6 +93,33 @@ class DoorEntryTests(unittest.TestCase):
         self.assertTrue(door_candidate(930, 415, 990, 595, 1080))
         self.assertTrue(door_candidate(380, 0, 1380, 1080, 1080))
 
+    def test_suspended_panels_and_grounded_doors_at_different_scales(self):
+        from core.ground import door_candidate
+        for scale in (1, 2 / 3):
+            for box, expected in [
+                ((800, 10, 1370, 770), False),   # 贴上沿，但窗台下仍有大片墙面
+                ((800, 10, 1160, 760), False),   # 检测框收窄也不能放行
+                ((900, 380, 1140, 810), False),  # 偏宽、悬空的完整封板窗
+                ((900, 600, 1140, 960), False),  # 底沿低，但完整框过宽
+                ((900, 550, 1140, 980), True),   # 同样宽高的框落地时可保留
+                ((900, 720, 935, 835), True),    # 远门
+                ((480, 580, 630, 920), True),    # 台阶上的门
+                ((750, 0, 1250, 950), True),     # 上沿出画，门槛仍靠近地面
+                ((600, 240, 1320, 1080), True),  # 下沿出画的近门
+            ]:
+                with self.subTest(scale=scale, box=box):
+                    self.assertEqual(door_candidate(*(v * scale for v in box), 1080 * scale), expected)
+
+    def test_oblique_window_is_wider_and_higher_than_adjacent_door(self):
+        from core.ground import ground_level_doors, marked_entrance
+        window = dict(x=990, y=750, w=75, h=136)
+        door = dict(x=800, y=790, w=68, h=164)
+        self.assertEqual(ground_level_doors([door, window]), [door])
+        self.assertEqual(marked_entrance([], [window, door], 1920, True), (None, door))
+        # 透视下远门也会更矮、位置更高，但宽度会相应缩小。
+        far = dict(window, w=54)
+        self.assertEqual(ground_level_doors([far, door]), [far, door])
+
     def test_vertical_window_next_to_ground_level_door(self):
         from core.ground import marked_entrance
         window = dict(x=960, y=472, w=60, h=112)
@@ -170,6 +197,8 @@ class LocalRouteTests(unittest.TestCase):
     def setUp(self):
         self.route = LocalRoute()
         self.image = np.random.default_rng(3).integers(0, 255, (135, 240, 3), dtype=np.uint8)
+        self.low = np.full_like(self.image, 60)
+        self.low[75:94, 70:170] = 180
 
     def test_static_scene_back_then_both_sides_then_stop(self):
         actions = []
@@ -179,10 +208,76 @@ class LocalRouteTests(unittest.TestCase):
                 actions.append(action)
             if action == 'blocked':
                 break
-        self.assertEqual(actions.pop(0), 'vault')
         self.assertEqual(actions[::3], ['back', 'back', 'blocked'])
         self.assertEqual(set(actions[1::3]), {'a', 'd'})
         self.assertEqual(actions[2::3], ['resume', 'resume'])
+
+    def test_external_stall_uses_only_the_view_after_backing(self):
+        left_open = np.zeros_like(self.image)
+        left_open[46:100, 154:210] = self.image[46:100, 154:210]
+        for frame, expected in ((left_open, 'a'), (left_open[:, ::-1], 'd')):
+            self.route.reset()
+            self.assertEqual(self.route.update(frame[:, ::-1], 0, True, stuck=True), 'back')
+            self.assertGreater(self.route.until, 0)
+            self.assertEqual(self.route.update(self.low, .6, True, stuck=True), 'back')
+            self.assertEqual(self.route.update(frame, .9, True), expected)
+            self.assertGreater(self.route.until, .9)
+            self.assertEqual(self.route.update(self.low, 1., True, stuck=True), expected)
+            self.assertEqual(self.route.update(frame, self.route.until, True), 'resume')
+            self.assertEqual(self.route.until, 0)
+
+    def test_low_bar_vault_is_one_shot_then_both_sides_and_blocked(self):
+        frame = cv2.resize(self.low, (1280, 720))
+        route = self.route
+        self.assertEqual(route.update(self.image, 0, True, stuck=True), 'back')
+        self.assertEqual(route.update(frame, route.until, True), 'vault')
+        self.assertEqual(route.until, 0)
+        self.assertIsNone(route.update(frame, 1, True))
+        sides = []
+        for now in (2, 6):
+            self.assertEqual(route.update(frame, now, True, stuck=True), 'back')
+            sides.append(route.update(frame, route.until, True))
+            self.assertEqual(route.update(frame, route.until, True), 'resume')
+        self.assertEqual(set(sides), {'a', 'd'})
+        self.assertEqual(route.update(frame, 10, True, stuck=True), 'blocked')
+        self.assertEqual(route.until, 0)
+        self.assertEqual(route.update(frame, 10.5, True, stuck=True), 'blocked')
+        route.reset()
+        self.assertEqual(route.update(frame, 11, True, stuck=True), 'back')
+        self.assertEqual(route.update(frame, route.until, True), 'vault')
+
+    def test_uncertain_obstacles_and_disabled_vault_only_detour(self):
+        for name, rows, cols in [('blank', (0, 0), (0, 240)), ('wall', (20, 94), (70, 170)),
+                                 ('seam', (75, 77), (70, 170)), ('step', (75, 135), (70, 170)),
+                                 ('off-center', (75, 94), (10, 100))]:
+            with self.subTest(name=name):
+                frame = np.full_like(self.image, 60)
+                frame[slice(*rows), slice(*cols)] = 180
+                self.route.reset()
+                self.assertEqual(self.route.update(self.low, 0, True, stuck=True), 'back')
+                self.assertIn(self.route.update(frame, 1, True), ('a', 'd'))
+        clutter = self.low.copy()
+        clutter[42:72, 70:170] = self.image[42:72, 70:170]
+        self.route.reset()
+        self.assertEqual(self.route.update(self.low, 0, True, stuck=True), 'back')
+        self.assertIn(self.route.update(clutter, 1, True), ('a', 'd'))
+
+    def test_vault_can_be_disabled_at_any_point_during_retreat(self):
+        for start, middle, end in ((False, True, True), (True, False, True), (True, True, False)):
+            self.route.reset()
+            self.assertEqual(self.route.update(self.low, 0, True, stuck=True, allow_vault=start), 'back')
+            self.assertEqual(self.route.update(self.low, .5, True, allow_vault=middle), 'back')
+            self.assertIn(self.route.update(self.low, 1, True, allow_vault=end), ('a', 'd'))
+
+    def test_only_sustained_motion_rearms_vault(self):
+        for samples, expected in ((2, ('a', 'd')), (5, ('vault',))):
+            self.route.reset()
+            self.assertEqual(self.route.update(self.low, 0, True, stuck=True), 'back')
+            self.assertEqual(self.route.update(self.low, 1, True), 'vault')
+            for i in range(samples):
+                self.assertIsNone(self.route.update(np.roll(self.image, 7*i, 1), 2+i*.3, True))
+            self.assertEqual(self.route.update(self.low, 4, True, stuck=True), 'back')
+            self.assertIn(self.route.update(self.low, 5, True), expected)
 
     def test_motion_low_texture_and_released_keys_do_not_trigger(self):
         for i in range(20):
@@ -199,9 +294,60 @@ class LocalRouteTests(unittest.TestCase):
         self.assertEqual(detour_side(mask[:, ::-1]), 'd')
 
     def test_stop_clears_detour(self):
-        self.route.side, self.route.until = 'd', 10
-        self.assertIsNone(self.route.update(self.image, 4, False))
+        self.assertEqual(self.route.update(self.image, 3.8, True, stuck=True), 'back')
+        self.assertIsNone(self.route.update(self.image, 4, False, stuck=True))
+        self.assertEqual(self.route.until, 0)
         self.assertIsNone(self.route.update(self.image, 5, True))
+
+    def test_timed_run_releases_back_before_forward_and_space_without_extending_run(self):
+        bot = Mock()
+        bot.check_interrupt.return_value = False
+        bot._ground_input_allowed.return_value = True
+        held, events = set(), []
+
+        def move(key, down):
+            if key != 'shift':
+                events.append((key, down))
+            (held.add if down else held.remove)(key)
+
+        def press(key):
+            self.assertIn('w', held)
+            self.assertNotIn('s', held)
+            events.append(key)
+
+        bot.capture_game_screen.side_effect = lambda: (self.low if 's' in held else self.image, None)
+        bot._ground_press.side_effect = press
+        with patch('core.ground.time') as clock:
+            clock.monotonic.return_value = 0.
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+                self.assertLess(clock.monotonic.return_value, 3.12)
+
+            clock.sleep.side_effect = advance
+            self.assertTrue(run_with_obstacles(bot, move, 3.))
+            self.assertGreaterEqual(clock.monotonic.return_value, 3.)
+        self.assertFalse(held)
+        bot._ground_press.assert_called_once_with('space')
+        self.assertEqual(events, [('w', True), ('w', False), ('s', True), ('s', False),
+                                  ('w', True), 'space', ('w', False)])
+
+    def test_timed_run_interrupt_on_resuming_forward_cancels_space_and_releases_keys(self):
+        bot = Mock()
+        bot.check_interrupt.return_value = False
+        bot._ground_input_allowed.return_value = True
+        bot.capture_game_screen.return_value = (self.low, None)
+        held = set()
+
+        def move(key, down):
+            (held.add if down else held.remove)(key)
+            if key == 'w' and down and bot.capture_game_screen.called:
+                bot.check_interrupt.return_value = True
+
+        with patch('core.ground.time.sleep'), patch.object(LocalRoute, 'update', side_effect=['back', 'vault']):
+            self.assertFalse(run_with_obstacles(bot, move, 3.))
+        bot._ground_press.assert_not_called()
+        self.assertFalse(held)
 
 
 class HotkeyTests(unittest.TestCase):

@@ -39,6 +39,12 @@ def is_yellow_pin(component, templates) -> bool:
 
 def training_radar_distance(frame, templates) -> float | None:
     """返回 1920×1080 BGR 画面中玩家中心到黄标中心的像素距离。"""
+    offset = training_radar_offset(frame, templates)
+    return math.hypot(*offset) if offset is not None else None
+
+
+def training_radar_offset(frame, templates, *, roof=False):
+    """跟标用图标中心，绕楼的方位需要用指向屋顶的尖端。"""
     if frame is None or frame.shape != (1080, 1920, 3) or not templates:
         return None
     # 右下角只是搜索范围，不能把搜索框中心当成玩家位置。
@@ -53,14 +59,15 @@ def training_radar_distance(frame, templates) -> float | None:
         return None
 
     target = None
-    for center, _ in _pins(mask, templates):
+    for center, tip in _pins(mask, templates):
         # 以玩家为中心的小地图不可能向左、向上延伸得比右、下屏幕边缘更远。
         if abs(center[0] - px) > mask.shape[1] - px or abs(center[1] - py) > mask.shape[0] - py:
             continue
         if target is not None:
             return None
-        target = center
-    return math.dist(player, target) if target is not None else None
+        target = tip if roof else center
+    if target is not None:
+        return target[0] - player[0], target[1] - player[1]
 
 
 def _pins(mask, templates):

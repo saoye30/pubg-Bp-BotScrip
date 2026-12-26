@@ -384,11 +384,114 @@ class LandingMap:
             self._restore(center, zoomed)
 
 
+class EntranceSearch:
+    """先在能看清立面的距离绕楼；只有一层门候选才允许离开观察圈直走。"""
+    def __init__(self, now):
+        self.deadline = now + 20
+        self.last_near = now
+        self.circling = False
+        self.back_since = None
+        self.bearing = None
+        self.turn = 0.
+        self.approaching = self.rejected = False
+        self.door_seen = self.door_progress = now
+        self.door_height = 0.
+        self.door_x = None
+
+    def lap_complete(self, offset):
+        # 小地图北向固定；向右横移并看向楼心时，屋顶相对玩家逆时针旋转。
+        # 累计净转角而非绝对值，贴着同一面墙反复摆动不算绕完。
+        if offset is None or not 3 <= math.hypot(*offset) <= 24:
+            return False
+        angle = math.atan2(offset[1], offset[0])
+        if self.bearing is not None:
+            delta = math.remainder(self.bearing - angle, math.tau)
+            if abs(delta) > math.pi / 2:
+                self.bearing = None
+                return False
+            self.turn += delta
+        self.bearing = angle
+        return self.turn >= math.radians(340)
+
+    def step(self, now, width, height, pin, wall, door, offset):
+        """返回水平偏差、纵向按键和是否向右绕行。F 提示在调用前独立核验。"""
+        center = width / 2
+        distance = math.hypot(*offset) if offset is not None else math.inf
+        if offset is not None:
+            self.last_near = now if distance <= 24 else -math.inf
+        near = now - self.last_near <= 3.5
+
+        # 不以 F 作为靠近的前提。门框持续变大说明还在接近，不能按固定秒数打断。
+        if door is not None:
+            self.door_seen = now
+            # 两个入口可能无缝交替出现在画面中，不能一直排除上一处以外的门。
+            if self.door_x is not None and abs(door['x'] - self.door_x) > max(.13 * width, door['w']):
+                self.approaching = self.rejected = False
+            self.door_x = door['x']
+            if not self.rejected:
+                self.back_since = None
+                error = door['x'] - center
+                if not self.approaching or door['h'] > self.door_height * 1.08:
+                    self.door_height, self.door_progress = door['h'], now
+                    self.deadline = max(self.deadline, now + 4)
+                self.approaching = True
+                if now - self.door_progress < 2.5:
+                    aligned = abs(error) <= max(35, min(90, door['w'] * .4))
+                    return error, 'w' if aligned else None, False
+                self.approaching, self.rejected = False, True
+                print('导航：门框未再接近且没有推门提示，拉开距离继续看一层。')
+        elif now - self.door_seen >= .5:
+            self.approaching = self.rejected = False
+        elif self.approaching:
+            return None, None, False  # 短暂丢框时停步等新画面，不凭旧坐标向前走。
+
+        # 屋顶标不一定在建筑正中。优先看立面占屏高度，丢框时才用小地图半径。
+        if pin is not None and near:
+            error = pin - center
+        elif wall:
+            error = wall['x'] - center
+        elif door and self.rejected:
+            error = door['x'] - center
+        else:
+            return None, None, False
+        if not self.circling:
+            self.circling = True
+            self.deadline = now + 32
+            print('导航：与房屋保持观察距离，绕楼寻找一层入口。')
+        if self.lap_complete(offset):
+            self.deadline = now
+            print('导航：已绕本栋约一圈，仍未确认入口。')
+            return None, None, False
+        if abs(error) > .18 * width:
+            return error, None, False
+        backing = self.back_since is not None
+        if wall:
+            ratio = wall['h'] / height
+            close = ratio > (.50 if backing else .62)
+            far = ratio < .34
+        else:
+            close = distance < (10 if backing else 8)
+            far = 14 < distance <= 24
+        if not close:
+            self.back_since = None
+        elif abs(error) > 100:
+            return error, None, False
+        else:
+            if not backing:
+                self.back_since = now
+            # 身后可能也是障碍。退不开先侧移换观察点，不能一直按 S。
+            if now - self.back_since < 1.5:
+                return error, 's', False
+            if now - self.back_since >= 3:
+                self.back_since = None
+        return error, 'w' if far and abs(error) <= 100 else None, True
+
+
 class HouseRoute:
     """区域标和精标独立计次；只有已验证的标记才允许导航。"""
     def __init__(self, jump=None, *, coarse=False, recovery_delays=()):
         self.excluded = [] if jump is None else [jump]
-        self.entry_until = None
+        self.search = None
         self.remaining = 3
         self.retry_at = 0.
         self.active = False
@@ -418,11 +521,15 @@ class HouseRoute:
 
     @property
     def at_house(self):
-        return self.entry_until is not None
+        return self.search is not None
+
+    @property
+    def entry_until(self):
+        return self.search.deadline if self.search else None
 
     def finish_house(self, now):
         # 已精标的楼在 marked 中就记入排除表，离屋或找门超时后改选下一栋。
-        self.entry_until = None
+        self.search = None
         self.retry_at = now
 
     def due(self, now):
@@ -445,10 +552,12 @@ class HouseRoute:
         self.restart_progress(now)
 
     def restart_progress(self, now):
-        # 绕行可能暂时远离目标，重新建立距离基准，但不延长单点总时限。
+        # 绕行可能暂时远离目标，恢复时重新建立距离基准。
         self.progress = now
         self.near_since = None
         self.closest = math.inf
+        self.advanced = False
+        self.stalled = False
 
     def _schedule_recheck(self, now):
         # 首次精标连续失败，只额外复核一次跳伞区域。重新核验玩家，远处须重新打标。
@@ -496,7 +605,9 @@ class HouseRoute:
             self.last_seen += elapsed
             self.near_since = None
         elif self.at_house:
-            self.entry_until += elapsed
+            self.search.deadline += elapsed
+            self.search.door_progress += elapsed
+            self.search.last_near = -math.inf
 
     def follow(self, now, distance, visible, *, aligned=True):
         if not self.active:
@@ -511,6 +622,7 @@ class HouseRoute:
             self.coarse_radius = min(65, max(30, distance - 6))
             print(f'导航：落地初标距离 {distance:.1f} 像素，接近到 {self.coarse_radius:.1f} 像素后复核。')
         if distance is not None and distance < self.closest - 4:
+            self.advanced = self.closest < math.inf
             self.closest = distance
             self.progress = now
         # 区域标只需进入附近，不必跑到图钉下才重新开图。
@@ -519,14 +631,13 @@ class HouseRoute:
         elif self.near_since is None:
             self.near_since = now
         arrived = self.near_since is not None and now - self.near_since >= .6
-        stalled = (self.coarse or self.closest < math.inf) and now - self.progress >= 14
-        lost = now - self.last_seen >= 7
-        if arrived or stalled or lost or now - self.started >= 55:
+        # 跟标本身没有截止时间。距离停滞只请求脱困，绝不据此放弃当前标点。
+        self.stalled = (distance is not None and aligned and self.near_since is None
+                        and now - self.progress >= 6)
+        if arrived or now - self.last_seen >= 7:
             self.active = False
             if not arrived:
-                reason = '连续 7 秒未见黄标' if lost else '14 秒无测距进展' if stalled else '跟标满 55 秒'
-                reading = '未知' if distance is None else f'{distance:.1f} 像素'
-                print(f'导航：{reason}，当前小地图距离 {reading}。')
+                print('导航：连续 7 秒未见黄标。')
             if self.coarse:
                 self.retry_at = now
                 if arrived:
@@ -537,9 +648,9 @@ class HouseRoute:
                     print('导航：区域标重试用尽，停步，不搜索附近建筑。')
             elif arrived:
                 # 到达屋顶标并不代表已进屋。保留这个目标，给门和外墙识别留出时间。
-                self.entry_until = now + 20
+                self.search = EntranceSearch(now)
                 print('导航：已接近并对准房屋标点，开始寻找该楼入口。')
             else:
                 self.retry_at = now + 1
-                print('导航：房屋标点丢失或无进展，停步。' + ('准备重选。' if self.remaining else '重试用尽。'))
+                print('导航：房屋标点丢失，停步。' + ('准备重选。' if self.remaining else '重试用尽。'))
         return self.active

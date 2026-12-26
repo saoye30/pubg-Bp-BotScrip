@@ -103,6 +103,25 @@ def game_audio(pid):
                          output_converter=audio.OutputConverter(rate=16000, channels=2, sample_format='f32'))
 
 
+def load_person_model():
+    from ultralytics import YOLO
+    path = MODELS / 'yolo11n.pt'
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    model = YOLO(str(path), task='detect')
+    if model.names.get(0) != 'person':
+        raise ValueError('人物模型类别不匹配')
+    return model
+
+
+def person_rows(model, frame, cuda, *, close=False):
+    # 贴脸时用小输入保留头肩整体轮廓；远处小目标仍用高分辨率。
+    size = 640 if close else (1536 if cuda else 960)
+    pred = model.predict(frame, classes=[0], conf=.5, verbose=False, imgsz=size,
+                         device=0 if cuda else 'cpu', half=cuda)[0]
+    return pred.boxes.data.tolist()
+
+
 class Observer:
     """每次地面任务一个实例。音频独立读取，视觉只取最新帧，过期结果丢弃。"""
     def __init__(self, hwnd, cuda):
@@ -207,14 +226,7 @@ class Observer:
                     buf = buf[-(SAMPLES-4000):]
 
     def _load_model(self):
-        from ultralytics import YOLO
-        path = MODELS / 'yolo11n.pt'
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        model = YOLO(str(path), task='detect')
-        if model.names.get(0) != 'person':
-            raise ValueError('人物模型类别不匹配')
-        self.model = model
+        self.model = load_person_model()
 
     def _training_rows(self, frame, w, h, at):
         """只将 body 映射为人物；空列表是正常结果，None 才表示需要降级。"""
@@ -246,16 +258,12 @@ class Observer:
             print(f'训练场人物模型不可用（{type(exc).__name__}），改用原人物模型。')
             return None
 
-    def _yolo_rows(self, frame):
+    def _yolo_rows(self, frame, *, close=False):
         if self.model is None:
             self._load_model()
-        # GPU 上保留远处小人物的细节，CPU 限制分辨率避免长期触发过期保护。
-        size = 1536 if self.cuda else 960
-        pred = self.model.predict(frame, classes=[0], conf=.5, verbose=False, imgsz=size,
-                                  device=0 if self.cuda else 'cpu', half=self.cuda)[0]
-        return pred.boxes.data.tolist()
+        return person_rows(self.model, frame, self.cuda, close=close)
 
-    def detect(self, frame, at):
+    def detect(self, frame, at, *, close=False):
         # 单排模式由地面线程同步推理，避免用上一次转视角之前的异步框。
         training = self.training
         if training and not _training_frame_fresh(at):
@@ -267,13 +275,16 @@ class Observer:
             if rows is None and not _training_frame_fresh(at):
                 return []  # 加载失败已超时，不再为旧帧启动第二个模型。
         if rows is None:
-            rows = self._yolo_rows(frame)
+            rows = self._yolo_rows(frame, close=close and not training)
         if training and not _training_frame_fresh(at):
             return []  # 过期框不参与连续两帧确认。
         current = person_sectors(rows, w, h)
         stable = current & self.previous if at-self.previous_time < 1.6 else set()
         self.visual = (at, stable)
         self.previous, self.previous_time = current, at
+        if close and not training:
+            # 近战另按视角排除自身；声画提示和枪械流程仍使用原过滤器。
+            return [(x, y, r, b, conf) for x, y, r, b, conf, cls in rows if cls == 0]
         return list(person_boxes(rows, w, h))
 
     def _vision(self):

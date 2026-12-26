@@ -141,6 +141,88 @@ class SoloTests(unittest.TestCase):
         self.clock.return_value = at+age
         return self.play.engage([box] if box else [], (800, 1000, 3), at, self.stop)
 
+    near = (395, 200, 605, 640, .91)
+
+    def close_tick(self, at, state='hands', boxes=None, *, first_person=False, age=.02):
+        self.clock.return_value = at + age
+        return self.play.close_combat([self.near] if boxes is None else boxes, (800, 1000, 3),
+                                      at, self.stop, state, first_person=first_person)
+
+    def test_unarmed_counter_requires_near_pair_and_spaces_punches(self):
+        self.play.weapon = None
+        self.assertFalse(self.close_tick(10., boxes=[self.center]))
+        self.assertFalse(self.close_tick(10.05, boxes=[(380, 286, 510, 588, .87)]))
+        self.assertTrue(self.close_tick(10.1))
+        self.mouse.assert_not_called()
+        self.close_tick(10.2)
+        self.close_tick(10.3)
+        self.assertEqual(self.mouse.call_count, 2)
+        self.close_tick(10.6)
+        self.assertEqual(self.mouse.call_count, 4)
+        self.bot.human_key_tap.assert_not_called()
+
+    def test_empty_or_throwable_x_once_then_fresh_hands_pair(self):
+        for state in ('empty', 'throwable'):
+            with self.subTest(state=state):
+                self.play = SoloPlay(self.bot, self.bot.observer)
+                self.bot.human_key_tap.reset_mock()
+                self.mouse.reset_mock()
+                self.close_tick(10., state)
+                self.bot.human_key_tap.assert_not_called()
+                self.close_tick(10.1, state)
+                self.close_tick(10.2, state)
+                self.close_tick(10.3, state)
+                self.close_tick(10.4, None)
+                self.close_tick(10.7, state)
+                self.close_tick(10.8, state)
+                self.bot.human_key_tap.assert_called_once_with('x')
+                self.close_tick(11.)
+                self.mouse.assert_not_called()
+                self.close_tick(11.1)
+                self.assertEqual(self.mouse.call_count, 2)
+
+    def test_reload_with_reserve_not_x(self):
+        for at in (10., 10.1, 10.2, 10.3):
+            self.close_tick(at, 'reload')
+        self.bot.human_key_tap.assert_called_once_with('r')
+        self.mouse.assert_not_called()
+
+    def test_sound_only_ranks_visible_near_targets(self):
+        from core.observer import Cue
+        self.bot.observer.cue = Cue(10., '疑似脚步', '右')
+        self.close_tick(10., 'throwable', [])
+        self.close_tick(10.1, 'throwable', [])
+        self.bot.human_key_tap.assert_not_called()
+        self.bot.rotate_mouse_raw.assert_not_called()
+        right = (690, 200, 890, 640, .89)
+        self.close_tick(10.2, boxes=[self.near, right])
+        self.close_tick(10.3, boxes=[self.near, right])
+        self.assertGreater(self.bot.rotate_mouse_raw.call_args.args[0], 0)
+        self.mouse.assert_not_called()
+        self.close_tick(11.2, boxes=[self.near, right])
+        self.close_tick(11.3, boxes=[self.near, right])
+        self.assertEqual(self.mouse.call_count, 2)
+
+    def test_contact_rejects_stale_cursor_and_pause_during_takeover(self):
+        self.close_tick(10.)
+        self.close_tick(10.1, age=.35)
+        self.close_tick(10.2)
+        self.cursor.return_value = True
+        self.close_tick(10.3)
+        self.cursor.return_value = False
+        self.close_tick(10.4)
+        self.stop.side_effect = self.bot.toggle_pause
+        self.close_tick(10.5)
+        self.mouse.assert_not_called()
+        self.bot.human_key_tap.assert_not_called()
+
+    def test_bottom_cropped_head_requires_first_person(self):
+        head = [(360, 508, 580, 800, .87)]
+        self.assertFalse(self.close_tick(10., boxes=head))
+        self.close_tick(10.1, boxes=head, first_person=True)
+        self.close_tick(10.2, boxes=head, first_person=True)
+        self.assertEqual(self.mouse.call_count, 2)
+
     def test_training_near_left_wins_over_centered_person_then_reconfirms_after_loss(self):
         self.bot.observer.training = True
         near = (95, 610, 215, 910, .88)
@@ -533,6 +615,78 @@ class SoloTests(unittest.TestCase):
             self.bot._observe_frame(None)
         create.return_value.start.assert_called_once_with(audio=False, background_vision=False)
         create.return_value.submit.assert_not_called()
+
+    def test_ground_counter_without_weapon_or_audio_suppresses_damage_mode(self):
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._observe_frame = Mock()
+        obs = bot.observer
+        obs.detect.return_value = [self.near]
+        bot._damage_runner = Mock()
+        bot._damage_runner.enabled.return_value = True
+        bot.handle_endgame = Mock(side_effect=[False, False, False, True])
+        bot._load_img = Mock(return_value=None)
+        frame = np.zeros((800, 1000, 3), dtype=np.uint8)
+        def capture():
+            self.clock.return_value += .10
+            return frame, {}
+        bot.capture_game_screen = capture
+        with patch('logic.bot.cursor_visible', return_value=False), patch('logic.bot.indoors', return_value=False), \
+                patch('logic.bot.DoorPrompt.read', return_value=None), patch('logic.bot.combat_state', return_value='hands'):
+            bot.start_auto_run()
+        self.assertEqual(obs.detect.call_count, 3)
+        self.assertEqual(self.mouse.call_count, 2)
+        bot._damage_runner.tick.assert_not_called()
+        bot.human_key_tap.assert_not_called()
+
+    def test_uncertain_hand_after_throwable_never_uses_old_inventory_to_shoot(self):
+        self.play.update_hand('throwable')
+        self.play.update_hand(None)
+        self.assertFalse(self.play.can_shoot())
+        self.tick(10., self.center)
+        self.tick(10.1, self.center)
+        self.mouse.assert_not_called()
+        self.play.update_hand('gun')
+        self.assertTrue(self.play.can_shoot())
+
+    def test_unreadable_after_gun_hud_interrupts_pair(self):
+        self.play.update_hand('gun')
+        self.tick(10., self.center)
+        self.play.update_hand(None)
+        self.assertFalse(self.play.can_shoot())
+        self.play.update_hand('gun')
+        self.tick(10.2, self.center)
+        self.mouse.assert_not_called()
+
+    def test_confirmed_switch_without_target_allows_later_new_throwable(self):
+        for at, hand in [(10., 'empty'), (10.1, 'empty'), (10.6, 'hands'), (10.7, 'hands'),
+                         (12., 'throwable'), (12.1, 'throwable')]:
+            self.clock.return_value = at + .02
+            self.play.update_hand(hand)
+            self.close_tick(at, hand, [] if hand == 'hands' else None)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('x'), call('x')])
+        self.mouse.assert_not_called()
+
+    def test_switch_not_rearmed_by_transient_hands_frame(self):
+        for i, hand in enumerate(('throwable', 'throwable', 'hands', 'throwable', 'throwable', 'throwable', 'throwable')):
+            self.play.update_hand(hand)
+            self.close_tick(10. + i*.1, hand)
+        self.bot.human_key_tap.assert_called_once_with('x')
+        self.mouse.assert_not_called()
+
+    def test_warmup_reuses_only_model_not_audio_or_frames(self):
+        bot = self.bot
+        bot.solo_enabled, bot.observe_enabled, bot.observe_error = True, False, ''
+        bot._use_cuda, bot.observer = False, None
+        bot._run_auto = Mock(side_effect=lambda: bot._observe_frame(None))
+        with patch('logic.bot.Observer') as create, patch('logic.bot.load_person_model') as load, \
+                patch('logic.bot.person_rows') as predict:
+            bot.run()
+        predict.assert_called_once()
+        self.assertTrue(predict.call_args.kwargs['close'])
+        self.assertIs(create.return_value.model, load.return_value)
+        self.assertIsNone(bot._solo_model)
+        create.return_value.start.assert_called_once_with(audio=False, background_vision=False)
 
     def test_ground_loop_loot_two_frames_then_exit_on_results(self):
         bot = self.bot

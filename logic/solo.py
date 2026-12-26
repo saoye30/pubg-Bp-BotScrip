@@ -8,6 +8,7 @@ import win32con
 import win32gui
 
 from core.ground import nearest_group
+from core.observer import Cue, sector
 from core.inventory import CALIBER, read_inventory
 
 ROOM_STAY_SECONDS = 45.0
@@ -32,6 +33,43 @@ def _target(boxes, w, h, *, training):
                   and not (b > .84*h and .16*w < (x+r)/2 < .7*w)]
     candidates = nearest_group(candidates, lambda box: box[3]-box[1])
     return min(candidates, key=lambda a: (a[0]+a[2]-w)**2 + (a[1]+a[3]-h)**2, default=None)
+
+
+def _close_target(boxes, w, h, first_person, cue, at):
+    # 第三人称落地时自身可能尚未触底；只有同时看见独立的自身框才放行左侧截底人物。
+    people = [(x, y, r, b, conf) for x, y, r, b, conf in boxes
+              if .68 <= conf <= 1 and 0 <= x < r <= w and 0 <= y < b <= h
+              and b-y >= .28*h and .18 <= (r-x)/(b-y) <= 1.85
+              and not ((x+r)/2 > .8*w and y > .64*h)]
+    own = [p for p in people if .38*w <= (p[0]+p[2])/2 <= .53*w and p[3] > .92*h]
+    candidates = []
+    for p in people:
+        x, y, r, b, _ = p
+        cx = (x+r)/2
+        cropped = b > .92*h
+        if not first_person:
+            if .32*w < cx < .54*w and .68*h < b <= .84*h and y > .30*h:
+                continue
+            if b > .84*h and .16*w < cx < .7*w and not (
+                    cx <= .36*w and any(_iou(p, other) < .23 and other[0] > x for other in own)):
+                continue
+        if b-y >= .33*h or (first_person and cropped and r-x >= .19*w):
+            candidates.append(p)
+    candidates = nearest_group(candidates, lambda p: p[3]-p[1])
+    if (isinstance(cue, Cue) and 0 <= at-cue.at <= .8 and cue.side in ('左', '右')
+            and cue.name in ('疑似枪声', '疑似脚步')):
+        candidates = [p for p in candidates if sector((p[0]+p[2])/(2*w)) == cue.side] or candidates
+    return min(candidates, key=lambda p: abs(p[0]+p[2]-w), default=None)
+
+
+def _confirmed(previous, at, box, boxes):
+    if not previous or not 0 < at-previous[0] <= .45:
+        return False
+    overlap = _iou(previous[1], box)
+    # 旧框若更匹配另一人，不能借用那一帧确认新目标。
+    return overlap >= .3 and not any(
+        .68 <= other[4] <= 1 and other[2] > other[0] and other[3] > other[1]
+        and _iou(previous[1], other) > overlap for other in boxes)
 
 
 def _same_region(before, after, region):
@@ -182,6 +220,10 @@ class SoloPlay:
         self.weapon = None
         self.previous = None
         self.next_loot = self.next_fire = 0.
+        self.next_punch = self.switch_until = 0.
+        self.waiting_hands = False
+        self.hand = 'inventory'
+        self.hand_at = 0.
         self.shots = 0
 
     def active(self):
@@ -211,6 +253,9 @@ class SoloPlay:
         """F10 只在确认进屋后传入 room_search；F8 不自动切空手。"""
         generation = getattr(self.bot, '_pause_generation', 0)
         self.previous = self.weapon = None
+        self.waiting_hands = False
+        self.hand = 'inventory'
+        self.hand_at = 0.
         self.shots = 0
         if not self.active() or cursor_visible():
             return
@@ -252,26 +297,89 @@ class SoloPlay:
         print(f'单排：已确认 {equipped[1]}（武器栏 {equipped[0]}），已请求换弹。')
         return inventory
 
+    def update_hand(self, state, at=None):
+        # 尚未读到过 HUD 时沿用原有背包核验；读到后不再凭旧背包记录猜手持物。
+        at = time.monotonic() if at is None else at
+        if self.hand == 'inventory' and state is None:
+            return
+        if state is None or state != self.hand:
+            self.previous = None
+        # 敌人可能已经离开画面。独立确认切换完成，不因切换动画闪过一帧而重按 X。
+        if (self.waiting_hands and state in ('hands', 'gun') and state == self.hand
+                and self.hand_at >= self.switch_until and 0 < at-self.hand_at <= .45):
+            self.waiting_hands = False
+        self.hand, self.hand_at = state, at
+
+    def can_shoot(self):
+        return bool(self.weapon and self.hand in ('inventory', 'gun') and not self.waiting_hands)
+
+    def close_combat(self, boxes, shape, at, stop_moving, state, *, first_person=False):
+        """只有当前屏幕确认手持状态和近身人物时才接管；切换动画中不点左键。"""
+        prev, self.previous = self.previous, None
+        generation = getattr(self.bot, '_pause_generation', 0)
+        if (state not in ('hands', 'empty', 'throwable', 'reload') or not 0 <= time.monotonic()-at <= .32
+                or not self.active() or cursor_visible() or at < self.switch_until):
+            return False
+        if state != 'hands' and (self.waiting_hands or (state == 'reload' and at < self.next_fire)):
+            return False
+        h, w = shape[:2]
+        box = _close_target(boxes, w, h, first_person, self.observer.cue, at)
+        if box is None:
+            return False
+        stop_moving()
+        with self.bot._input_lock:
+            if (not self.active() or cursor_visible() or time.monotonic()-at > .32
+                    or generation != getattr(self.bot, '_pause_generation', 0)):
+                return True
+            mode = (state, first_person, generation)
+            self.previous = (at, box, mode)
+            if not prev or prev[2] != mode or not _confirmed(prev, at, box, boxes):
+                return True
+            if state != 'hands':
+                self.previous = None
+                if state == 'reload':
+                    if self._tap('r', generation=generation):
+                        self.next_fire = time.monotonic() + 3
+                        self.shots = 0
+                elif self._tap('x', generation=generation):
+                    self.waiting_hands = True
+                    self.switch_until = time.monotonic() + .35
+                    print('单排：近敌，' + ('手持投掷物' if state == 'throwable' else '枪内和备弹均为空') + '，已按 X，等待确认空手。')
+                return True
+            self.waiting_hands = False
+            x, y, r, b, _ = box
+            dx = (x+r-w)/2
+            cropped = b > .92*h
+            dy = y + (.12 if cropped else .4)*(b-y) - h/2
+            centered = (abs(dx) <= .42*(r-x) and abs(dy) <= .26*(b-y))
+            # 贴脸只剩头肩在画面下沿，不能要求完整躯干覆盖准星。
+            if first_person and cropped and y <= .72*h and x <= w/2 <= r:
+                centered = True
+            if not centered:
+                self.previous = None
+                self.bot.rotate_mouse_raw(round(max(-180, min(180, .55*dx))),
+                                          round(max(-100, min(100, .55*dy))), duration=.025, sway=False)
+            elif at >= self.next_punch:
+                self.bot.human_click(move=False)
+                if at >= self.next_punch + 1:
+                    print('单排：连续确认近身人物，空手反击。')
+                self.next_punch = time.monotonic() + .28
+        return True
+
     def engage(self, boxes, shape, at, stop_moving):
         """接管本帧时返回 True；先停步，转向后必须重新取帧核验。"""
         h, w = shape[:2]
         now = time.monotonic()
         previous, self.previous = self.previous, None
-        if not self.weapon or not 0 <= now-at <= .32 or not self.active() or cursor_visible():
+        if not self.can_shoot() or not 0 <= now-at <= .32 or not self.active() or cursor_visible():
             return False
         training = self.observer.training is True
         box = _target(boxes, w, h, training=training)
         if box is None:
             return False
         stop_moving()
-        self.previous = (at, box)
-        confirmed = False
-        if previous and 0 < at-previous[0] <= .45:
-            overlap = _iou(previous[1], box)
-            # 远近两人重叠时，旧框若更匹配另一人，不能借用那一帧确认新目标。
-            confirmed = overlap >= .3 and not any(
-                .68 <= other[4] <= 1 and other[2] > other[0] and other[3] > other[1]
-                and _iou(previous[1], other) > overlap for other in boxes)
+        self.previous = (at, box, 'gun')
+        confirmed = previous and previous[2] == 'gun' and _confirmed(previous, at, box, boxes)
         x, y, r, b, confidence = box
         dx = (x+r-w)/2
         dy = y + .43*(b-y) - h/2

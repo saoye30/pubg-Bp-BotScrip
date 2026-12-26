@@ -44,14 +44,15 @@ from ultralytics import YOLO
 from config import Config
 from core import humanize
 from core.aim import HumanAim
-from core.display import map_view, screen_point
+from core.combat_hud import combat_state
+from core.display import map_view, match_hud_template, screen_point
 from core.buildings import FacadeWorker, facade, indoors
 from core.ground import (DoorEntry, DoorPrompt, DoorTrack, LocalRoute, RoomProbe, ShelterExit, door_candidate,
                          ground_level_doors, marked_entrance, room_view, stair_center)
 from core.landing_map import HouseRoute, LandingMap, dim_compass_pin, near_roof_pin
 from core.map_vision import player_position
 from core.damage import DamageGate, read_settlement
-from core.observer import MODELS, Observer
+from core.observer import MODELS, Observer, load_person_model, person_rows
 from core.daily_supply import DailySupplyGate, DailySupplyRunner
 from core.circle_runner import CircleRunner
 from core.resource_walker import ResourceWalker
@@ -103,6 +104,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self.yolo_overlay_enabled = False
         self.yolo_overlay_sink = None
         self.observer = None
+        self._solo_model = None
         self.observe_error = ''
         self._monitor_focus = False
         self._pause_generation = 0
@@ -356,6 +358,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if training:
                         self.observer.training = True
                         self.observer.training_detector = self.training_detector
+                    if solo and not training:
+                        self.observer.model = getattr(self, '_solo_model', None)
                     if solo:
                         self.observer.start(audio=self.observe_enabled, background_vision=False)
                     else:
@@ -1693,6 +1697,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 return
             solo = None
             single = getattr(self, 'solo_enabled', False)
+            fpp = self._load_img('damage_first_person.png') if single and not training else None
+            if fpp is not None:
+                fpp = cv2.cvtColor(fpp, cv2.COLOR_BGR2GRAY)
             circle_runner = None if training else getattr(self, '_circle_runner', None)
             if circle_runner is not None:
                 circle_runner.outside = 0
@@ -1962,7 +1969,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                 # 打伤害：开启后在安全空档按间隔扫描目标并点射。
                 # 单排先确认武器并等换弹结束；两种战斗流程不能交替点射。
-                armed = not single or (solo and solo.weapon and captured_at >= solo.next_fire)
+                hand = combat_state(game_img) if single and not training else None
+                close = hand in ('hands', 'empty', 'throwable', 'reload')
+                if solo and not training:
+                    solo.update_hand(hand, captured_at)
+                armed = not single or (solo and solo.can_shoot() and captured_at >= solo.next_fire)
                 if navigating_ground and use_damage_mode and armed and not cursor_visible():
                     try:
                         acted = damage_runner.tick(captured_at, game_img)
@@ -2119,6 +2130,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         continue
                     if (solo is None or solo.observer is not observer) and bot_state != 'VERIFY_DOOR':
                         solo = SoloPlay(self, observer)
+                        if not training:
+                            solo.update_hand(hand, captured_at)
                         if training:
                             stop_all()
                             if bot_state == 'ITEM_PICKUP':
@@ -2147,9 +2160,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         solo.loot(check_only=houses is not None and room is None)
                         bag_retry_at = None if solo.weapon else time.monotonic() + 15
                         continue
-                    elif ((training or bot_state in ('COMPASS_RUSH', 'AFK')) and captured_at >= next_detection
-                          and (self.observe_enabled or (training and overlay_enabled) or (solo.weapon and not use_damage_mode))):
-                        people = observer.detect(game_img, captured_at)
+                    elif ((training or bot_state in ('COMPASS_RUSH', 'AFK')
+                           or (close and bot_state in ('RUNNING', 'CIRCLING', 'APPROACH_DOOR')))
+                          and captured_at >= next_detection
+                          and (close or self.observe_enabled or (training and overlay_enabled)
+                               or (solo.can_shoot() and not use_damage_mode))):
+                        if close:
+                            people = observer.detect(game_img, captured_at, close=True)
+                        else:
+                            people = observer.detect(game_img, captured_at)
                         if not solo.active():
                             continue
                         if time.monotonic() - captured_at > .32:
@@ -2165,7 +2184,14 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             status = f'已确认 {solo.weapon[1]}' if solo.weapon else '未确认主武器，仅观察'
                             print(f'靶场：{status}，本帧人物候选 {len(people)}；需连续确认并对准才点射。')
                             next_status = captured_at + 4
-                        engaged = not use_damage_mode and solo.engage(people, game_img.shape, captured_at, stop_all)
+                        if close:
+                            first_person = match_hud_template(game_img, current_window_info, fpp,
+                                                              (670, 950, 760, 1040), .80) is not None
+                            engaged = solo.close_combat(people, game_img.shape, captured_at, stop_all,
+                                                        hand, first_person=first_person)
+                        else:
+                            engaged = not use_damage_mode and solo.can_shoot() and solo.engage(
+                                people, game_img.shape, captured_at, stop_all)
                         if engaged and houses is not None and room is None:
                             combat_frame = captured_at
                         if engaged or bot_state == 'AFK':
@@ -2971,8 +2997,14 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         self._tracking_damage = True
         self._match_requested = False
         try:
-            self._run_auto()
+            # 在匹配前预热，避免落地首次近身检测才装载模型、丢掉最初几秒。
+            if getattr(self, 'solo_enabled', False):
+                self._solo_model = load_person_model()
+                person_rows(self._solo_model, np.zeros((1080, 1920, 3), np.uint8), self._use_cuda, close=True)
+            if self.running:
+                self._run_auto()
         finally:
+            self._solo_model = None
             self._tracking_damage = False
 
     def _run_auto(self):

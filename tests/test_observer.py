@@ -205,6 +205,17 @@ class ObserverTests(unittest.TestCase):
                 obs.model.predict.assert_called_with(self.frame, classes=[0], conf=.5, verbose=False,
                                                      imgsz=size, device=0 if cuda else 'cpu', half=cuda)
 
+    def test_contact_preserves_cropped_box_only_for_melee(self):
+        obs = Observer(123, False)
+        obs.model = Mock()
+        result = Mock()
+        result.boxes.data.tolist.return_value = [[26, 56, 60, 100, .9, 0], [8, 4, 23, 63, .9, 1]]
+        obs.model.predict.return_value = [result]
+        self.assertEqual(obs.detect(self.frame, 10., close=True), [(26, 56, 60, 100, .9)])
+        self.assertEqual(obs.model.predict.call_args.kwargs['imgsz'], 640)
+        self.assertEqual(obs.detect(self.frame, 10.1), [])
+        self.assertEqual(obs.visual[1], set())
+
     def test_training_discards_stale_frames_before_and_after_detection(self):
         obs = Observer(123, False)
         obs.training = True

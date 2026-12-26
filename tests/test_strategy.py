@@ -255,27 +255,36 @@ class PreStartSetupTests(unittest.TestCase):
         self.assertGreaterEqual(len(frames[1]), 3)
         self.assert_map_switches('艾伦格')
 
-    def test_unreadable_map_stops_without_blind_clicks(self):
+    def test_unreadable_map_without_arrows_defers_without_blind_clicks(self):
         self.show_maps((None,))
-        with self.assertRaises(RuntimeError):
-            self.setup.run(self.info, frame=object())
+        self.assertIsNone(self.setup.run(self.info, frame=object()))
         self.assertGreaterEqual(self.read_map.call_count, 2)
         self.assert_map_switches()
 
-    def test_unchanged_map_after_switch_stops_without_clicking_again(self):
-        frames = self.show_maps(('米拉玛',), ('米拉玛',))
-        with self.assertRaises(RuntimeError):
-            self.setup.run(self.info, frame=object())
-        self.assertGreaterEqual(len(frames[1]), 2)
-        self.assert_map_switches('米拉玛')
+    def test_switches_past_quick_join_and_unreadable_page_with_arrows(self):
+        self.show_maps(('快速加入',), (None,), ('艾伦格',))
+        with patch('core.prestart.map_switch_visible', return_value=True):
+            self.assertTrue(self.setup.run(self.info, frame=object()))
+        self.assert_map_switches('快速加入', '未识别地图')
 
-    def test_return_to_first_map_stops_without_another_switch(self):
-        frames = self.show_maps(('米拉玛',), ('泰戈',), ('米拉玛',))
-        with self.assertRaises(RuntimeError):
-            self.setup.run(self.info, frame=object())
+    def test_unchanged_map_after_switch_waits_then_retries(self):
+        frames = self.show_maps(('米拉玛',), ('米拉玛',), ('艾伦格',))
+        self.assertTrue(self.setup.run(self.info, frame=object()))
+        self.assertGreaterEqual(len(frames[1]), 4)
+        self.assert_map_switches('米拉玛', '米拉玛')
+
+    def test_return_to_first_map_keeps_searching_until_target(self):
+        frames = self.show_maps(('米拉玛',), ('泰戈',), ('米拉玛',), ('艾伦格',))
+        self.assertTrue(self.setup.run(self.info, frame=object()))
         for page in frames:
             self.assertGreaterEqual(len(page), 2)
-        self.assert_map_switches('米拉玛', '泰戈')
+        self.assert_map_switches('米拉玛', '泰戈', '米拉玛')
+
+    def test_stop_during_switch_delay_does_not_advance_again(self):
+        self.show_maps(('快速加入',), ('米拉玛',))
+        self.bot._wait_while_running.side_effect = lambda delay: not self.bot._click_verified_action.called
+        self.assertFalse(self.setup.run(self.info, frame=object()))
+        self.assert_map_switches('快速加入')
 
     def test_interrupt_before_setup_skips_all_clicks(self):
         self.bot.check_interrupt.return_value = True

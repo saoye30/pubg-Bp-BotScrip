@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from core import humanize
 from core.display import screen_point
-from core.lobby import read_map_name
+from core.lobby import map_switch_visible, read_map_name
 from core.strategy import PRE_START_CLICK_POINTS, pre_start_clicks
 from core.task_plan import MAP_CODES
 
 MODE_CLICK_WAIT = 1.2
 CLICK_WAIT = 0.3
+UNKNOWN_MAP = '未识别地图'
 
 
 class PreStartSetup:
@@ -27,53 +28,71 @@ class PreStartSetup:
         return (tabs and tabs.selected == 'normal'
                 and self.bot._lobby_button(frame)[0] in ('start', 'ready'))
 
-    def _resolve_switch(self, frame, info):
-        # 鼠标已移到右侧按钮：必须仍是同一张非目标地图，且没有进入队列。
-        if not self._map_available(frame, info):
-            return None
+    @staticmethod
+    def _map_label(frame):
         name = read_map_name(frame)
-        if not name or name == self.bot.strategy.map_name or self._stopped():
-            return None
-        return name, PRE_START_CLICK_POINTS['normal_map_switch']
+        if not name and map_switch_visible(frame):
+            return UNKNOWN_MAP
+        return name
 
     def _select_map(self, target):
         if target not in MAP_CODES:
             raise RuntimeError('目标地图无效，请检查任务计划。')
         visited = set()
         last_clicked = None
+        generation = getattr(self.bot, '_pause_generation', 0)
+
+        def interrupted():
+            return self._stopped() or generation != getattr(self.bot, '_pause_generation', 0)
+
+        def resolve_switch(frame, info):
+            # 悬停后重新核对目标、队列及暂停状态，不在恢复后补点旧坐标。
+            if not self._map_available(frame, info):
+                return None
+            current = self._map_label(frame)
+            if not current or current == target or interrupted():
+                return None
+            return current, PRE_START_CLICK_POINTS['normal_map_switch']
+
         while True:
-            previous = None
+            previous, streak = None, 0
             for attempt in range(6):
                 if attempt and not self.bot._wait_while_running(.25):
                     return False
-                if self._stopped():
+                if interrupted():
                     return False
                 frame, info = self.bot.capture_game_screen()
                 if frame is None or info is None or not self._map_available(frame, info):
                     return None
-                name = read_map_name(frame)
-                if self._stopped():
+                name = self._map_label(frame)
+                if interrupted():
                     return False
-                # 切图动画期间可能仍显示旧标题，不能把它当成再次点击的依据。
-                if name and name == previous and name != last_clicked:
-                    break
+                streak = streak + 1 if name == previous else 1
                 previous = name
+                # 连续两帧确认标题；文字未知时须连续三帧看清双箭头。旧标题多等两帧再重试。
+                needed = 4 if name == last_clicked else 3 if name == UNKNOWN_MAP else 2
+                if name and streak >= needed:
+                    break
             else:
-                if last_clicked and previous == last_clicked:
-                    raise RuntimeError(f'切换后仍显示「{last_clicked}」，不重复点击，请检查大厅地图。')
-                raise RuntimeError('无法确认大厅地图名，请检查地图栏和 Windows 简体中文 OCR 语言包。')
+                print('大厅地图：未能稳定确认标题或切换按钮，暂不点击，重新检查大厅。')
+                return None
 
             if name == target:
-                print(f'大厅地图：已确认「{target}」，无需切换。')
+                print(f'大厅地图：已确认「{target}」，停止切换。')
                 return True
-            if name in visited:
-                raise RuntimeError(f'地图已轮换一圈，未找到「{target}」，请检查本期可选地图。')
             action = name, PRE_START_CLICK_POINTS['normal_map_switch']
-            if not self.bot._click_verified_action(action, info, self._resolve_switch):
+            if not self.bot._click_verified_action(action, info, resolve_switch):
                 return None
-            print(f'大厅地图：当前「{name}」，目标「{target}」，已切换一次，等待复核。')
+            repeated = name in visited
+            if repeated:
+                visited.clear()
+                print(f'大厅地图：再次看到「{name}」，尚未找到「{target}」，放慢切换并继续查找。')
+            else:
+                print(f'大厅地图：当前「{name}」，目标「{target}」，已向右切换一次，等待复核。')
             visited.add(name)
             last_clicked = name
+            if not self.bot._wait_while_running(2.0 if repeated else .6):
+                return False
 
     def run(self, info, *, frame=None):
         """返回 True=已按设置点击；False=被中断或没有设置；None=需重新截图。

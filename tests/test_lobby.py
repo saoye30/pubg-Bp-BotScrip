@@ -25,6 +25,22 @@ class MapNameTests(unittest.TestCase):
         self.assertGreater(title.max(), 0)
         self.assertLess(title.max(), 255)
 
+    def test_quick_join_and_recorded_ocr_variant_are_not_target_maps(self):
+        frame = np.ones((1080, 1920, 3), np.uint8)
+        for label in ('快速加入', '快逸加入'):
+            with self.subTest(label=label), patch('core.screen_ocr.read_words',
+                    return_value=([(label, 150, 20, 180, 50)], [])):
+                self.assertEqual(read_map_name(frame), '快速加入')
+
+    def test_unreadable_title_requires_both_map_arrows(self):
+        from core.lobby import map_switch_visible
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        for x, dx in [(380, 4), (84, -4)]:
+            self.assertFalse(map_switch_visible(frame))
+            points = np.array([(x-dx, 725), (x+dx, 733), (x-dx, 741)], np.int32)
+            cv2.polylines(frame, [points], False, (160, 160, 160), 2)
+        self.assertTrue(map_switch_visible(frame))
+
     def test_missing_partial_or_ambiguous_text_is_not_a_map(self):
         frame = np.ones((1080, 1920, 3), np.uint8)
         for result in (None, ([], []), ([('米拉', 260, 22, 100, 50)], []),
@@ -218,6 +234,51 @@ class LobbyModeTests(unittest.TestCase):
         self.bot._lobby_side_tasks.assert_not_called()
         self.assertTrue(self.bot._match_requested)
         self.bot.match_log.begin.assert_called_once_with('接管匹配队列')
+
+    def test_unknown_title_never_switches_if_target_or_missing_controls_on_hover(self):
+        bot = self.bot
+        bot.check_interrupt = Mock(return_value=False)
+        bot.capture_game_screen = Mock(return_value=(self.lobby('normal'), self.info))
+        bot._lobby_button = Mock(return_value=('start', .98, (232, 966)))
+        self.cursor.return_value = (387, 732)
+        for hover in ('艾伦格', None):
+            with self.subTest(hover=hover), patch('core.prestart.read_map_name', side_effect=[None]*3+[hover]), \
+                    patch('core.prestart.map_switch_visible', side_effect=[True]*3+[False]):
+                self.assertIsNone(PreStartSetup(bot)._select_map('艾伦格'))
+        bot.human_click.assert_not_called()
+
+    def test_map_switch_ignores_stale_hover_after_pause_and_resume(self):
+        bot = self.bot
+        bot.check_interrupt = Mock(return_value=False)
+        bot._pause_generation = 0
+        bot.capture_game_screen = Mock(return_value=(self.lobby('normal'), self.info))
+        bot._lobby_button = Mock(return_value=('start', .98, (232, 966)))
+        self.cursor.return_value = (387, 732)
+        def read(frame):
+            if bot.capture_game_screen.call_count == 3:
+                bot._pause_generation += 1
+            return '快速加入'
+        with patch('core.prestart.read_map_name', side_effect=read):
+            self.assertIsNone(PreStartSetup(bot)._select_map('艾伦格'))
+        bot.human_click.assert_not_called()
+
+    def test_long_map_search_can_still_recheck_match_button(self):
+        bot = self.bot
+        bot._prestart_done = False
+        bot._lobby_button = Mock(return_value=('start', .98, (232, 966)))
+        bot._confirm_match_button = Mock(return_value=False)
+        frame = self.lobby('normal')
+        clock = [0.]
+        def setup(*args):
+            if not bot._prestart_done:
+                clock[0] = 310.
+                bot._prestart_done = True
+                return False
+            return True
+        bot._lobby_side_tasks.side_effect = setup
+        with patch('logic.bot.time.monotonic', side_effect=lambda: clock[0]):
+            self.run_frames([frame, frame], 2)
+        bot._confirm_match_button.assert_called_once_with((232, 966), 'start')
 
     def test_map_or_queue_changed_during_hover_cancels_switch(self):
         bot = self.bot

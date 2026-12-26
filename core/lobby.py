@@ -12,7 +12,7 @@ from core.task_plan import MAP_CODES
 MODE_LABELS = {**GAME_MODE_LABELS, 'training': '训练', 'labs': '蓝圈实验室', 'custom': '自定义'}
 
 # 轮换栏还可能出现没有本地点位的地图；只接受完整名称，不猜测残缺文字。
-LOBBY_MAPS = set(MAP_CODES) | {'随机地图', '帝斯顿', '卡拉金', '帕拉莫', '褐湾'}
+LOBBY_MAPS = set(MAP_CODES) | {'快速加入', '随机地图', '帝斯顿', '卡拉金', '帕拉莫', '褐湾'}
 
 
 def read_map_name(frame):
@@ -27,7 +27,24 @@ def read_map_name(frame):
     if not words:
         return None
     labels = [chunk[-1] for chunk in chunks_for(words[0])]
-    return labels[0] if len(labels) == 1 and labels[0] in LOBBY_MAPS else None
+    if len(labels) != 1:
+        return None
+    # 录屏中「快速加入」被稳定读作「快逸加入」。只纠正这个非目标选项，不模糊匹配地图名。
+    name = '快速加入' if labels[0] == '快逸加入' else labels[0]
+    return name if name in LOBBY_MAPS else None
+
+
+def map_switch_visible(frame):
+    """标题无法识别时，核实地图栏左右两端的方向和形状，不能只凭固定坐标点击。"""
+    if not isinstance(frame, np.ndarray) or frame.shape[:2] != (1080, 1920):
+        return False
+    arrow = np.zeros((23, 15), np.uint8)
+    cv2.polylines(arrow, [np.array([(3, 3), (11, 11), (3, 19)], np.int32)], False, 255, 2, cv2.LINE_AA)
+    for x, template in ((84, cv2.flip(arrow, 1)), (380, arrow)):
+        patch = cv2.cvtColor(frame[717:750, x-14:x+14], cv2.COLOR_BGR2GRAY)
+        if np.ptp(patch) < 60 or cv2.matchTemplate(patch, template, cv2.TM_CCOEFF_NORMED).max() < .65:
+            return False
+    return True
 
 
 @dataclass(frozen=True)

@@ -3023,7 +3023,12 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if match_attempts >= self.MAX_MATCH_ATTEMPTS:
                         print(f'匹配已尝试 {match_attempts} 次，仍停留在大厅。请检查游戏提示和客户区尺寸；停止当前任务。')
                         break
-                    if not self._ground_input_allowed() or not self._lobby_side_tasks(game_img, window_info, now):
+                    if not self._ground_input_allowed():
+                        continue
+                    if not self._lobby_side_tasks(game_img, window_info, now):
+                        # 轮换选图可能超过五分钟；确认开局设置完成是有效进展，下一帧再复核开始按钮。
+                        if getattr(self, '_prestart_done', False):
+                            watchdog_timer = time.monotonic()
                         continue
                     if not self._confirm_match_button(pos_start, lobby_state):
                         continue

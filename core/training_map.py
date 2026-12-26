@@ -295,7 +295,16 @@ class TrainingMap(LandingMap):
                 return None
             scale = float(self.view.transform[0, 0])
             target = House(pixel, world)
-            if not self._mark(detail, info, target):
+            # Delete 未清掉初标时，图钉会挡住屋顶。只认本路线已确认过的同一栋，
+            # 两种倍率分别按当前配准位置验尖端，不对着原标再右键。
+            reuse = not route.coarse and route.coarse_mark == world and yellow_count(detail, pixel) >= 25
+            if reuse:
+                templates = self.bot.radar_templates
+                if (not pin_at_roof(base, anchor, templates)
+                        or not pin_at_roof(detail, pixel, templates, scale=scale)):
+                    print('训练岛：全图与放大图未确认同一屋顶黄标，停步复核。')
+                    return None
+            elif not self._mark(detail, info, target):
                 print('训练岛：未确认新黄标，不跟随旧点。')
                 return None
         finally:
@@ -308,6 +317,15 @@ class TrainingMap(LandingMap):
                 or not np.allclose(self.view.transform.diagonal(), base_scale, rtol=.05)):
             print('训练岛：放大标点后无法确认地图恢复，不跟随标点。')
             return None
+        if reuse:
+            restored = tuple(map(round, self.view.project(world)))
+            if (self.view.player is None or self.view.ambiguous
+                    or not (22 <= restored[0] < 1058 and 30 <= restored[1] < 1058)
+                    or not pin_at_roof(overview, restored, templates)):
+                print('训练岛：恢复全图后未确认原屋顶黄标，停步复核。')
+                return None
+            print(f'训练岛：已核实原屋顶黄标 {name} {world}，复用为精标。')
+            return target
         stage = '屋顶初标' if route.coarse else '房区精标'
         print(f'训练岛：已确认{stage} {name} {world}，地图倍率 {scale:.1f}×。')
         return target

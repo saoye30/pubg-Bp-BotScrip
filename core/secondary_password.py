@@ -47,12 +47,13 @@ class PasswordDialog:
         return positions
 
     def _length(self, panel):
-        if self._score(panel[68:106, 64:202], self.empty) >= .85:
-            return 0
         # 只统计掩码符号，忽略输入框边界、清除按钮与细光标，不读取字段内容。
         field = panel[71:102, 68:348]
         _, _, stats, _ = cv2.connectedComponentsWithStats((field > 105).astype(np.uint8))
         marks = [w for x, y, w, h, area in stats[1:] if 3 <= w <= 18 and 3 <= h <= 22 and area >= 7]
+        # 空框光标在占位文字模板左起第 7 列闪烁。匹配时跳过左端，掩码仍检查整个字段。
+        if self.empty is not None and self._score(panel[68:106, 76:202], self.empty[:, 12:]) >= .85:
+            return None if marks else 0
         return len(marks) or None
 
     @staticmethod
@@ -101,6 +102,9 @@ class PasswordDialog:
             x, y = 230, 450
         else:
             x, y = keys[digit]
+            # 在当前识别出的 60×60 键内点击，避开中心数字，移动后仍能复核完整键盘。
+            x += 18
+            y += 16
         return ('submit' if digit is None else 'key'), (round(left + x*sx), round(cy + y*sy))
 
 

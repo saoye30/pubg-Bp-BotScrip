@@ -398,6 +398,52 @@ class TrainingMapFlowTests(unittest.TestCase):
         self.assertIsNone(self.remark(HouseRoute(), base, detail, detail, marked, marked, marked))
         self.bot.human_click.assert_called_once_with(move=False, button='right')
 
+    def pinned_detail_frames(self):
+        pin, mask = self.bot._load_template_with_mask('image/target2.png')
+        self.bot.radar_templates = [dict(template=pin, mask=mask)]
+        base, detail = self.detail_frames()
+        # 放大时地形平移，图钉尺寸不随地图变化。
+        base[662:682, 1089:1105] = pin
+        detail[631:651, 1126:1142] = pin
+        return base, detail
+
+    def test_near_initial_pin_still_on_roof_after_delete_resumes_following(self):
+        self.assertTrue(self.replay(*self.success()))
+        route = self.bot._training_route
+        now = route.started
+        self.assertTrue(route.follow(now + 1, 55, True, aligned=False))
+        self.assertFalse(route.follow(now + 2, 55, True, aligned=False))
+        base, detail = self.pinned_detail_frames()
+        frames = (base, base, detail, detail, base, base)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in frames]
+        self.assertTrue(self.bot.prepare_training_map(route))
+        self.assertEqual(self.bot.human_click.call_count, 1)  # 只有初标需要右键。
+        self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12, -12, 3, -3])
+        self.assertFalse(route.coarse)
+        self.assertTrue(route.active)
+        self.assertTrue(route.follow(route.started + 1, 55, True, aligned=False))
+        self.assertIsNone(route.near_since)
+        self.assertEqual(route.excluded, [(666, 651)])
+
+    def test_detail_pin_requires_confirmed_initial_mark_and_matching_views(self):
+        base, detail = self.pinned_detail_frames()
+        clear, clean_detail = self.detail_frames()
+        shifted = clean_detail.copy()
+        shifted[631:651, 1135:1151] = detail[631:651, 1126:1142]
+        route = HouseRoute()
+        route.area, route.waypoint = '城镇房区', (666, 651)
+        # 只选中过候选屋顶、未确认过初标的路线不能认领旧标。
+        self.assertIsNone(self.remark(route, base, detail, detail, base))
+        self.assertTrue(self.replay(*self.success()))
+        route = self.bot._training_route
+        route.follow(route.started + 1, 55, True)
+        route.follow(route.started + 2, 55, True)
+        for before, zoomed, restored in ((clear, detail, base), (base, shifted, base),
+                                         (base, detail, clear), (base, detail, detail)):
+            self.assertIsNone(self.remark(route, before, zoomed, zoomed, restored))
+        self.assertEqual(self.bot.human_click.call_count, 1)
+        self.assertEqual(route.excluded, [])
+
     def test_training_route_reopens_and_marks_one_zoomed_roof_after_arrival(self):
         self.assertTrue(self.replay(*self.success()))
         route = self.bot._training_route

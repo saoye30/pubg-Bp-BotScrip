@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.training_radar import is_yellow_pin, training_radar_distance
+from core.training_radar import is_yellow_pin, pin_at_roof, training_radar_distance
 
 
 YELLOW = (0, 230, 230)
@@ -80,6 +80,13 @@ class TrainingRadarTests(unittest.TestCase):
         self.assertTrue(is_yellow_pin(pin, self.templates))
         pin[4:11, 4:11] = True
         self.assertFalse(is_yellow_pin(pin, self.templates))
+
+    def test_zoomed_pin_tip_tolerance_is_bounded_and_does_not_relax_overview(self):
+        draw_pin(self.frame, 700, 720)
+        # 图钉尖端在 (700, 730)，8 倍图的配准误差可略大于全图。
+        self.assertFalse(pin_at_roof(self.frame, (700, 735), self.templates))
+        self.assertTrue(pin_at_roof(self.frame, (700, 735), self.templates, scale=8))
+        self.assertFalse(pin_at_roof(self.frame, (700, 737), self.templates, scale=8))
 
     def test_requires_visible_template_shape(self):
         cv2.circle(self.frame, (1760, 920), 9, YELLOW, -1)

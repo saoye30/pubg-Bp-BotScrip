@@ -55,6 +55,10 @@ class PasswordDialogTests(unittest.TestCase):
         self.move = self.enterContext(patch('logic.bot.win32api.SetCursorPos'))
         self.enterContext(patch('logic.bot.win32gui.GetCursorPos', side_effect=lambda: self.move.call_args.args[0]))
 
+    @staticmethod
+    def _key_center(index):
+        return 740 + index % 5 * 66, 447 + index // 5 * 66
+
     def frame(self, count=0, layout='6752809143', enabled=True):
         im = np.full((1080, 1920), 28, np.uint8)
         im[241:293, 760:1060] = self.dialog.title
@@ -63,11 +67,17 @@ class PasswordDialogTests(unittest.TestCase):
         for n in range(count):
             cv2.circle(im, (760 + 14*n, 353), 4, 215, -1)
         for i, digit in enumerate(layout):
-            x, y = 740 + i % 5 * 66, 447 + i // 5 * 66
+            x, y = self._key_center(i)
             im[y-12:y+12, x-10:x+10] = self.dialog.keys[int(digit)]
         if enabled and count >= 6:
             im[690:745, 801:1019] = self.dialog.confirm
         return cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+
+    def _assert_key_point(self, point, layout, digit):
+        cx, cy = self._key_center(layout.index(digit))
+        dx, dy = abs(point[0] - cx), abs(point[1] - cy)
+        self.assertLess(max(dx, dy), 30, '点击必须落在目标格子内部')
+        self.assertFalse(dx <= 10 and dy <= 12, '点击应避开中心的 20×24 数字字形')
 
     def test_reordered_keys_and_normalized_frames(self):
         for layout in ('6752809143', '9876543210'):
@@ -76,17 +86,69 @@ class PasswordDialogTests(unittest.TestCase):
                 with self.subTest(size=size, layout=layout):
                     image = normalize_frame(cv2.resize(frame, size))
                     action = self.dialog.action(image, {'content_size': size}, 0, '0')
-                    index = layout.index('0')
-                    self.assertEqual(action, ('key', (740 + 66*(index % 5), 447 + 66*(index // 5))))
+                    self.assertIsNotNone(action)
+                    self.assertEqual(action[0], 'key')
+                    self._assert_key_point(action[1], layout, '0')
+
+    def test_blinking_caret_and_hover_keep_first_key_verifiable(self):
+        plain = self.frame()
+        blinking = plain.copy()
+        blinking[340:367, 757] = 230  # 占位文字左端的 1×27 光标
+        self.assertEqual(self.dialog.ready_state(blinking, self.info), self.dialog.ready_state(plain, self.info))
+        for digit in '0123456789':
+            with self.subTest(digit=digit):
+                action = self.dialog.action(plain, self.info, 0, digit)
+                self.assertIsNotNone(action)
+                x, y = action[1]
+                hover = blinking.copy()
+                cx, cy = self._key_center('6752809143'.index(digit))
+                tile = hover[cy-30:cy+30, cx-30:cx+30]
+                tile[:] = cv2.convertScaleAbs(tile, alpha=.9, beta=30)
+                # 模拟点击前新帧中的指针，不能遮挡本键或相邻按键的数字。
+                pointer = np.array([[x, y], [x, y+18], [x+12, y+12]])
+                cv2.fillConvexPoly(hover, pointer, (255, 255, 255))
+                self.assertEqual(self.dialog.action(hover, self.info, 0, digit), action)
+
+    def test_caret_alone_or_placeholder_with_mask_never_means_empty(self):
+        no_hint = self.frame()
+        no_hint[339:369, 751:877] = 28
+        no_hint[340:367, 757] = 230
+        conflict = self.frame()
+        cv2.circle(conflict, (757, 353), 4, (215, 215, 215), -1)
+        for frame in (no_hint, conflict):
+            self.assertIsNone(self.dialog.action(frame, self.info, 0, '0'))
+
+    def _assert_submission_clicks(self, layouts):
+        bot = self.bot
+        points = []
+
+        def capture():
+            # 只有实际点击才推进布局，移动后的复核仍看到同一布局。
+            count = len(points)
+            return self.frame(count, layout=layouts[count]), self.info
+
+        bot.capture_game_screen = Mock(side_effect=capture)
+        bot.human_click.side_effect = lambda **_: points.append(self.move.call_args.args[0])
+        self.assertTrue(bot.handle_password_input(*capture()))
+        self.assertFalse(bot.is_paused)
+        self.assertEqual(bot.human_click.call_args_list, [call(move=False)] * (len(bot.secondary_password) + 1))
+        self.assertEqual(self.move.call_count, len(points))
+        self.assertEqual(points[-1], (910, 717))
+        for i, digit in enumerate(bot.secondary_password):
+            with self.subTest(step=i):
+                self._assert_key_point(points[i], layouts[i], digit)
+
+    def test_keyboard_reshuffles_after_each_digit_including_repeats(self):
+        # 相邻布局的十个数字全部换位，开头两次输入的 0 分别在第二行首尾。
+        self._assert_submission_clicks((
+            '6752809143', '2189673450', '1293850647', '6027948531',
+            '1840392675', '8506137492', '7930524618',
+        ))
 
     def test_one_submission_repeated_digits_and_no_secret_in_logs(self):
         bot = self.bot
-        bot.capture_game_screen = Mock(side_effect=lambda: (self.frame(bot.human_click.call_count), self.info))
-        self.assertTrue(bot.handle_password_input(self.frame(), self.info))
-        self.assertEqual(bot.human_click.call_count, 7)
+        self._assert_submission_clicks(['6752809143'] * 7)
         self.assertEqual(bot._wait_while_running.call_args_list[:3], [call(1.)] * 3)
-        self.assertEqual([c.args[0] for c in self.move.call_args_list],
-                         [(740, 513), (740, 513), (872, 513), (938, 447), (1004, 513), (938, 513), (910, 717)])
         bot.capture_game_screen = Mock(return_value=(self.frame(), self.info))
         self.assertTrue(bot.handle_password_input(self.frame(), self.info))
         self.assertTrue(bot.running)
@@ -154,6 +216,7 @@ class PasswordDialogTests(unittest.TestCase):
         self.bot.capture_game_screen = Mock(side_effect=[(self.frame(), self.info)] * 3 + [
             (self.frame(layout='0123456789'), self.info)])
         self.bot.handle_password_input(self.frame(), self.info)
+        self.move.assert_called_once()
         self.bot.human_click.assert_not_called()
         self.assertTrue(self.bot.running)
         self.assertTrue(self.bot.is_paused)

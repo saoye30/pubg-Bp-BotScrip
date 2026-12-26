@@ -66,6 +66,8 @@ from core.mixins import WindowMixin, VisionMixin, MathMixin, ActionMixin
 
 
 class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
+    match_log = None  # 控制台为 F8 / F10 任务提供，每次启动独立。
+
     def __init__(self):
         # 初始化状态
         self._input_lock = RLock()
@@ -913,12 +915,34 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 self._ground_keys = None
         if not landed or not self._wait_while_running(humanize.lognormal_delay(1.5, 0.2, 1.1, 2.0)):
             return False
-        self.rotate_mouse_raw(0, int(-1680 * random.uniform(0.95, 1.05)),
-                              duration=random.uniform(0.42, 0.56))
+        if not self._wait_for_game_input():
+            return False
+        print('落地交接：已释放飞行按键，准备抬起视角。')
+        try:
+            moved = self.rotate_mouse_raw(0, int(-1680 * random.uniform(0.95, 1.05)),
+                                          duration=random.uniform(0.42, 0.56))
+        except (win32api.error, OSError) as exc:
+            return self._pause_landing_view(f'调整视角失败（{type(exc).__name__}）：{exc}')
+        if moved is False:
+            return self._pause_landing_view('调整视角被中断')
         if not self._wait_while_running(humanize.lognormal_delay(0.5, 0.25, 0.32, 0.8)):
             return False
+        if not self._wait_for_game_input():
+            return False
+        print('落地交接：准备切换人称。')
         self._human_key('v')
         return self.running
+
+    def _pause_landing_view(self, reason):
+        # 已确认落地、飞行按键已释放。镜头可能已移动一部分，恢复时不重放移动或 V。
+        with self._input_lock:
+            if not self.running:
+                return False
+            if not self.is_paused:
+                self._pause_locked()
+            self.pause_hint = '请手动调好游戏视角和人称，按 HOME 继续地面导航。'
+            print(f'落地交接：{reason}，已暂停。{self.pause_hint}')
+        return self._wait_for_game_input()
 
     def _fly_to_landing(self, center_x):
         fly_start = time.time()
@@ -2685,6 +2709,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
     def _allow_match(self):
         if self.damage_gate.state.active:
             self.damage_gate.finish()
+            if self.match_log is not None:
+                self.match_log.finish('已返回大厅')
             if getattr(self, 'stop_after_match', False):
                 print('定时停止：已回到大厅，不再开始下一局。')
                 self.request_stop()
@@ -2799,6 +2825,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         if tabs.selected == target and not getattr(self, '_match_requested', False):
                             if not self._allow_match():
                                 break
+                            if self.match_log is not None:
+                                self.match_log.begin('接管匹配队列')
                             self._match_requested = matched_from_lobby = True
                         if not self._wait_while_running(.8):
                             break
@@ -2861,6 +2889,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         continue
                     if not self._confirm_match_button(pos_start, lobby_state):
                         continue
+                    if self.match_log is not None:
+                        self.match_log.begin('发起匹配')
                     self._match_requested = True
                     matched_from_lobby = True
                     match_attempts += 1
@@ -2924,9 +2954,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         time.sleep(humanize.lognormal_delay(3.0, 0.15, 2.4, 3.8))
 
         except KeyboardInterrupt:
-            pass
+            print('任务收到键盘中断。')
         finally:
-            print("\n\n🛑 接收到退出指令，安全释放按键。")
+            print('全自动任务收尾，安全释放按键。')
             self.request_stop()
             # 🛡️ 新增：解除安全锁，恢复桌面！
             print("🛡️ 释放安全锁：正在恢复桌面图标...")

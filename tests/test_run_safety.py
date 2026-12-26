@@ -315,6 +315,7 @@ class RunSafetyTests(unittest.TestCase):
         bot = self.bot
         bot.bring_pubg_to_front.return_value = True
         bot._match_requested = False
+        bot.match_log = Mock()
         bot._allow_match = Mock(return_value=True)
         bot._lobby_side_tasks = Mock(return_value=True)
         bot.handle_endgame = Mock(return_value=False)
@@ -332,6 +333,7 @@ class RunSafetyTests(unittest.TestCase):
         self.run_auto_offline(True, range(100))
         bot.damage_gate.begin.assert_called_once()
         self.assertEqual(bot._human_click.call_args_list, [call(640, 360)] * 5)
+        self.assertEqual(bot.match_log.begin.call_args_list, [call('发起匹配')] * 5)
         self.assertEqual(bot.capture_game_screen.call_count, len(frames))
 
     def test_missing_leave_button_does_not_click_a_fixed_position(self):
@@ -445,3 +447,36 @@ class RunSafetyTests(unittest.TestCase):
             self.assertIs(self.bot.execute_ai_bot_behavior(self.window), True)
         self.assertIsNone(self.bot._ground_keys)
         self.assertCountEqual([c.args[0] for c in self.up.call_args_list], ['w', 'shift', 'd'])
+
+    def test_landing_camera_failure_waits_for_manual_view_without_replaying_keys(self):
+        bot = self.bot
+        self.prepare_flight()
+        bot._fly_to_landing = Mock(return_value=True)
+        bot.rotate_mouse_raw.side_effect = OSError('camera unavailable')
+
+        def resume(seconds):
+            if bot.is_paused:
+                self.assertIn('HOME', bot.pause_hint)
+                self.assertIsNone(bot._ground_keys)
+                bot.toggle_pause()
+            return bot.running
+        bot._wait_while_running = Mock(side_effect=resume)
+        self.assertTrue(bot.execute_ai_bot_behavior(self.window))
+        self.assertFalse(bot.is_paused)
+        bot.rotate_mouse_raw.assert_called_once()
+        bot.human_key_tap.assert_called_once_with('n')
+
+    def test_landing_view_interrupted_can_be_stopped_before_ground(self):
+        bot = self.bot
+        self.prepare_flight()
+        bot._fly_to_landing = Mock(return_value=True)
+        bot.rotate_mouse_raw.return_value = False
+
+        def stop(seconds):
+            if bot.is_paused:
+                bot.request_stop()
+            return bot.running
+        bot._wait_while_running = Mock(side_effect=stop)
+        self.assertFalse(bot.execute_ai_bot_behavior(self.window))
+        self.assertFalse(bot.running)
+        bot.human_key_tap.assert_called_once_with('n')

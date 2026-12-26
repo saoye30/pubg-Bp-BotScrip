@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import os
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -40,6 +41,7 @@ from config import Config
 from core.display import describe_window, find_pubg_window
 from core.yolo_overlay import YoloOverlay
 from core.manual_backup import ManualBackup
+from core.match_log import MatchLog
 from core.pubg_settings import (DISPLAY_DESCRIPTION, FIXED_DESCRIPTION, AutoGameSession,
                                 GameExitCancelled, GameExitRequiredError, ProfileRecoveryError,
                                 describe_settings, game_running, locate_settings, read_values as read_pubg_values)
@@ -52,14 +54,17 @@ from core.task_plan import (BEIJING, MAP_CODES, POINT_LABELS, TaskPlan, apply_pr
 
 
 class _QueueWriter:
-    """将后台线程的 print 转成 UI 日志，不阻塞机器人主循环。"""
+    """后台输出先写入当前对局文件，再投递到有容量上限的 UI 队列。"""
 
-    def __init__(self, q: queue.Queue[str]):
+    def __init__(self, q: queue.Queue[str], match_log: MatchLog | None = None):
         self.q = q
+        self.match_log = match_log
 
     def write(self, text: str) -> int:
         text = text.replace("\r", "")
         if text.strip():
+            if self.match_log is not None:
+                self.match_log.write(text)
             try:
                 self.q.put_nowait(text.rstrip())
             except queue.Full:
@@ -770,6 +775,8 @@ class DashboardApp:
                 except OSError as exc:
                     messagebox.showerror("导出失败", str(exc), parent=self.root)
             self._button(head, "导出日志", export_logs).pack(side="right")
+            self._nav_button(head, '对局日志', self._open_match_logs, icon='archive', compact=True).pack(
+                side='right', padx=8)
             style = ttk.Style(self.root)
             style.configure("Inner.TNotebook", background=self.BG, borderwidth=0)
             style.configure("Inner.TNotebook.Tab", background=self.PANEL_2, foreground=self.MUTED, padding=(14, 8), font=self._font(9, "bold"))
@@ -1080,7 +1087,7 @@ class DashboardApp:
         if self._stop_deadline is not None:
             if time.monotonic() >= self._stop_deadline and not self.stopping:
                 self._append_log('局末等待已超时，停止当前任务。')
-                self.stop_run()
+                self.stop_run('局末等待超时')
             return
         if not self.plan.enabled or self.controller is None:
             return
@@ -1112,7 +1119,15 @@ class DashboardApp:
                 self.plan_hint.set(f'定时停止 · 等待本局结束，最多 {self.plan.graceMinutes} 分钟')
                 self._append_log(self.plan_hint.get())
             else:
-                self.stop_run()
+                self.stop_run('定时停止')
+
+    def _open_match_logs(self):
+        folder = Config.ROOT_DIR / 'logs' / 'matches'
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except OSError as exc:
+            messagebox.showerror('无法打开对局日志', str(exc), parent=self.root)
 
     def clear_logs(self):
         self.log_text.configure(state="normal")
@@ -1345,7 +1360,7 @@ class DashboardApp:
         self.window_var.set(describe_window(hwnd, compact=True))
         if self.started_at and self.controller and not self.stopping:
             if not self.controller.running:
-                self.stop_run()
+                self.stop_run('任务已结束')
             else:
                 paused = self.controller.is_paused
                 self.pause_btn.configure(text="继续" if paused else "暂停")
@@ -1419,7 +1434,13 @@ class DashboardApp:
         self.pause_btn.configure(state="normal", text="暂停")
         self.stop_btn.configure(state="normal")
         self._set_buttons(False)
-        out = _QueueWriter(self.log_queue)
+        match_log = None
+        if playable:
+            area, mode_label = ((self.plan.map_name, strategy.mode_label) if self._auto_running
+                                else (strategy.training_area, title))
+            match_log = MatchLog(Config.ROOT_DIR / 'logs' / 'matches', area, mode_label)
+        self.controller.match_log = match_log
+        out = _QueueWriter(self.log_queue, match_log)
 
         def run_target():
             failed = False
@@ -1438,6 +1459,7 @@ class DashboardApp:
                     time.sleep(0.05)
 
             watcher = threading.Thread(target=watch_focus_and_bag, daemon=True)
+            self._logged_action_error = None
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                     watcher.start()
@@ -1445,16 +1467,22 @@ class DashboardApp:
             except GameExitRequiredError as exc:
                 failed = True
                 startup_notice = str(exc)
-                out.write(startup_notice)
+                if exc is not self._logged_action_error:
+                    out.write(startup_notice)
             except ProfileRecoveryError as exc:
                 failed = True
-                out.write(str(exc))
+                if exc is not self._logged_action_error:
+                    out.write(str(exc))
                 self.events.put(lambda path=self._session_path, msg=str(exc): self._show_recovery_notice(path, msg))
-            except Exception:
+            except Exception as exc:
                 failed = True
-                out.write(traceback.format_exc())
+                if exc is not self._logged_action_error:
+                    # 清理异常的上下文可能包含已输出的任务异常。
+                    out.write(traceback.format_exc(chain=self._logged_action_error is None))
             finally:
+                del self._logged_action_error
                 watch.set()
+                self.controller.match_log = None
                 self.controller.secondary_password = ''
                 self.controller.request_stop()
                 from core.screen_ocr import close_ocr
@@ -1519,7 +1547,7 @@ class DashboardApp:
             '确认退出 PUBG', flags)
         return result == win32con.IDOK
 
-    def _run_game_session(self, action):
+    def _run_game_session(self, action, *, training=False):
         bot = self.controller
         if not bot.running:
             return
@@ -1532,13 +1560,28 @@ class DashboardApp:
         if getattr(self, '_pending_restores', None):
             self._pending_restores.pop(session.path, None)
         bot.game_session = session
+        match_log = getattr(bot, 'match_log', None)
+        end_reason = '靶场测试结束' if training else '任务停止，未返回大厅'
         try:
             if bot.running:
+                if training and match_log is not None:
+                    match_log.begin('启动靶场测试')
                 action()
+        except Exception as exc:
+            # finish 可能等待退出确认；先通过当前重定向流记录原始堆栈。
+            end_reason = f'异常中断（{type(exc).__name__}）'
+            sys.stderr.write(traceback.format_exc())
+            if hasattr(self, '_logged_action_error'):
+                self._logged_action_error = exc
+            raise
         finally:
             bot.game_session = None
             try:
-                bot.request_stop()
+                try:
+                    bot.request_stop()
+                finally:
+                    if match_log is not None:
+                        match_log.finish(end_reason)
             finally:
                 try:
                     session.finish()
@@ -1612,7 +1655,7 @@ class DashboardApp:
             if bot.running and bot.prepare_training_view():
                 print('靶场：首次地图检查结束，开始地面测试。')
                 bot.start_auto_run(training=True)
-        self._launch_worker("靶场测试", lambda: self._run_game_session(target))
+        self._launch_worker("靶场测试", lambda: self._run_game_session(target, training=True))
 
     def toggle_pause(self):
         if self.controller:
@@ -1623,12 +1666,14 @@ class DashboardApp:
             self._set_status("已暂停" if paused else "运行中", f"HOME {action} · 点击停止按钮结束任务",
                              self.AMBER if paused else self.CYAN)
 
-    def stop_run(self):
+    def stop_run(self, reason='点击停止'):
         self.stopping = True
         self._set_buttons(False)
         self.pause_btn.configure(state="disabled")
         self.stop_btn.configure(state="disabled")
         if self.controller:
+            if self.controller.running:
+                print(f'停止任务：{reason}。')
             self.controller.request_stop()
             self._set_status("正在停止", "等待 PUBG 退出并恢复设置" if getattr(self.controller, "game_session", None) else "等待当前动作安全释放", self.AMBER)
 
@@ -1661,7 +1706,7 @@ class DashboardApp:
             return
         self.closing = True
         if self.started_at:
-            self.stop_run()
+            self.stop_run('关闭控制台')
         self._set_buttons(False)
         self._finish_close()
 

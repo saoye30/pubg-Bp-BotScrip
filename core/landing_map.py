@@ -307,6 +307,7 @@ class HouseRoute:
         self.coarse = coarse
         self.area = None
         self.waypoint = jump
+        self.coarse_mark = None  # 选中的候选屋顶不一定已成功打过初标。
         self.recovery_delays = iter(recovery_delays)
 
     @classmethod
@@ -366,6 +367,7 @@ class HouseRoute:
         self.retry_at = now + 3
         if target is not None:
             self.waypoint = target.world
+            self.coarse_mark = target.world if self.coarse else None
             if not self.coarse:
                 self.excluded.append(target.world)
             self._start(now)

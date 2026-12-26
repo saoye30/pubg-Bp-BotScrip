@@ -118,6 +118,7 @@ class LobbyModeTests(unittest.TestCase):
         self.bot._human_click.assert_not_called()
 
     def test_already_matching_never_clicks_cancel_or_switches_mode(self):
+        self.bot.match_log = Mock()
         frame = self.lobby('normal')
         frame[950, 125] = 255
         self.bot.find_image.return_value = True, .98, (235, 965)
@@ -126,6 +127,7 @@ class LobbyModeTests(unittest.TestCase):
         self.bot._human_click.assert_not_called()
         self.bot._lobby_side_tasks.assert_not_called()
         self.assertTrue(self.bot._match_requested)
+        self.bot.match_log.begin.assert_called_once_with('接管匹配队列')
 
     def test_ready_becomes_cancel_during_second_frame(self):
         frame = self.lobby('normal')

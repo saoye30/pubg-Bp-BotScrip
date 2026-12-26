@@ -1,5 +1,8 @@
 """模拟进程和临时 INI，不访问或关闭真实游戏。"""
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -8,6 +11,7 @@ import psutil
 import win32con
 
 from core.pubg_settings import AutoGameSession, ProfileRecoveryError, fixed_config
+from core.strategy import StrategySettings
 from main import DashboardApp
 
 
@@ -528,8 +532,60 @@ class AutoGameSessionTests(unittest.TestCase):
         bot.run.side_effect = RuntimeError('error')
         with patch('main.AutoGameSession') as session:
             session.return_value.finish.side_effect = lambda: bot.request_stop.assert_called_once()
-            with self.assertRaisesRegex(RuntimeError, 'error'):
+            with redirect_stderr(StringIO()) as log, self.assertRaises(RuntimeError) as caught:
                 app._run_auto_session()
+            self.assertIs(caught.exception, bot.run.side_effect)
+            self.assertIn('RuntimeError: error', log.getvalue())
             session.return_value.begin.assert_called_once()
             session.return_value.finish.assert_called_once()
         self.assertIsNone(bot.game_session)
+
+
+class SessionLoggingTests(unittest.TestCase):
+    def test_action_traceback_reaches_worker_log_once_before_finish(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch('main.Config.ROOT_DIR', root))
+
+        def failing_action(private_value='not-for-the-log'):
+            raise ValueError('动作失败')
+
+        for cleanup_error in (None, RuntimeError('清理失败'), ProfileRecoveryError('恢复失败')):
+            with self.subTest(cleanup=cleanup_error), patch('main.AutoGameSession') as factory, \
+                    patch('main.threading.Thread') as thread, patch('core.screen_ocr.close_ocr'):
+                app = Mock(closing=False, started_at=0, worker=None, strategy=StrategySettings(),
+                           log_queue=Queue(), events=Queue(), _pending_restores={},
+                           _recovery_path=None, _pubg_path_var=None)
+                app.password_var.get.return_value = ''
+                app.run_mode_var.get.return_value = 'test'
+                session = factory.return_value
+                before_finish = []
+
+                def finish():
+                    before_finish.extend(app.log_queue.queue)
+                    session.confirm_exit()
+                    if cleanup_error:
+                        raise cleanup_error
+
+                session.finish.side_effect = finish
+                DashboardApp._launch_worker(app, '靶场测试',
+                                            lambda: DashboardApp._run_game_session(app, failing_action, training=True))
+                thread.call_args.kwargs['target']()  # 同步执行工作线程，不启动焦点监控。
+                while not app.events.empty():
+                    app.events.get_nowait()()
+
+                early = '\n'.join(before_finish)
+                self.assertIn('Traceback (most recent call last)', early)
+                self.assertIn('in failing_action', early)
+                text = max((root / 'logs' / 'matches').glob('*.log')).read_text(encoding='utf8')
+                self.assertIn('异常中断（ValueError）', text)
+                self.assertNotIn('not-for-the-log', text)
+                self.assertIn('ValueError: 动作失败', early)
+                log = '\n'.join(app.log_queue.queue)
+                self.assertNotIn('not-for-the-log', log)
+                self.assertEqual(log.count('ValueError: 动作失败'), 1)
+                app._run_finished.assert_called_once_with(True, None)
+                if cleanup_error:
+                    self.assertIn(str(cleanup_error), log)
+                if isinstance(cleanup_error, ProfileRecoveryError):
+                    app._show_recovery_notice.assert_called_once_with(None, str(cleanup_error))
+                    self.assertIs(app._pending_restores[session.path], session)

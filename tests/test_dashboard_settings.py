@@ -94,6 +94,20 @@ class DashboardSettingsTests(unittest.TestCase):
         self.options = {w.cget('text'): w for w in children(self.app.details_page)
                         if isinstance(w, tk.Checkbutton)}
 
+    def test_match_log_folder_button_opens_local_directory_without_starting_task(self):
+        app = self.app
+        with TemporaryDirectory() as folder, patch('main.Config.ROOT_DIR', Path(folder)), \
+                patch('main.os.startfile') as launch, patch.object(app, '_launch_worker') as worker:
+            app.open_settings()
+            button, = [w for w in children(app.settings_page)
+                       if isinstance(w, tk.Button) and w.cget('text') == '对局日志']
+            self.assertTrue(button.cget('image'))
+            button.invoke()
+            expected = Path(folder) / 'logs' / 'matches'
+            self.assertTrue(expected.is_dir())
+            launch.assert_called_once_with(str(expected))
+            worker.assert_not_called()
+
     def test_password_control_saves_and_clears_without_saving_unrelated_drafts(self):
         app = self.app
         app._set_buttons(True)
@@ -520,6 +534,7 @@ class DashboardSettingsTests(unittest.TestCase):
         self.assertTrue(app.controller.solo_enabled)
         self.assertFalse(app.controller.observe_enabled)
         self.assertFalse(app.controller.landing_click)
+        self.assertEqual(app.controller.match_log.label, '城镇房区 · 靶场测试')
         self.assertEqual(app._training_solo.cget('state'), 'disabled')
         text = ' '.join(c.args[0] for c in log.call_args_list)
         self.assertIn('靶场测试 · 训练岛目标 城镇房区', text)

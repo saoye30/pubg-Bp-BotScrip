@@ -71,9 +71,11 @@ def _pins(mask, templates):
             yield (x + w//2, y + h//2), (x + w//2, y + h - 1)
 
 
-def pin_at_roof(image, anchor, templates):
+def pin_at_roof(image, anchor, templates, *, scale=1.):
     x, y = anchor
     left, top = max(0, x-24), max(0, y-38)
     mask = _yellow(image[top:y+10, left:x+25])
     tips = [tip for _, tip in _pins(mask, templates)]
-    return len(tips) == 1 and math.dist(tips[0], (x-left, y-top)) <= 4
+    # 高倍图配准误差会随倍率放大，允许一个底图像素，最多 6 个画面像素；全图仍为 4。
+    tolerance = min(6, max(4, scale))
+    return len(tips) == 1 and math.dist(tips[0], (x-left, y-top)) <= tolerance

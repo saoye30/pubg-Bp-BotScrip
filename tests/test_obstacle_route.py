@@ -1,9 +1,9 @@
-"""仅用合成帧复现近身横沿在后退中迅速离开视野的情况。"""
+"""用合成帧验证落地选路和受阻后的短退、翻越。"""
 import cv2
 import numpy as np
 import pytest
 
-from core.ground import LocalRoute
+from core.ground import LocalRoute, open_landing_lane
 
 
 def scene():
@@ -24,6 +24,49 @@ def rails():
     frame[69:74, 60:180] = frame[91:96, 60:180] = 20
     frame[69:110, 97:100] = 20
     return frame
+
+
+def field():
+    # 缓慢变化的地面亮度，带少量细碎纹理。
+    gray = np.arange(135)[:, None] + np.random.default_rng(7).integers(40, 60, (135, 240))
+    return cv2.cvtColor(gray.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+
+@pytest.mark.parametrize('side', ['a', 'd'])
+def test_landing_rechecks_preferred_lane_every_frame(side):
+    frame = field()
+    view = frame if side == 'a' else frame[:, ::-1]
+    other = 'd' if side == 'a' else 'a'
+    assert open_landing_lane(frame) == 'w'
+    assert open_landing_lane(frame, side) == side
+    view[54:110, 112:128] = 30  # 正前方立柱
+    view[65:102, 155:186:4] = 235  # 另一侧密集竖格
+    assert open_landing_lane(frame, 'w') == side
+    assert open_landing_lane(frame, other) == side
+    view[79:83, 44:94] = 95  # 原先畅通的一侧也出现横栏
+    assert open_landing_lane(frame, side) is None
+
+
+def test_landing_ignores_hud_and_minimap():
+    frame = field()
+    frame[:32:2] = frame[112::2] = 255
+    large = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_NEAREST)
+    # 小地图从 x=1424 开始，左边框再向外占一个缩小像素。
+    large[680:, 1416:1424] = 0
+    large[680:, 1424:] = 255
+    assert open_landing_lane(large) == 'w'
+    assert open_landing_lane(large, 'd') == 'd'
+    large[720:752, 1152:1408] = 30  # 小地图左边的近处横栏仍须生效。
+    assert open_landing_lane(large, 'd') == 'w'
+
+
+def test_landing_refuses_blank_wall_rails_and_clutter_even_when_moving():
+    wall, fence, clutter = field(), field(), field()
+    wall[74:94] = 115
+    fence[69:74] = fence[91:96] = 65
+    clutter[55:110:3, ::3] = 245
+    for frame in (scene() * 0, np.full_like(scene(), 255), wall, fence, clutter):
+        assert open_landing_lane(frame, 'w') is None
 
 
 @pytest.mark.parametrize('bar', [ledge, rails])

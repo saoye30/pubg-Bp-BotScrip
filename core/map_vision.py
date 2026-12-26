@@ -122,6 +122,20 @@ def _side_split_player(mask, hsv, x, y, w, h):
         return left + offset, top + offset
 
 
+def _edge_seam(seam, bright, expected):
+    """偏心断口须有一两行连续暗黄，且两侧都能看到亮黄圆弧。"""
+    for dark, body, disk in ((seam, bright, expected), (seam.T, bright.T, expected.T)):
+        rows = np.flatnonzero((dark & disk).sum(axis=1) >= .8 * disk.sum(axis=1))
+        if not 1 <= len(rows) <= 2 or rows[-1] - rows[0] > 1:
+            continue
+        first, last = rows[0], rows[-1]
+        if first < 2 or last >= len(disk)-2:
+            continue
+        if all(body[i, disk[i]].mean() >= .65 for i in (first-1, last+1)):
+            return True
+    return False
+
+
 def _fits_disk(raw, bright, joined, colors, pieces):
     """四个象限都要有亮黄色实体，不能只靠补缝造出圆心或缺失的一角。"""
     d = len(raw)
@@ -131,7 +145,12 @@ def _fits_disk(raw, bright, joined, colors, pieces):
     middle = np.s_[d//3:d-d//3, d//3:d-d//3]
     seam = raw & ~bright
     expected = _disk_mask(d, d//2)
-    if seam[middle].any():
+    if seam.any():
+        if not seam[middle].any():
+            # 下沿被切下时圆心仍然明亮，暗孔不能用偏心断口来解释。
+            if (not _edge_seam(seam, bright, expected)
+                    or np.any((~raw[middle]) & (colors[middle][:, :, 2] < 135))):
+                return False
         # 允许圆心的小白点，不能把整行地图底色或图钉内孔当作压暗的黄线。
         _, _, w, h = cv2.boundingRect((~raw[middle]).astype(np.uint8))
         # 压缩暗边只佐证盘内缺口，不能向外扩张圆盘。叠在上方的图钉可遮住一小段上弧。
@@ -140,7 +159,7 @@ def _fits_disk(raw, bright, joined, colors, pieces):
         return (w*h <= 8 and max(w, h) <= 4 and missing.sum() <= max(4, .08*expected.sum())
                 and mismatch.mean() <= .12 and mismatch[d//2:].mean() <= .12
                 and all(mismatch[y, x].mean() < .19 for y in sides for x in sides))
-    if seam.any() or not joined[middle].all():
+    if not joined[middle].all():
         return False
     if pieces >= 4:
         # 不透明十字线可能恰好切掉奇数直径的四个轴端像素。

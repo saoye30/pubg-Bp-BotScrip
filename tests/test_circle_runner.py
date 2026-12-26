@@ -39,6 +39,8 @@ class CircleRunnerTests(unittest.TestCase):
         frame, _ = bot.capture_game_screen.return_value
         frame[1030:1050, 754:1024] = 240
         frame[1030:1050, 1024:1090] = (4, 0, 233)
+        bot._ground_keys = {'w': True, 'a': True}
+        bot._human_key_hold.side_effect = lambda *args: bot.ensure_keys_released.assert_called_once()
         self.assertFalse(runner.tick(100.))
         self.assertTrue(runner.hit_on_map)
         self.assertEqual(bot._human_key_hold.call_count, 2)

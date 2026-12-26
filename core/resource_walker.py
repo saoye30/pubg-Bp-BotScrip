@@ -117,6 +117,9 @@ class ResourceWalker:
             return False
 
         # 定位和标点使用同一张地图，避免两次开关地图之间坐标失效。
+        # 空地步行可能仍按着前进和斜向键，不能在大地图遮挡视野时继续移动。
+        if getattr(self.bot, '_ground_keys', None) is not None:
+            self.bot.ensure_keys_released()
         self.screen_changed = True
         img, info = self._map_open()
         if img is None or info is None:

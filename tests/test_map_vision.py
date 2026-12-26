@@ -155,6 +155,48 @@ class CenterSplitTests(unittest.TestCase):
         self.assertCountEqual(player_candidates(frame), [(32.5, 38.5), (72.5, 38.5)])
         self.assertIsNone(player_position(frame))
 
+    def _lower_split_disk(self, fragments=False):
+        # 相对 y=13、14 两行暗黄，亮黄部分为 18×13 主体和 12×3 底弧。
+        frame = self.disk(offset=5)
+        frame[38:40, 32:34] = (145, 215, 225)
+        if fragments:
+            frame[27:29, 36:40] = YELLOW
+            frame[30:33, 42:44] = YELLOW
+        return frame
+
+    def test_off_center_seam_keeps_exact_center_in_all_orientations(self):
+        for fragments in (False, True):
+            frame = self._lower_split_disk(fragments)
+            for flip, center in ((None, (32.5, 38.5)), (0, (32.5, 40.5)),
+                                 (1, (66.5, 38.5)), (-1, (66.5, 40.5))):
+                image = frame if flip is None else cv2.flip(frame, flip)
+                for view, expected in ((image, center), (cv2.transpose(image), center[::-1])):
+                    with self.subTest(fragments=fragments, expected=expected):
+                        self.assertEqual(player_candidates(view), [expected])
+                        self.assertEqual(player_position(view), expected)
+
+    def test_lower_split_requires_arc_dark_yellow_seam_and_solid_disk(self):
+        for defect in ('missing_arc', 'gray_seam', 'hollow', 'flat_edges'):
+            with self.subTest(defect=defect):
+                frame = self._lower_split_disk()
+                if defect == 'missing_arc':
+                    frame[45:48, 24:42] = 0
+                elif defect == 'gray_seam':
+                    seam = frame[43:45, 24:42]
+                    seam[seam[:, :, 2] != 0] = (100, 100, 100)
+                elif defect == 'hollow':
+                    frame[35:43, 29:37] = 0
+                else:
+                    frame[30:33, 24:42] = frame[45:48, 24:42] = YELLOW
+                self.assertEqual(player_candidates(frame), [])
+                self.assertEqual(player_candidates(cv2.transpose(frame)), [])
+
+    def test_lower_split_and_intact_disk_remain_ambiguous(self):
+        frame = self._lower_split_disk(fragments=True)
+        cv2.circle(frame, (76, 44), 9, YELLOW, -1)
+        self.assertCountEqual(player_candidates(frame), [(32.5, 38.5), (76, 44)])
+        self.assertIsNone(player_position(frame))
+
 
 class HorizontalSplitTests(unittest.TestCase):
     def test_locate_disk_not_lower_fragment(self):

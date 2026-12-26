@@ -420,6 +420,33 @@ def _low_obstacle(gray):
     return sign, len(tops), top
 
 
+def open_landing_lane(frame, prefer=None):
+    """只按当前帧确认落地后的短程通路；原方向也须重新通过检查。"""
+    gray = _route_gray(frame)
+    if _low_obstacle(gray) is not None:  # 近身横沿已跨过两肩，不尝试斜穿。
+        return None
+
+    # 小地图左缘约 x=178，连边框一起避开；在各自的裁剪内计算邻域差。
+    clear = {}
+    for key, left, right in (('w', 96, 144), ('a', 64, 96), ('d', 144, 176)):
+        lane = gray[64:104, left:right]
+        if not 20 < lane.mean() < 235:
+            continue
+        if not all(3 < part.std() < 34 for part in (lane[:20], lane[20:])):
+            continue  # 近、远两段都须有可辨纹理，且不能明暗分裂过大。
+        # 3×3 邻域全平或反差过大时，既看总占比，也拦截横贯、纵贯的窄障碍。
+        contrast = cv2.morphologyEx(lane, cv2.MORPH_GRADIENT, None)
+        suspect = (contrast == 0) | (contrast > 55)
+        density = suspect.mean()
+        if density < .12 and max(suspect.mean(0).max(), suspect.mean(1).max()) < .45:
+            clear[key] = density
+    if prefer in clear:
+        return prefer
+    if 'w' in clear:
+        return 'w'
+    return min(clear, key=clear.get, default=None)
+
+
 class LocalRoute:
     """卡住先后退看路。一次受阻最多翻越一次、左右各绕一次。"""
     def __init__(self):

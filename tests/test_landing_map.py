@@ -329,6 +329,17 @@ class MapReplayTests(unittest.TestCase):
         self.base[536:538, 940:980] = 0
         self._assert_zoom_and_mark()
 
+    def test_lower_arc_and_pale_center_allow_zoom_then_verified_mark(self):
+        self.base[520:560, 930:990] = 0
+        disk = self.base[531:549, 951:969]
+        y, x = np.ogrid[:18, :18]
+        mask = (x-8.5)**2 + (y-8.5)**2 <= 81
+        disk[mask] = (0, 225, 240)
+        disk[13:15][mask[13:15]] = (0, 96, 103)
+        disk[8:10, 8:10] = (145, 215, 225)
+        self.base[528:530, 963:967] = (0, 225, 240)
+        self._assert_zoom_and_mark()
+
     def test_failed_overview_preserves_jump_and_schedules_one_recheck(self):
         route = HouseRoute.from_jump((540, 540), 0)
         self.assertTrue(route.follow(0, 28, True))
@@ -344,9 +355,51 @@ class MapReplayTests(unittest.TestCase):
             if now == 7:
                 self.assertFalse(route.due(21.9))
         self.assertFalse(route.due(1000))
+        self.assertFalse(route.visual_fallback)
         self.assertEqual(route.waypoint, (540, 540))
         self.assertNotIn(call('delete'), self.bot._ground_press.call_args_list)
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12]*4)
+        self.bot._click_verified_action.assert_not_called()
+
+    def test_open_walk_recheck_zooms_on_new_position_and_resumes_verified_roof(self):
+        route = HouseRoute.from_jump((420, 440), 0, solo=True)
+        route.follow(0, 28, True)
+        route.follow(.7, 28, True)
+        for now in (1, 4, 7, 10):
+            route.overview_failed = True
+            route.marked(None, now, map_retry=True)
+        self.assertTrue(route.visual_fallback)
+        for n in range(1, 12):
+            self.assertFalse(route.walked_open_lane(10+n*.25, .25))
+        self.assertTrue(route.walked_open_lane(13, .25))
+        self.assertFalse(route.due(13.3))
+        self.assertTrue(route.due(13.4))
+        marked = self.detail.copy()
+        cv2.circle(marked, (1053, 539), 7, (0, 245, 245), 3)
+        self.bot.capture_game_screen.side_effect = [(f, self.info) for f in
+            (self.base, self.base, self.detail, marked, marked, self.base)]
+        route.marked(self.flow.remark(route), 14, map_retry=True)
+        self.assertIn(call(self.info, (540, 540), 6), self.wheel.call_args_list)
+        self.assertTrue(route.active)
+        self.assertTrue(route.has_detail)
+        self.assertFalse(route.visual_fallback)
+        self.assertNotEqual(route.waypoint, (420, 440))
+
+    def test_solo_last_map_input_failure_cannot_reuse_previous_overview_miss(self):
+        route = HouseRoute.from_jump((540, 540), 0, solo=True)
+        route.follow(0, 28, True)
+        route.follow(.7, 28, True)
+        blank = self.base.copy()
+        blank[500:580, 920:1000] = 0
+        self.bot.capture_game_screen.return_value = (blank, self.info)
+        for now in (1, 4, 7):
+            route.marked(self.flow.remark(route), now, map_retry=True)
+            self.assertFalse(route.visual_fallback)
+        self.assertTrue(route.overview_failed)
+        self.wheel.return_value = False
+        route.marked(self.flow.remark(route), 10, map_retry=True)
+        self.assertFalse(route.visual_fallback)
+        self.assertFalse(route.due(1000))
         self.bot._click_verified_action.assert_not_called()
 
     def test_recheck_finds_overlapping_jump_and_resumes_only_on_new_roof_pin(self):

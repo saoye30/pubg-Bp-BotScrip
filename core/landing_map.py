@@ -314,6 +314,7 @@ class LandingMap:
             self.bot._wait_while_running(.35)
 
     def remark(self, route):
+        route.overview_failed = False  # 开图、输入等失败不能沿用上一轮的定位结果。
         self.interrupted = False
         self._opened = False
         try:
@@ -593,6 +594,9 @@ class HouseRoute:
         self.coarse_radius = 65
         self.detail_steps = 6
         self.retry_jump = False
+        self.solo_jump = False
+        self.visual_fallback = False
+        self.open_walk_seconds = 0.
         self.jump_recheck_delay = 15
         self.overview_failed = False
         self.area = None
@@ -609,6 +613,7 @@ class HouseRoute:
         route.coarse_radius = None  # 首次有效测距后确定，训练岛、跑圈和补点不变。
         route.retry_jump = True
         if solo:
+            route.solo_jump = True
             route.jump_recheck_delay = 3
         return route
 
@@ -626,9 +631,35 @@ class HouseRoute:
     def entry_until(self):
         return self.search.deadline if self.search else None
 
+    def walked_open_lane(self, now, elapsed):
+        """只累计连续有效的步行帧；换位后以新位置为中心复核一次，不再追原标。"""
+        if self.waypoint is None:
+            return False
+        self.open_walk_seconds += elapsed
+        if self.open_walk_seconds < 3:
+            return False
+        self.waypoint = None
+        self.coarse = False
+        self.remaining = 1
+        self.retry_at = now + .35
+        print('导航：已向空旷处换位，停步重新定位并搜索房区。')
+        return True
+
+    def start_visual_search(self, now):
+        # 只接受地面新画面复核的建筑。原区域标既不是屋顶，也不能用于绕楼。
+        self.solo_jump = False
+        self.coarse = False
+        self.waypoint = None
+        self.search = EntranceSearch(now)
+        print('导航：已复核前方建筑，仅按可见门和外墙寻找入口。')
+
     def finish_house(self, now):
         # 已精标的楼在 marked 中就记入排除表，离屋或找门超时后改选下一栋。
         self.search = None
+        if self.visual_fallback:
+            # 换位后只有一次重新定位机会，不反复接管同一面墙。
+            self.visual_fallback = False
+            self.remaining = 1
         self.retry_at = now
 
     def due(self, now):
@@ -695,6 +726,7 @@ class HouseRoute:
         self.map_misses = 0
         self.remaining -= 1
         if target is not None:
+            self.visual_fallback = False
             self.overview_failed = False
             self.waypoint = target.world
             self.coarse_mark = target.world if self.coarse else None
@@ -705,7 +737,13 @@ class HouseRoute:
                 self.excluded.append(target.world)
             self._start(now)
         elif not self.remaining and not self._schedule_recheck(now):
-            print('导航：标点重试用尽，停步，不追旧标或搜索附近建筑。')
+            if self.visual_fallback:
+                print('导航：换位后仍未确认新标，继续沿可见空地寻找建筑。')
+            elif self.solo_jump and self.overview_failed and not self.has_detail:
+                self.visual_fallback = True
+                print('导航：落地定位重试用尽，优先复核前方建筑，未发现时沿空旷处步行。')
+            else:
+                print('导航：标点重试用尽，停步，不追旧标或搜索附近建筑。')
 
     def exclude_combat_time(self, elapsed):
         """停步交战不消耗跟标和找门时间，也不能充当连续到达证据。"""

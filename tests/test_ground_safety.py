@@ -799,6 +799,110 @@ class GroundSafetyTests(unittest.TestCase):
         self.assertEqual(mark.call_count, 4)
         self.down.assert_not_called()
 
+    def test_solo_overview_exhausted_confirms_visible_door_without_reusing_pin(self):
+        self.solo_route()
+        door = [(890, 285, 1030, 735, .92, 1)]
+        self.bot._radar_offset = Mock(return_value=(9, 0))
+        def fail(route):
+            route.overview_failed = True
+
+        def frames():
+            yield from [0, .3, .65, .75, .85, 4, 4.1, 7.2, 7.3, 10.4, 10.5]
+            self.down.assert_not_called()
+            self.bot._detections.return_value = door
+            yield 10.6
+            self.down.assert_not_called()
+            self.bot._detections.return_value = []
+            yield 10.7
+            self.bot._detections.return_value = door
+            yield 10.8
+            self.down.assert_not_called()
+            yield 10.9
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.assertTrue(self.bot._ground_keys['ctrl'])
+            self.bot._detections.return_value = []
+            yield 11.
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            self.bot._radar_offset.assert_not_called()
+            yield from [35., 35.1, 40., 45.]
+            self.assertFalse(any(self.bot._ground_keys.values()))
+
+        with patch('logic.bot.LandingMap.remark', side_effect=fail) as mark, \
+                patch('logic.bot.facade', return_value=None):
+            self.run_frames(frames(), training=False, compass=[960]*22, distances=[25]*22)
+        self.assertEqual(mark.call_count, 5)  # 视觉找门结束后只再做一次地图复核。
+        self.assertNotIn(call('shift'), self.down.call_args_list)
+
+    def test_landing_walks_clear_lanes_until_door_and_rechecks_map_once(self):
+        self.solo_route()
+        def fail(route):
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            route.overview_failed = True
+
+        def frames():
+            yield from [0, .3, .65, .75, .85, 4, 4.1, 7.2, 7.3, 10.4, 10.5]
+            self.down.assert_not_called()
+            yield 10.6
+            self.down.assert_not_called()  # 不能按单帧判断走动。
+            yield 10.7
+            self.assertTrue(self.bot._ground_keys['w'] and self.bot._ground_keys['a'])
+            lane.return_value = None
+            yield 10.8
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            lane.return_value = 'd'
+            yield 10.9
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 11.
+            self.assertTrue(self.bot._ground_keys['w'] and self.bot._ground_keys['d'])
+            yield from [11 + n * .2 for n in range(1, 61)]
+            self.assertEqual(mark.call_count, 5)
+            self.assertTrue(self.bot._ground_keys['w'] and self.bot._ground_keys['d'])
+            self.bot._detections.return_value = [(890, 285, 1030, 735, .92, 1)]
+            yield 23.1
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 23.2
+            self.assertTrue(self.bot._ground_keys['ctrl'] and self.bot._ground_keys['w'])
+            self.assertFalse(self.bot._ground_keys['d'])
+
+        with patch('logic.bot.LandingMap.remark', side_effect=fail) as mark, \
+                patch('logic.bot.open_landing_lane', return_value='a') as lane, \
+                patch('logic.bot.facade', return_value=None):
+            self.run_frames(frames(), training=False, compass=[960]*90, distances=[25]*90)
+        self.assertNotIn(call('shift'), self.down.call_args_list)
+        self.up.assert_any_call('w', _pause=False)
+
+    def test_landing_walk_reconfirms_after_menu_and_stops_on_indoor_frame(self):
+        self.solo_route()
+        def fail(route):
+            route.overview_failed = True
+
+        def frames():
+            yield from [0, .3, .65, .75, .85, 4, 4.1, 7.2, 7.3, 10.4, 10.5, 10.6, 10.7]
+            self.assertTrue(self.bot._ground_keys['w'])
+            with patch('logic.bot.cursor_visible', return_value=True):
+                yield 10.8
+                self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 10.9
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 11.
+            self.assertTrue(self.bot._ground_keys['w'])
+            self.bot._pause_generation = 1
+            yield 11.1
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 11.2
+            self.assertFalse(any(self.bot._ground_keys.values()))
+            yield 11.3
+            self.assertTrue(self.bot._ground_keys['w'])
+            inside.return_value = True
+            yield 11.4
+            self.assertFalse(any(self.bot._ground_keys.values()))
+
+        with patch('logic.bot.LandingMap.remark', side_effect=fail), \
+                patch('logic.bot.open_landing_lane', return_value='w'), \
+                patch('logic.bot.indoors', return_value=False) as inside, \
+                patch('logic.bot.facade', return_value=None):
+            self.run_frames(frames(), training=False, compass=[960]*20, distances=[25]*20)
+
     def test_no_warehouse_search_without_outdoor_transition(self):
         self.solo_route()
         dim = np.full((1080, 1920, 3), 62, np.uint8)

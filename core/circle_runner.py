@@ -108,6 +108,9 @@ class CircleRunner:
         if self._stopped():
             return False
 
+        # 空地步行可能仍按着前进和斜向键，不能在大地图遮挡视野时继续移动。
+        if getattr(self.bot, '_ground_keys', None) is not None:
+            self.bot.ensure_keys_released()
         self.screen_changed = True
         img, info = self._map_open()
         if img is None:

@@ -49,7 +49,7 @@ from core.display import map_view, match_hud_template, screen_point
 from core.buildings import FacadeWorker, facade, indoors
 from core.ground import (DamageDodge, DoorEntry, DoorPrompt, DoorTrack, LocalRoute, OpenEntrance,
                          RoomProbe, ShelterExit, door_candidate, ground_level_doors, marked_entrance,
-                         room_view, stair_center)
+                         open_landing_lane, room_view, stair_center)
 from core.landing_map import HouseRoute, LandingMap, dim_compass_pin, near_roof_pin
 from core.map_vision import player_position
 from core.damage import DamageGate, read_settlement
@@ -1640,6 +1640,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         checked_wall = False
         door_track = DoorTrack()
         last_search = None
+        last_building = last_lane = None
         last_offset = last_wall_offset = 0.
         leaving = None
         clear_door_until = 0.
@@ -1682,6 +1683,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if last_pin and 0 < captured_at-last_pin[0] <= .45 and abs(pin-last_pin[1]) <= 80:
                         return pin
             return x
+
+        def same_building(previous, current):
+            context, start, before = previous
+            new_context, end, box = current
+            return (context == new_context and 0 < end-start <= .45
+                    and all(abs(box[k]-before[k]) <= .20 * before[size]
+                            for k, size in (('x', 'w'), ('y', 'h'), ('w', 'w'), ('h', 'h'))))
 
         combat_frame = None
         bag_retry_at = None
@@ -1726,6 +1734,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             while self.running:
                 # 任何提前 continue 的一帧（菜单、暂停、交互等）都打断画面跟踪。
                 previous_search, last_search = last_search, None
+                previous_building, last_building = last_building, None
+                previous_lane, last_lane = last_lane, None
                 if not checked_wall:
                     walls.invalidate()
                 checked_wall = False
@@ -2316,7 +2326,10 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     self._show_detections(overlay_boxes, people, current_window_info)
                     next_overlay = captured_at + .10
 
-                if not waiting_for_house and self.yolo_model is not None and bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
+                looking_for_building = (waiting_for_house and houses.visual_fallback and not houses.remaining
+                                        and bot_state == 'COMPASS_RUSH' and room is None)
+                scan_buildings = not waiting_for_house or looking_for_building
+                if scan_buildings and self.yolo_model is not None and bot_state not in ["VERIFY_DOOR", "ITEM_PICKUP", "AFK"]:
                     toilet_boxes, door_boxes = [], []
                     boxes = ([row for row in overlay_boxes
                               if int(row[5]) in (getattr(self, 'toilet_class_id', 0),
@@ -2359,7 +2372,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         door_track = DoorTrack()
                     valid_door_box = door_track.update(game_img, valid_door_box, captured_at)
 
-                if (not waiting_for_house and captured_at >= clear_door_until and not route.until
+                found = None
+                if (scan_buildings and captured_at >= clear_door_until and not route.until
                         and bot_state in ('COMPASS_RUSH', 'RUNNING', 'CIRCLING', 'APPROACH_DOOR')
                         and not valid_door_box):
                     checked_wall = True
@@ -2381,17 +2395,58 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             print('识别到房屋侧墙，保持距离寻找一层入口。')
                 if captured_at < clear_door_until:
                     valid_door_box = toilet_box = None
+                if looking_for_building:
+                    # 外墙线程已用当前画面复核纹理；模型框必须在连续两张新画面中稳定出现。
+                    box = valid_door_box or toilet_box
+                    if (time.monotonic() - captured_at > .32 or cursor_visible()
+                            or generation != getattr(self, '_pause_generation', 0)):
+                        stop_all()
+                        continue
+                    if box is None or box['h'] < h * .10:
+                        # 不按旧黄标前进。中断、障碍或换方向后，必须重新连续确认通路。
+                        context = (houses, generation, current_window_info)
+                        same_view = (previous_lane and previous_lane[0] == context
+                                     and 0 < captured_at - previous_lane[1] <= .45)
+                        prefer = previous_lane[2] if same_view else None
+                        lane = None
+                        if (captured_at >= clear_door_until and not doors.read(game_img)
+                                and not indoors(game_img)):
+                            lane = open_landing_lane(game_img, prefer)
+                        if (lane is None or time.monotonic() - captured_at > .32 or cursor_visible()
+                                or generation != getattr(self, '_pause_generation', 0)):
+                            stop_all()
+                        elif lane != prefer:
+                            stop_all()
+                            last_lane = (context, captured_at, lane)
+                        elif keys_pressed['w'] and houses.walked_open_lane(captured_at, captured_at - previous_lane[1]):
+                            stop_all()
+                        else:
+                            last_lane = (context, captured_at, lane)
+                            if recover(game_img, captured_at, keys_pressed['w'], allow_vault=False):
+                                continue
+                            move_ground('w', lane if lane != 'w' else None)
+                        time.sleep(.04)
+                        continue
+                    stop_all()
+                    if not found:
+                        context = (houses, generation, current_window_info, valid_door_box is not None)
+                        last_building = (context, captured_at, box)
+                        if not previous_building or not same_building(previous_building, last_building):
+                            continue
+                    houses.start_visual_search(captured_at)
                 if houses is not None and houses.at_house:
                     # 精标路线每帧先查 F，再决定是否前进或横移。不要进入无标模式的
                     # 长按顶门、丢框回罗盘或阻塞式绕桩，转角暂时丢框也保留本栋进度。
-                    offset = (training_radar_offset(game_img, self.radar_templates, roof=True) if training
-                              else self._radar_offset(game_img, roof=True))
-                    distance = math.hypot(*offset) if offset is not None else None
-                    pin = marker_x(game_img, distance)
+                    offset = pin = None
+                    if not houses.visual_fallback:
+                        offset = (training_radar_offset(game_img, self.radar_templates, roof=True) if training
+                                  else self._radar_offset(game_img, roof=True))
+                        distance = math.hypot(*offset) if offset is not None else None
+                        pin = marker_x(game_img, distance)
                     search = houses.search
                     # 标记与玩家圆点重叠时，小地图模板可能失配。只用场景标佐证方向，
                     # 不伪造小地图距离，也不允许未到楼前用此分支接管路线。
-                    near_pin = (not training and offset is None and captured_at - search.last_near > 3.5
+                    near_pin = (not training and pin is not None and offset is None and captured_at - search.last_near > 3.5
                                 and near_roof_pin(game_img, pin))
                     approaching = search.approaching
                     error, longitudinal, sideways = search.step(

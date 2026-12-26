@@ -34,27 +34,45 @@ def _target(boxes, w, h, *, training):
     return min(candidates, key=lambda a: (a[0]+a[2]-w)**2 + (a[1]+a[3]-h)**2, default=None)
 
 
-def _same_item(before, after, item):
-    # OCR 期间可能换页或物品列表重排；点击前复核该行是否还在原位。
+def _same_region(before, after, region):
     if after is None or before.shape != after.shape:
         return False
-    region = (slice(item.y-12, item.y+12), slice(item.x-34, item.x+34))
     a, b = [cv2.cvtColor(img[region], cv2.COLOR_BGR2GRAY) for img in (before, after)]
     return min(a.std(), b.std()) > 8 and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .78
 
 
-def pickup_nearby(bot, active, wait, *, solo=False, hover=False, check_only=False):
+def _same_item(before, after, item):
+    return _same_region(before, after, (slice(item.y-12, item.y+12), slice(item.x-34, item.x+34)))
+
+
+def pickup_nearby(bot, active, wait, *, solo=False, hover=False, check_only=False, menu_status=None):
     """只点 OCR 确认的附近物品行。返回最后确认的背包，读取失败或中断返回 None。"""
     attempted = []
     generation = getattr(bot, '_pause_generation', 0)
+
+    def ready():
+        return active() and cursor_visible() and generation == getattr(bot, '_pause_generation', 0)
+
     for step in range(6):
-        if not wait(.55 if not step else .32) or not active() or not cursor_visible():
+        if menu_status:
+            menu_status(False)
+        if not wait(.55 if not step else .32) or not ready():
             return None
         frame, info = bot.capture_game_screen()
         inv = read_inventory(frame)
-        if not inv or inv.weapon_conflict or not info or not active() or not cursor_visible():
+        # 仅开包首帧允许一次延迟复核，不按第二次 Tab，不重试拾取后的未知页面。
+        if step == 0 and inv is None and info and ready():
+            if not wait(.2) or not ready():
+                return None
+            frame, current = bot.capture_game_screen()
+            if info != current:
+                return None
+            inv = read_inventory(frame)
+        if not inv or not info or not ready():
             return None
-        if generation != getattr(bot, '_pause_generation', 0):
+        if menu_status:
+            menu_status(True)
+        if inv.weapon_conflict:
             return None
         if solo and attempted and attempted[-1].name in CALIBER and not inv.equipped:
             return None  # 尚未确认装备，不继续换枪或拿错口径。
@@ -78,8 +96,13 @@ def pickup_nearby(bot, active, wait, *, solo=False, hover=False, check_only=Fals
             else:
                 win32api.SetCursorPos(point)
         fresh, current = bot.capture_game_screen()
-        if info != current or not _same_item(frame, fresh, item):
-            return inv if inv.equipped else None
+        # 光标仍在、物品文字未变，也不能证明期间没有换页。复核「附近」标题。
+        if info != current or not _same_region(frame, fresh, (slice(48, 93), slice(90, 236))):
+            if menu_status:
+                menu_status(False)
+            return None
+        if not _same_item(frame, fresh, item):
+            return None  # 换页或列表重排后，旧帧也不能再用于切枪、换弹。
         with bot._input_lock:
             if (not active() or not cursor_visible() or win32gui.GetCursorPos() != point
                     or generation != getattr(bot, '_pause_generation', 0)):
@@ -104,8 +127,11 @@ class RoomInventory:
         return now - self.started_at >= ROOM_STAY_SECONDS
 
     def hold(self, bot, frame, now, *, solo, check_circle):
+        generation = getattr(bot, '_pause_generation', 0)
+
         def active():
-            return bot._ground_input_allowed() and not bot.check_interrupt()
+            return (bot._ground_input_allowed() and not bot.check_interrupt()
+                    and generation == getattr(bot, '_pause_generation', 0))
 
         if not active():
             return True
@@ -160,9 +186,9 @@ class SoloPlay:
     def _wait(self, seconds):
         return not self.observer.stop.wait(seconds) and self.active()
 
-    def _tap(self, key):
+    def _tap(self, key, *, generation=None):
         with self.bot._input_lock:
-            if not self.active():
+            if not self.active() or (generation is not None and generation != getattr(self.bot, '_pause_generation', 0)):
                 return False
             if False in self.bot.human_key_tap(key):
                 self.bot.request_stop()
@@ -170,23 +196,32 @@ class SoloPlay:
             return True
 
     def _inventory(self, *, check_only=False, hover=False):
-        return pickup_nearby(self.bot, self.active, self._wait, solo=True, check_only=check_only, hover=hover)
+        def menu_status(confirmed):
+            self._bag_confirmed = confirmed
+
+        return pickup_nearby(self.bot, self.active, self._wait, solo=True, check_only=check_only,
+                             hover=hover, menu_status=menu_status)
 
     def loot(self, *, check_only=False, room_search=False):
         """F10 只在确认进屋后传入 room_search；F8 不自动切空手。"""
+        generation = getattr(self.bot, '_pause_generation', 0)
         self.previous = self.weapon = None
         self.shots = 0
         if not self.active() or cursor_visible():
             return
-        if not self._tap('tab'):
+        if not self._tap('tab', generation=generation):
             return
         print('背包：跟标期间只确认主武器。' if check_only else '背包：已按背包键，检查可拾取物和主武器。')
+        self._bag_confirmed = False
+        inventory = None
         try:
             inventory = self._inventory(check_only=check_only, hover=room_search)
         finally:
-            if self.active() and cursor_visible():
-                self._tap('tab')
+            if (inventory is not None or self._bag_confirmed) and self.active() and cursor_visible():
+                self._tap('tab', generation=generation)
             self.next_loot = time.monotonic() + 6
+        if generation != getattr(self.bot, '_pause_generation', 0):
+            return
         if inventory is None:
             print('单排：背包或拾取结果未确认，不切换武器。')
             return
@@ -197,13 +232,13 @@ class SoloPlay:
         if not self._wait(.4) or cursor_visible():
             return
         if not equipped:
-            if self._tap('x'):
+            if self._tap('x', generation=generation):
                 print('全自动：进屋搜索后没有主武器，已按 X 切换为空手。')
                 return inventory
             return
-        if not self._tap(equipped[0]):
+        if not self._tap(equipped[0], generation=generation):
             return
-        if not self._wait(.85) or cursor_visible() or not self._tap('r'):
+        if not self._wait(.85) or cursor_visible() or not self._tap('r', generation=generation):
             return
         self.weapon = equipped
         self.next_fire = time.monotonic() + 3

@@ -140,7 +140,7 @@ def game_mode_value(settings):
 
 
 def pre_start_clicks(settings):
-    """顶部模式确认后才执行的模式内选项；模式标签通过图像定位。"""
+    """模式确认后的人称、队伍选项。地图由 PreStartSetup 识别后单独处理。"""
     clicks = []
     if settings.arcade_mode:
         return clicks
@@ -162,7 +162,6 @@ def pre_start_clicks(settings):
     point = {'单人': PRE_START_CLICK_POINTS['team_solo'], '单双': PRE_START_CLICK_POINTS['team_duo'],
              '单四': PRE_START_CLICK_POINTS['team_squad']}[team]
     clicks.append((team + '模式', point))
-    clicks.append(('地图切换', PRE_START_CLICK_POINTS['normal_map_switch']))
     return clicks
 
 

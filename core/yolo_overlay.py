@@ -91,6 +91,9 @@ class YoloOverlay:
             self.canvas.create_text(x1 + 4, y1 + 3, anchor="nw", fill=color,
                                     font=("Consolas", 11, "bold"),
                                     text=f"{name} {confidence:.2f}")
+        # 最后挖空交互提示区，避免框线截断 F 字形或遮住推门/关闭门文字。
+        hud = box_to_viewport((1050, 590, 1280, 710), viewport)
+        self.canvas.create_rectangle(*hud, outline="", fill=TRANSPARENT)
         self.window.deiconify()
         win32gui.SetWindowPos(self.hwnd, win32con.HWND_TOPMOST, x, y, width, height,
                               win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)

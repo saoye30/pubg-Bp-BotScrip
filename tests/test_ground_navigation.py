@@ -55,6 +55,70 @@ class DoorEntryTests(unittest.TestCase):
             self.assertEqual(entry.update('close', .9, b), 'wait')
             self.assertEqual(entry.update(None, 1., b), 'inside')
 
+    def test_close_once_only_after_crossing_and_stable_indoor_prompt(self):
+        a, b = np.random.default_rng(7).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        for feedback, end in [('push', 1.3), ('close', 2.2), (None, 2.2)]:
+            entry = DoorEntry(0, pushed=True)
+            with self.subTest(feedback=feedback), patch('core.buildings.indoors', return_value=True):
+                self.assertEqual(entry.update('close', .2, a), 'walk')
+                self.assertEqual(entry.update('close', .9, b), 'wait')
+                self.assertEqual(entry.update('close', 1., b), 'close')
+                self.assertEqual(entry.update('close', 1.1, b), 'wait')
+                self.assertEqual(entry.update(feedback, end, b), 'inside')
+
+    def test_close_prompt_can_return_after_a_gap_at_threshold(self):
+        a, b = np.random.default_rng(7).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        with patch('core.buildings.indoors', return_value=True):
+            for final_prompt in ('close', None):
+                entry = DoorEntry(8.9, approaching=True)
+                self.assertEqual(entry.update('close', 9., a), 'walk')
+                self.assertEqual(entry.update(None, 9.6, b), 'wait')
+                self.assertEqual(entry.update(None, 9.7, b), 'wait')
+                self.assertEqual(entry.update(final_prompt, 9.8, b), 'wait')
+                if final_prompt:
+                    self.assertEqual(entry.update('close', 9.9, b), 'close')
+                else:
+                    self.assertEqual(entry.update(None, 10.2, b), 'inside')
+
+    def test_starting_indoors_beside_open_door_never_closes_it(self):
+        entry = DoorEntry(0)
+        with patch('core.buildings.indoors', return_value=True):
+            self.assertEqual(entry.update('close', .1, None), 'wait')
+            self.assertEqual(entry.update('close', .2, None), 'inside')
+
+    def test_filter_window_upper_floor_and_clipped_door(self):
+        from core.ground import door_candidate
+        self.assertFalse(door_candidate(700, 300, 1080, 540, 1080))
+        self.assertFalse(door_candidate(910, 120, 990, 300, 1080))
+        self.assertTrue(door_candidate(930, 415, 990, 595, 1080))
+        self.assertTrue(door_candidate(380, 0, 1380, 1080, 1080))
+
+    def test_vertical_window_next_to_ground_level_door(self):
+        from core.ground import marked_entrance
+        window = dict(x=960, y=472, w=60, h=112)
+        door = dict(x=1138, y=490, w=65, h=146)
+        self.assertEqual(marked_entrance([], [window, door], 1920, True), (None, door))
+        # 跟标的范围以外的另一栋楼不能排除当前候选。
+        other = dict(door, x=1310)
+        self.assertEqual(marked_entrance([], [window, other], 1920, True), (None, window))
+
+    def test_menu_during_crossing_requires_fresh_proof_without_replaying_keys(self):
+        a, b = np.random.default_rng(7).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        self.assertFalse(DoorEntry(0, pushed=True).interrupt(.7))
+        with patch('core.buildings.indoors', return_value=True):
+            for frame, expected in [(a, 'cancel'), (b, 'wait')]:
+                entry = DoorEntry(0, pushed=True)
+                self.assertEqual(entry.update('close', .1, a), 'walk')
+                self.assertTrue(entry.interrupt(.8))
+                self.assertTrue(entry.interrupt(1.))
+                self.assertEqual(entry.update('close', 1.3, frame), expected)
+                if expected == 'wait':
+                    self.assertEqual(entry.update('close', 1.4, frame), 'inside')
+            entry = DoorEntry(0, pushed=True)
+            self.assertEqual(entry.update('close', .1, a), 'walk')
+            self.assertTrue(entry.interrupt(.8))
+            self.assertFalse(entry.interrupt(3.))
+
     def test_unchanged_doorframe_vetoes_sheltering_outside(self):
         entry = DoorEntry(0, pushed=True)
         frame = np.random.default_rng(5).integers(0, 255, (135, 240, 3), dtype=np.uint8)
@@ -78,15 +142,28 @@ class ExitTests(unittest.TestCase):
     def test_only_open_after_confirmation_then_cross(self):
         from core.ground import ShelterExit
         exit = ShelterExit(0)
-        actions = [exit.update(p, t) for p, t in [('push', 0), ('push', .1), ('push', .3),
-                                                  ('close', .5), ('close', .6), (None, 1), (None, 2)]]
+        a, b = np.random.default_rng(3).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        prompts = [('push', 0), ('push', .1), ('push', .3), ('close', .5), ('close', .6), (None, 1), (None, 2)]
+        with patch('core.buildings.indoors', return_value=False):
+            actions = [exit.update(p, t, a if t < 1 else b) for p, t in prompts]
         self.assertEqual(actions, ['wait', 'open', 'wait', 'wait', 'walk', 'walk', 'outside'])
+
+    def test_interior_door_or_blocked_threshold_is_not_an_exit(self):
+        from core.ground import ShelterExit
+        a, b = np.random.default_rng(7).integers(0, 255, (2, 135, 240, 3), dtype=np.uint8)
+        for frame, indoor, expected in [(a, False, 'retry'), (b, True, 'retry'), (b, False, 'outside')]:
+            exit = ShelterExit(0)
+            with patch('core.buildings.indoors', return_value=indoor):
+                self.assertEqual(exit.update('close', 0, a), 'wait')
+                self.assertEqual(exit.update('close', .1, a), 'walk')
+                self.assertEqual(exit.update(None, 1.4, frame), expected)
 
     def test_unconfirmed_door_never_walks(self):
         from core.ground import ShelterExit
         exit = ShelterExit(0)
-        self.assertEqual(exit.update(None, 0), 'turn')
-        self.assertEqual(exit.update('push', 7), 'retry')
+        frame = np.zeros((135, 240, 3), dtype=np.uint8)
+        self.assertEqual(exit.update(None, 0, frame), 'turn')
+        self.assertEqual(exit.update('push', 7, frame), 'retry')
 
 
 class LocalRouteTests(unittest.TestCase):

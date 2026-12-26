@@ -290,8 +290,11 @@ class RunSafetyTests(unittest.TestCase):
         self.run_auto_offline(True, [0, 121, 301])
         self.bot.capture_game_screen.assert_called_once()
 
-    def test_match_requires_fresh_button_and_uses_latest_window_position(self):
+    @patch('logic.bot.read_map_name', return_value='艾伦格')
+    def test_match_requires_fresh_button_and_uses_latest_window_position(self, _map_name):
         bot = self.bot
+        bot.party_vision = Mock()
+        bot.party_vision.lobby_status.return_value = 'solo'
         bot.mode_vision = Mock()
         bot.mode_vision.detect.side_effect = lambda frame, info: None if frame == 'loading' else LobbyTabs('normal', {})
         bot._human_click = Mock()
@@ -311,7 +314,8 @@ class RunSafetyTests(unittest.TestCase):
         self.assertTrue(bot.is_paused)
         self.assertEqual(bot._human_click.call_count, 1)
 
-    def test_stuck_lobby_stops_after_three_attempts_and_loading_resets_limit(self):
+    @patch('logic.bot.read_map_name', return_value='艾伦格')
+    def test_stuck_lobby_stops_after_three_attempts_and_loading_resets_limit(self, _map_name):
         bot = self.bot
         bot.bring_pubg_to_front.return_value = True
         bot._match_requested = False
@@ -321,6 +325,8 @@ class RunSafetyTests(unittest.TestCase):
         bot.handle_endgame = Mock(return_value=False)
         bot.damage_gate = Mock()
         bot._wait_while_running = Mock(return_value=True)
+        bot.party_vision = Mock()
+        bot.party_vision.lobby_status.return_value = 'solo'
         bot.mode_vision = Mock()
         bot.mode_vision.detect.side_effect = lambda frame, info: None if frame == 'loading' else LobbyTabs('normal', {})
         bot._human_click = Mock()

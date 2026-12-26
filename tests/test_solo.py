@@ -13,6 +13,37 @@ from logic.solo import SoloPlay
 
 
 class InventoryTests(unittest.TestCase):
+    def test_drink_icon_is_not_part_of_the_label_or_click_position(self):
+        rows = [('附近', 106, 60, 56, 24), ('库存', 376, 60, 52, 24),
+                ('1', 120, 124, 23, 40), ('能', 169, 140, 12, 12), ('量', 184, 140, 12, 12),
+                ('饮', 198, 140, 12, 12), ('料', 214, 140, 12, 13), ('1', 315, 139, 4, 14),
+                ('托腮板（精确射手步', 168, 191, 126, 12), ('Sl2K)', 168, 283, 36, 12),
+                ('头盔（2级）', 168, 323, 64, 13)]
+        inv = parse_inventory(rows, [])
+        self.assertEqual(inv.nearby, (Item('能量饮料', 198, 146),))
+        self.assertEqual(inv.next_item(), inv.nearby[0])
+
+    def test_ammo_ocr_typo_and_reflow_keep_exact_caliber_and_row(self):
+        header = [('附近', 106, 60, 56, 24)]
+        first = parse_inventory(header + [('45口径孑弹', 171, 139, 79, 14),
+                                         ('沙漠之鹰', 169, 200, 57, 14)], [])
+        self.assertEqual(first.nearby, (Item('.45', 210, 146),))
+        self.assertIsNone(first.next_item())
+        second = parse_inventory(header + [('背包（2级）', 169, 139, 64, 16),
+                                          ('.45口径子弹', 168, 200, 82, 14),
+                                          ('45口径孑弹盒', 168, 261, 92, 14),
+                                          ('1能量饮料', 168, 322, 68, 14)], [('UMP45', 1320, 130, 64, 20)])
+        self.assertEqual(second.nearby, (Item('.45', 209, 207),))
+        self.assertEqual(second.next_item(), second.nearby[0])
+
+    def test_generic_menu_words_or_misplaced_title_do_not_confirm_inventory(self):
+        for text, x, y in [('库存', 375, 60), ('地面', 103, 98), ('INVENTORY', 380, 60),
+                           ('附近', 420, 60), ('附近', 106, 130)]:
+            with self.subTest(text=text, x=x, y=y):
+                self.assertIsNone(parse_inventory([(text, x, y, 56, 20), ('能量饮料', 169, 200, 57, 14)], []))
+        self.assertEqual(parse_inventory([('库存', 375, 60, 56, 20), ('地面', 103, 98, 28, 12)], []),
+                         Inventory(None, ()))
+
     def test_require_title_and_exact_gun_name(self):
         rows = [('M416', 100, 145, 50, 20)]
         self.assertIsNone(parse_inventory([], rows))
@@ -228,6 +259,7 @@ class SoloTests(unittest.TestCase):
 
     def setup_inventory(self):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[60:84, 106:162:2] = 160
         frame[150:215, 120:180:2] = 220
         info = {'screen_pos': (5, 6), 'border': (0, 0), 'real_client_size': (960, 540)}
         self.bot.capture_game_screen = Mock(return_value=(frame, info))
@@ -244,13 +276,46 @@ class SoloTests(unittest.TestCase):
 
     def test_formal_unknown_inventory_does_not_switch_to_hands(self):
         self.setup_inventory()
+        with patch('logic.solo.read_inventory', return_value=None) as read:
+            self.assertIsNone(self.play.loot(room_search=True))
+        self.assertEqual(read.call_count, 2)
+        self.bot.human_key_tap.assert_called_once_with('tab')
+        self.bot.human_move_cursor.assert_not_called()
+        self.mouse.assert_not_called()
+
+    def test_confirmed_bag_with_conflicting_slot_closes_without_switching(self):
+        self.setup_inventory()
         conflict = parse_inventory([('附近', 80, 60, 48, 24), ('AKM', 1320, 135, 62, 20)],
                                    [('M416', 1320, 135, 62, 20)])
-        for inv in (None, conflict):
-            self.bot.human_key_tap.reset_mock()
-            with patch('logic.solo.read_inventory', return_value=inv):
-                self.assertIsNone(self.play.loot(room_search=True))
-            self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+        with patch('logic.solo.read_inventory', return_value=conflict) as read:
+            self.assertIsNone(self.play.loot(room_search=True))
+        read.assert_called_once()
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_room_first_frame_not_ready_rechecks_then_picks_drink_once(self):
+        frame, _ = self.setup_inventory()
+        frame[140:153, 169:226:2] = 230
+        self.bot.human_move_cursor.side_effect = lambda x, y: setattr(self, 'position', (x, y)) or True
+        drink = Inventory(None, (Item('能量饮料', 198, 146),))
+        with patch('logic.solo.read_inventory', side_effect=[None, drink, drink]):
+            self.assertEqual(self.play.loot(room_search=True), drink)
+        self.bot.human_move_cursor.assert_called_once_with(104, 79)
+        self.assertEqual([a.args[0] for a in self.mouse.call_args_list],
+                         [win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP])
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab'), call('x')])
+
+    def test_pause_while_waiting_for_second_frame_cancels_retry_and_close(self):
+        self.setup_inventory()
+
+        def wait(seconds):
+            if seconds == .2:
+                self.bot._pause_generation = 1
+            return True
+
+        with patch.object(self.play, '_wait', side_effect=wait), patch('logic.solo.read_inventory', return_value=None) as read:
+            self.assertIsNone(self.play.loot(room_search=True))
+        read.assert_called_once()
+        self.bot.human_key_tap.assert_called_once_with('tab')
 
     def test_formal_empty_room_blocked_by_visible_menu_after_close(self):
         self.setup_inventory()
@@ -320,6 +385,52 @@ class SoloTests(unittest.TestCase):
         with patch('logic.solo.read_inventory', side_effect=paused):
             self.play.loot()
         self.mouse.assert_not_called()
+        self.bot.human_key_tap.assert_called_once_with('tab')
+
+    def test_room_hover_rechecks_header_even_when_drink_label_is_unchanged(self):
+        frame, info = self.setup_inventory()
+        frame[140:153, 169:226:2] = 230
+        menu = frame.copy()
+        menu[:117] = 0
+        self.bot.capture_game_screen.side_effect = [(frame, info), (menu, info), (menu, info)]
+        self.bot.human_move_cursor.side_effect = lambda x, y: setattr(self, 'position', (x, y)) or True
+        inv = Inventory(None, (Item('能量饮料', 198, 146),))
+        with patch('logic.solo.read_inventory', side_effect=[inv, None]):
+            self.assertIsNone(self.play.loot(room_search=True))
+        self.mouse.assert_not_called()
+        self.bot.human_key_tap.assert_called_once_with('tab')
+
+    def test_room_hover_does_not_use_old_equipped_result_after_row_changes(self):
+        frame, info = self.setup_inventory()
+        moved = frame.copy()
+        moved[117:] = np.roll(frame[117:], 61, axis=0)
+        self.bot.capture_game_screen.side_effect = [(frame, info), (moved, info)]
+        self.bot.human_move_cursor.side_effect = lambda x, y: setattr(self, 'position', (x, y)) or True
+        inv = Inventory(('1', 'UMP45'), (Item('.45', 150, 160),))
+        with patch('logic.solo.read_inventory', return_value=inv):
+            self.assertIsNone(self.play.loot(room_search=True))
+        self.bot.human_move_cursor.assert_called_once_with(80, 86)
+        self.mouse.assert_not_called()
+        self.assertIsNone(self.play.weapon)
+        self.assertEqual(self.bot.human_key_tap.call_args_list, [call('tab'), call('tab')])
+
+    def test_room_pause_during_initial_read_does_not_start_pickup_or_close_menu(self):
+        from logic.solo import RoomInventory
+        frame, _ = self.setup_inventory()
+        self.cursor.side_effect = None
+        self.cursor.return_value = True
+        room = RoomInventory()
+        room.owned = True
+
+        def paused(_):
+            self.bot._pause_generation = getattr(self.bot, '_pause_generation', 0) + 1
+            return Inventory(None, ())
+
+        with patch('logic.solo.read_inventory', side_effect=paused), patch('logic.solo.pickup_nearby') as pickup:
+            room.hold(self.bot, frame, 10., solo=False, check_circle=False)
+            room.hold(self.bot, frame, 12., solo=False, check_circle=True)
+        pickup.assert_not_called()
+        self.bot.human_key_tap.assert_not_called()
 
     def test_room_bag_stays_open_and_ignores_unowned_cursor(self):
         from logic.solo import RoomInventory
@@ -366,7 +477,9 @@ class SoloTests(unittest.TestCase):
 
     def test_changed_row_no_right_click_or_false_weapon(self):
         frame, info = self.setup_inventory()
-        self.bot.capture_game_screen.side_effect = [(frame, info), (np.zeros_like(frame), info)]
+        changed = frame.copy()
+        changed[117:] = 0
+        self.bot.capture_game_screen.side_effect = [(frame, info), (changed, info)]
         with patch('logic.solo.read_inventory', return_value=Inventory(None, (Item('AKM', 150, 160),))):
             self.play.loot()
         self.assertIsNone(self.play.weapon)

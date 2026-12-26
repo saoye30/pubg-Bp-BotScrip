@@ -603,7 +603,7 @@ class DashboardApp:
         text = f'地图点位：{counts}。' if names else '未载入地图点位，请在任务计划中重新载入点位。'
         if names and missing:
             text += f'{missing}暂无可用点位。'
-        self._map_summary.configure(text=text + '与任务计划共用选择，游戏内地图需手动选择。')
+        self._map_summary.configure(text=text + '与任务计划共用选择，普通模式会识别并切换到目标地图。')
 
     def _sync_detail_context(self):
         if not hasattr(self, '_auto_details'):
@@ -961,7 +961,7 @@ class DashboardApp:
         header = tk.Frame(win, bg=self.PANEL_2, padx=20, pady=14)
         header.grid(row=0, column=0, sticky='ew', padx=16, pady=(16, 10))
         self._label(header, '地图点位控制', 15, self.TEXT, 'bold').pack(anchor='w')
-        self._label(header, '可使用资源、房区和厕所点位 · 地图需在游戏内手动选择 · 设置保存后生效', 9, self.MUTED).pack(anchor='w', pady=(3, 0))
+        self._label(header, '可使用资源、房区和厕所点位 · 普通模式自动核对地图 · 设置保存后生效', 9, self.MUTED).pack(anchor='w', pady=(3, 0))
 
         content = tk.Frame(win, bg=self.BG)
         content.grid(row=1, column=0, sticky='nsew', padx=16)

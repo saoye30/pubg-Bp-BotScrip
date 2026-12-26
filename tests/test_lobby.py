@@ -7,8 +7,30 @@ import cv2
 import numpy as np
 
 from core.display import ClientArea, normalize_frame
+from core.lobby import read_map_name
+from core.prestart import PreStartSetup
 from core.strategy import StrategySettings
 from logic.bot import PUBGSmartMarkerV9
+
+
+class MapNameTests(unittest.TestCase):
+    def test_reads_only_title_and_joins_chinese_characters(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[720:740, 206:258] = 180
+        frame[678, 230] = frame[748, 230] = frame[732, 387] = 255
+        words = [('格', 348, 26, 51, 53), ('艾', 242, 26, 52, 53), ('伦', 296, 26, 50, 53)]
+        with patch('core.screen_ocr.read_words', return_value=(words, [])) as ocr:
+            self.assertEqual(read_map_name(frame), '艾伦格')
+        title = ocr.call_args.args[0]
+        self.assertGreater(title.max(), 0)
+        self.assertLess(title.max(), 255)
+
+    def test_missing_partial_or_ambiguous_text_is_not_a_map(self):
+        frame = np.ones((1080, 1920, 3), np.uint8)
+        for result in (None, ([], []), ([('米拉', 260, 22, 100, 50)], []),
+                       ([('荣都', 150, 22, 100, 50), ('泰戈', 350, 22, 100, 50)], [])):
+            with self.subTest(result=result), patch('core.screen_ocr.read_words', return_value=result):
+                self.assertIsNone(read_map_name(frame))
 
 
 class LobbyModeTests(unittest.TestCase):
@@ -21,6 +43,9 @@ class LobbyModeTests(unittest.TestCase):
         bot.running, bot.is_paused, bot.is_waiting_for_jump = True, False, False
         bot.pubg_hwnd, bot._input_lock = 77, RLock()
         bot._prestart_done = True
+        bot._leave_party = Mock(return_value=True)
+        bot.party_vision = Mock()
+        bot.party_vision.lobby_status.return_value = 'solo'
         for name in ('toggle_desktop_icons', 'request_stop', 'human_click', '_human_click',
                      '_human_key_hold', '_human_react', '_lobby_side_tasks'):
             setattr(bot, name, Mock())
@@ -110,6 +135,68 @@ class LobbyModeTests(unittest.TestCase):
     def test_ambiguous_selection_and_transition_do_not_open_map(self):
         self.run_frames([self.lobby(None, 'normal'), np.zeros((1080, 1920, 3), np.uint8)], 2)
         self.bot.human_click.assert_not_called()
+        self.bot.party_vision.lobby_status.assert_not_called()
+        self.bot._leave_party.assert_not_called()
+
+    def test_disallowed_match_skips_party_check(self):
+        self.bot._allow_match.return_value = False
+        self.bot.party_vision.lobby_status.return_value = 'grouped'
+        self.run_frames([self.lobby('normal')], 1)
+        self.bot._allow_match.assert_called_once()
+        self.bot.party_vision.lobby_status.assert_not_called()
+        self.bot._leave_party.assert_not_called()
+
+    def test_grouped_leaves_before_mode_switch_even_without_start_button(self):
+        self.bot.party_vision.lobby_status.return_value = 'grouped'
+        self.bot._switch_lobby_mode = Mock()
+        self.run_frames([self.lobby('competitive')], 1)
+        self.bot._leave_party.assert_called_once()
+        self.bot._switch_lobby_mode.assert_not_called()
+        self.bot._lobby_side_tasks.assert_not_called()
+        self.bot.human_click.assert_not_called()
+
+    def test_grouped_ready_rechecks_fresh_solo_frame_before_side_tasks(self):
+        bot = self.bot
+        grouped, solo = self.lobby('normal'), self.lobby('normal')
+        bot.party_vision.lobby_status.side_effect = lambda frame, info: 'grouped' if frame is grouped else 'solo'
+        bot._lobby_button = Mock(return_value=('ready', 0., (200, 945)))
+        bot._lobby_side_tasks.return_value = False
+        self.run_frames([grouped, solo], 2)
+        bot._leave_party.assert_called_once()
+        self.assertFalse(bot._prestart_done)
+        self.assertIs(bot.party_vision.lobby_status.call_args.args[0], solo)
+        bot._lobby_side_tasks.assert_called_once()
+        self.assertIs(bot._lobby_side_tasks.call_args.args[0], solo)
+        bot._human_click.assert_not_called()
+
+    def test_failed_leave_party_stops_before_next_match(self):
+        bot = self.bot
+        bot.party_vision.lobby_status.side_effect = ['grouped', 'solo']
+        bot._leave_party.return_value = False
+        bot.find_image.return_value = True, .97, (232, 966)
+        bot._confirm_match_button = Mock(return_value=False)
+        self.run_frames([self.lobby('normal'), self.lobby('normal')], 2)
+        bot._leave_party.assert_called_once()
+        bot.capture_game_screen.assert_called_once()
+        bot._lobby_side_tasks.assert_not_called()
+        bot._confirm_match_button.assert_not_called()
+        bot._human_click.assert_not_called()
+
+    def test_unknown_party_waits_without_switching_or_starting(self):
+        bot = self.bot
+        bot.party_vision.lobby_status.return_value = None
+        bot.find_image.return_value = True, .97, (232, 966)
+        bot._switch_lobby_mode = Mock()
+        bot._confirm_match_button = Mock(return_value=False)
+        self.run_frames([self.lobby('competitive'), self.lobby('normal')], 2)
+        self.assertEqual(bot.party_vision.lobby_status.call_count, 2)
+        self.assertEqual(bot._wait_while_running.call_count, 2)
+        bot._leave_party.assert_not_called()
+        bot._switch_lobby_mode.assert_not_called()
+        bot._lobby_side_tasks.assert_not_called()
+        bot._confirm_match_button.assert_not_called()
+        bot.human_click.assert_not_called()
+        bot._human_click.assert_not_called()
 
     def test_matching_button_but_wrong_mode_on_second_frame(self):
         self.bot.find_image.return_value = True, .97, (232, 966)
@@ -119,17 +206,68 @@ class LobbyModeTests(unittest.TestCase):
 
     def test_already_matching_never_clicks_cancel_or_switches_mode(self):
         self.bot.match_log = Mock()
+        self.bot.party_vision.lobby_status.return_value = 'grouped'
         frame = self.lobby('normal')
         frame[950, 125] = 255
         self.bot.find_image.return_value = True, .98, (235, 965)
         with patch('core.screen_ocr.read_words', return_value=([('取消匹配', 120, 80, 160, 25)], [])):
             self.run_frames([frame, frame], 2)
+        self.bot.party_vision.lobby_status.assert_not_called()
+        self.bot._leave_party.assert_not_called()
         self.bot._human_click.assert_not_called()
         self.bot._lobby_side_tasks.assert_not_called()
         self.assertTrue(self.bot._match_requested)
         self.bot.match_log.begin.assert_called_once_with('接管匹配队列')
 
-    def test_ready_becomes_cancel_during_second_frame(self):
+    def test_map_or_queue_changed_during_hover_cancels_switch(self):
+        bot = self.bot
+        frame = self.lobby('normal')
+        bot.check_interrupt = Mock(return_value=False)
+        bot.capture_game_screen = Mock(return_value=(frame, self.info))
+        bot._lobby_button = Mock(return_value=('start', .98, (232, 966)))
+        self.cursor.return_value = (387, 732)
+        setup = PreStartSetup(bot)
+        for name in ('艾伦格', '泰戈', None):
+            with self.subTest(name=name), patch('core.prestart.read_map_name', side_effect=['米拉玛', '米拉玛', name]):
+                self.assertIsNone(setup._select_map('艾伦格'))
+        bot._lobby_button.side_effect = [('start', .98, (232, 966))] * 2 + [('waiting', 0., None)]
+        with patch('core.prestart.read_map_name', return_value='米拉玛'):
+            self.assertIsNone(setup._select_map('艾伦格'))
+        bot.human_click.assert_not_called()
+        bot._human_click.assert_not_called()
+
+    def test_match_requires_target_map_on_fresh_frame(self):
+        self.bot.find_image.return_value = True, .97, (232, 966)
+        self.bot.capture_game_screen = Mock(return_value=(self.lobby('normal'), self.info))
+        for name in (None, '米拉玛'):
+            self.bot._prestart_done = True
+            with self.subTest(name=name), patch('logic.bot.read_map_name', return_value=name):
+                self.assertFalse(self.bot._confirm_match_button((232, 966)))
+                self.assertFalse(self.bot._prestart_done)
+        self.bot._human_click.assert_not_called()
+
+    @patch('logic.bot.read_map_name', return_value='艾伦格')
+    def test_match_requires_solo_on_fresh_frame(self, _map_name):
+        bot = self.bot
+        bot._lobby_side_tasks.return_value = True
+        for state, status in (('ready', 'grouped'), ('start', None)):
+            with self.subTest(state=state, status=status):
+                before, fresh = self.lobby('normal'), self.lobby('normal')
+                bot._lobby_button = Mock(return_value=(state, .97, (232, 966)))
+                bot.match_log = Mock()
+                bot._match_requested = False
+                bot._human_click.reset_mock()
+                bot.party_vision.lobby_status.reset_mock()
+                bot.party_vision.lobby_status.side_effect = ['solo', status]
+                self.run_frames([before, fresh], 1)
+                bot._human_click.assert_not_called()
+                bot.match_log.begin.assert_not_called()
+                self.assertFalse(bot._match_requested)
+                self.assertEqual(bot.party_vision.lobby_status.call_count, 2)
+                self.assertIs(bot.party_vision.lobby_status.call_args.args[0], fresh)
+
+    @patch('logic.bot.read_map_name', return_value='艾伦格')
+    def test_ready_becomes_cancel_during_second_frame(self, _map_name):
         frame = self.lobby('normal')
         frame[945, 200] = 255
         self.bot.capture_game_screen = Mock(return_value=(frame, self.info))

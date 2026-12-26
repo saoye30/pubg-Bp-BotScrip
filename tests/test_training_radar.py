@@ -35,6 +35,13 @@ class TrainingRadarTests(unittest.TestCase):
                 draw_pin(self.frame, *pin)
                 self.assertAlmostEqual(self.distance(), math.dist(player, pin), delta=1)
 
+    def test_offset_team_number_does_not_shift_player_or_count_as_pin(self):
+        cv2.circle(self.frame, (1755, 908), 6, YELLOW, 2)
+        cv2.circle(self.frame, (1760, 920), 8, YELLOW, -1)
+        self.assertIsNone(self.distance())
+        draw_pin(self.frame, 1700, 840)
+        self.assertAlmostEqual(self.distance(), 100, delta=1)
+
     def test_near_arrival_threshold_and_merged_icons(self):
         for distance in (18, 19, 20):
             with self.subTest(distance=distance):

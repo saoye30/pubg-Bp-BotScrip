@@ -560,6 +560,15 @@ class GroundSafetyTests(unittest.TestCase):
         loot.assert_called_once_with(room_search=True)
         self.bot.find_target_on_compass.assert_not_called()
 
+    def test_stop_then_close_once_before_room_search(self):
+        sides = np.eye(50, dtype=np.uint8)*255
+        with patch('core.buildings.indoors', return_value=True), \
+                patch('logic.bot.DoorEntry._sides', side_effect=[(sides,)*2, (np.fliplr(sides),)*2]):
+            loot = self.run_door(['push', 'push', 'close', 'close', 'close', 'close', 'push'],
+                                 [0, .1, .55, 1.5, 1.6, 1.7, 2, 2.2, 2.5, 5])
+        self.assertEqual(self.down.call_args_list, [call('f', _pause=False), call('w'), call('f', _pause=False)])
+        loot.assert_called_once_with(room_search=True)
+
     def test_formal_search_resets_on_next_entry_and_passes_result_to_resource_walker(self):
         from core.inventory import Inventory
         bot = self.bot
@@ -641,6 +650,21 @@ class GroundSafetyTests(unittest.TestCase):
             self.run_frames([0, .1])
         self.down.assert_called_once_with('f', _pause=False)
         self.up.assert_called_once_with('f', _pause=False)
+
+    def test_pause_during_reaction_invalidates_push_confirmation(self):
+        def resume():
+            self.bot._pause_generation = 1
+        with patch('logic.bot.DoorPrompt.read', return_value='push'), \
+                patch.object(self.bot, '_human_react', side_effect=resume):
+            self.run_frames([0, .1])
+        self.down.assert_not_called()
+
+    def test_door_verification_does_not_wait_for_observer(self):
+        self.bot.solo_enabled = True
+        self.bot.observer = None
+        with patch('logic.bot.DoorPrompt.read', return_value='push'):
+            self.run_frames([0, .1], training=False)
+        self.down.assert_called_once_with('f', _pause=False)
 
     def test_push_disappears_or_becomes_close_does_not_interact(self):
         with patch('logic.bot.DoorPrompt.read', side_effect=['push', 'close', 'push', None]):

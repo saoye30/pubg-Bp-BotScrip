@@ -59,7 +59,52 @@ class VisionTests(unittest.TestCase):
         self.assertIn(target.pixel, [(202, 157), (208, 141)])
 
 
+def draw_offset_player(frame, center, *, dx=-5, radius=8, digit=False):
+    x, y = center
+    ring = (x + dx, y - 12)
+    yellow = (0, 230, 245)
+    cv2.circle(frame, ring, 6, yellow, 2)
+    if digit:
+        cv2.putText(frame, '2', (ring[0] - 3, ring[1] + 5), cv2.FONT_HERSHEY_SIMPLEX,
+                    .5, (255, 255, 255), 2)
+    cv2.circle(frame, center, radius, yellow, -1)
+
+
 class NumberedPlayerTests(unittest.TestCase):
+    def test_offset_number_ring_locates_disk_center(self):
+        center = (36, 48)
+        for dx, radius in ((-5, 8), (-4, 9)):
+            for digit in (False, True):
+                frame = np.zeros((80, 100, 3), np.uint8)
+                draw_offset_player(frame, center, dx=dx, radius=radius, digit=digit)
+                mirrored = (frame.shape[1] - 1 - center[0], center[1])
+                for image, expected in ((frame, center), (cv2.flip(frame, 1), mirrored)):
+                    with self.subTest(dx=dx, radius=radius, digit=digit, expected=expected):
+                        actual = player_position(image)
+                        self.assertIsNotNone(actual)
+                        self.assertLessEqual(math.dist(actual, expected), 1.5, actual)
+
+    def test_detached_side_arc_outside_disk_bounds(self):
+        frame = np.zeros((80, 100, 3), np.uint8)
+        draw_offset_player(frame, (36, 48))
+        # 局部遮挡让左侧弧线脱离主体，不能把剩下的半环当作完整宽度。
+        frame[27:34, 27:30] = 0
+        frame[37:45, 23:30] = 0
+        self.assertEqual(player_position(frame), (36, 48))
+        self.assertEqual(player_position(cv2.flip(frame, 1)), (63, 48))
+
+    def test_offset_number_ring_and_second_player_are_ambiguous(self):
+        frame = np.zeros((80, 100, 3), np.uint8)
+        draw_offset_player(frame, (25, 48), digit=True)
+        cv2.circle(frame, (75, 40), 9, (0, 230, 245), -1)
+        self.assertIsNone(player_position(frame))
+
+    def test_offset_number_ring_over_square_is_not_a_player(self):
+        frame = np.zeros((80, 80, 3), np.uint8)
+        cv2.circle(frame, (35, 28), 6, (0, 230, 245), 2)
+        cv2.rectangle(frame, (32, 32), (48, 48), (0, 230, 245), -1)
+        self.assertIsNone(player_position(frame))
+
     def test_numbered_ring_touching_player_is_not_a_pin(self):
         from core.map_vision import player_position
         # 现场 20×30 二值轮廓，每行 20 位，不保留地图或游戏画面。
@@ -136,6 +181,15 @@ class MapReplayTests(unittest.TestCase):
         self.assertEqual([c.args[2] for c in self.wheel.call_args_list], [-12])
 
     def test_open_delete_zoom_confirm_restore_close(self):
+        self._assert_zoom_and_mark()
+
+    def test_offset_number_ring_allows_zoom_and_mark(self):
+        for frame in (self.base, self.detail):
+            cv2.circle(frame, (960, 540), 10, (0, 0, 0), -1)
+            draw_offset_player(frame, (960, 540), digit=True)
+        self._assert_zoom_and_mark()
+
+    def _assert_zoom_and_mark(self):
         marked = self.detail.copy()
         def click(action, info, verify, *, button, direct):
             self.assertTrue(direct)

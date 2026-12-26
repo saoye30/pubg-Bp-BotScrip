@@ -25,6 +25,27 @@ def _letter_edges(gray):
     return cv2.subtract(gray, cv2.GaussianBlur(gray, (0, 0), 2.))
 
 
+def door_candidate(x1, y1, x2, y2, height):
+    """只让接近地面的竖框引导移动。贴门时上下可能被截断，实际交互仍由提示决定。"""
+    w, h = x2 - x1, y2 - y1
+    if h <= .10 * height or y2 < .43 * height or w <= 0:
+        return False
+    clipped = h > .60 * height and (y1 <= .02 * height or y2 >= .98 * height)
+    return .15 * h <= w <= (1.1 if clipped else .72) * h
+
+
+def ground_level_doors(doors):
+    """同排的竖窗也像门；相邻且顶沿对齐时，保留更接近地面的框。"""
+    def higher(a, b):
+        height = b['h']
+        spacing = abs(a['x'] - b['x'])
+        return (.6 * height < spacing < 2.5 * height and .55 * height < a['h'] < .88 * height
+                and abs((a['y'] - a['h']/2) - (b['y'] - height/2)) < .09 * height
+                and a['y'] + a['h']/2 < b['y'] + .34 * height)
+
+    return [a for a in doors if not any(higher(a, b) for b in doors)]
+
+
 def marked_entrance(walls, doors, width, approaching):
     """对准精标后先锁定正前方的楼；沿墙找门时允许入口出现在侧面。"""
     def offset(box):
@@ -36,7 +57,7 @@ def marked_entrance(walls, doors, width, approaching):
     wall = min(walls, key=offset, default=None)
     if wall and approaching:
         doors = [box for box in doors if abs(box['x'] - wall['x']) <= (wall['w'] + box['w']) / 2]
-    return wall, min(doors, key=offset, default=None)
+    return wall, min(ground_level_doors(doors), key=offset, default=None)
 
 
 class DoorPrompt:
@@ -85,19 +106,45 @@ class DoorEntry:
         self.deadline = now + 1.2
         self.before = None
         self.inside_frames = int(inspecting)
+        self.close_frames = 0
+        self.check_close_until = 0.
         if inspecting:
             self.phase = 'inspect'
         self.started = None
         self.turns = 0
         self.next_turn = now
 
+    def interrupt(self, now):
+        """菜单打断穿门后只允许停步复核；不续走、转向或补按交互键。"""
+        if self.phase != 'recover':
+            if self.started is None or now - self.started < .55:
+                return False
+            self.phase, self.deadline = 'recover', now + 2.
+            self.inside_frames = 0
+        return now < self.deadline
+
     @staticmethod
     def _sides(frame):
         gray = cv2.cvtColor(cv2.resize(frame, (240, 135), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         return gray[42:98, 24:76], gray[42:98, 160:210]
 
+    @classmethod
+    def moved(cls, before, frame):
+        sides = cls._sides(frame)
+        scores = [_match(a, b[2:-2, 2:-2]) for a, b in zip(sides, before)
+                  if min(a.std(), b.std()) > 5]
+        return bool(scores) and min(scores) < .92
+
     def update(self, prompt, now, frame):
         from core.buildings import indoors
+        if self.phase == 'recover':
+            if now >= self.deadline or not self.moved(self.before, frame) or not indoors(frame):
+                return 'cancel'
+            self.inside_frames += 1
+            return 'inside' if self.inside_frames >= 2 else 'wait'
+        if self.phase == 'closing':
+            # 推门重新出现才是明确反馈。提示丢失或动画超时都不再按 F。
+            return 'inside' if prompt == 'push' or now >= self.deadline else 'wait'
         if self.phase == 'inspect' and now >= self.deadline:
             return 'retry'
         if self.phase == 'opening':
@@ -121,18 +168,29 @@ class DoorEntry:
             elapsed = now - self.started
             if elapsed < .55:
                 return 'walk'
-            sides = self._sides(frame)
-            scores = [_match(a, b[2:-2, 2:-2]) for a, b in zip(sides, self.before)
-                      if min(a.std(), b.std()) > 5]
-            moved = bool(scores) and min(scores) < .92
-            if not moved:
+            if not self.moved(self.before, frame):
                 return 'walk' if elapsed < 1.05 else 'blocked'
-            if elapsed < 1.20 and not indoors(frame):
+            inside = indoors(frame)
+            if elapsed < 1.20 and not inside:
                 return 'walk'
             self.phase, self.deadline = 'inspect', now + 2.0
             self.next_turn = now + .32
-        self.inside_frames = self.inside_frames + 1 if indoors(frame) else 0
+            # 越过门槛时提示可能短暂消失，停步等它重新出现，不转头找另一扇门。
+            if inside and prompt is None:
+                self.check_close_until = now + .5
+        else:
+            inside = indoors(frame)
+        self.inside_frames = self.inside_frames + 1 if inside else 0
+        # 只处理刚穿过的门。启动时已在室内、转头后看到其它门都不能按 F。
+        can_close = (inside and self.started is not None and now - self.started <= 1.8
+                     and not self.turns and prompt == 'close')
+        self.close_frames = self.close_frames + 1 if can_close else 0
         if self.inside_frames >= 2:
+            if self.close_frames >= 2:
+                self.phase, self.deadline = 'closing', now + .9
+                return 'close'
+            if prompt != 'push' and now < self.check_close_until:
+                return 'wait'
             return 'inside'
         if not self.inside_frames and self.approaching and now >= self.next_turn and self.turns < 3:
             self.next_turn = now + .45
@@ -236,17 +294,26 @@ class ShelterExit:
         self.last = None
         self.pressed = False
         self.walk_until = None
+        self.before = None
 
-    def update(self, prompt, now):
+    def update(self, prompt, now, frame):
+        from core.buildings import indoors
+        if frame is None:
+            return 'retry'
         if self.walk_until is not None:
             if prompt == 'push':
                 return 'retry'
-            return 'walk' if now < self.walk_until else 'outside'
+            if now < self.walk_until:
+                return 'walk'
+            if not DoorEntry.moved(self.before, frame) or indoors(frame):
+                return 'retry'
+            return 'outside'
         if now >= self.deadline:
             return 'retry'
         stable = prompt is not None and self.last == prompt
         self.last = prompt
         if stable and prompt == 'close':
+            self.before = DoorEntry._sides(frame)
             self.walk_until = now + 1.25
             return 'walk'
         if stable and prompt == 'push' and not self.pressed:

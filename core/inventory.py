@@ -18,7 +18,7 @@ _FAMILIES = {
 CALIBER = {gun: ammo for ammo, names in _FAMILIES.items() for gun in names.split()}
 _SUPPLIES = {'医疗箱', '急救包', '绷带', '止痛药', '能量饮料', '肾上腺素',
              'MEDKIT', 'FIRSTAIDKIT', 'BANDAGE', 'BANDAGES', 'PAINKILLER', 'ENERGYDRINK', 'ADRENALINESYRINGE'}
-_HEADERS = {'附近', '附近物品', '周围', '周边', '地面', '物品栏', '库存', 'VICINITY', 'GROUND', 'INVENTORY'}
+_NEARBY_HEADERS = {'附近', '附近物品', '周围', '周边', 'VICINITY'}
 
 
 @dataclass(frozen=True)
@@ -60,18 +60,27 @@ def _ammo(text):
 
 
 def parse_inventory(zh, en):
-    """需要背包标题；左栏可点，右侧两个主武器区域只能用于核验。"""
-    seen_header = False
+    """只接受附近栏标题，或同时出现的地面分组和库存标题。右侧武器栏只核验。"""
+    seen_nearby = seen_ground = seen_inventory = False
     slots = {'1': set(), '2': set()}
     nearby = []
     for words in (zh, en):
-        for left, top, right, bottom, text in chunks_for(words):
+        # 饮料罐会被读成高约 40px 的「1」。拼行前去掉图标列内的大框，
+        # 保留原始文字框定位，不从物品名中猜删前缀数字。
+        labels = ((t, x, y, w, h) for t, x, y, w, h in words
+                  if not (100 <= x and x+w <= 162 and 117 <= y < 980 and h >= 25))
+        for left, top, right, bottom, text in chunks_for(labels):
             x, y = round((left+right)/2), round((top+bottom)/2)
             text = re.sub(r'[\s\-‐–_]', '', text.upper()).replace(',', '.')
-            if x < 640 and y < 150 and text in _HEADERS:
-                seen_header = True
+            if 50 <= x < 330 and 40 <= y < 100 and text in _NEARBY_HEADERS:
+                seen_nearby = True
+            elif 50 <= x < 330 and 90 <= y < 120 and text in ('地面', 'GROUND'):
+                seen_ground = True
+            elif 365 <= x < 640 and 40 <= y < 100 and text in ('库存', '物品栏', 'INVENTORY'):
+                seen_inventory = True
             elif 40 <= x < 365 and 120 <= y < 980:
-                name = text if text in CALIBER else _ammo(text) or _supply(text)
+                # 仅在附近弹药的完整口径匹配中容许「子」误读为「孑」。
+                name = text if text in CALIBER else _ammo(text.replace('孑弹', '子弹')) or _supply(text)
                 if name and not any(i.name == name and abs(i.y-y) < 12 for i in nearby):
                     nearby.append(Item(name, x, y))
             elif 1160 <= x < 1800 and 50 <= y < 520:
@@ -84,7 +93,7 @@ def parse_inventory(zh, en):
                     for name, caliber in CALIBER.items():
                         if gun.startswith(name) and _ammo(gun[len(name):]) == caliber:
                             slots[slot].add(name)
-    if not seen_header:
+    if not (seen_nearby or (seen_ground and seen_inventory)):
         return None
     weapon = next(((key, next(iter(names))) for key, names in slots.items() if len(names) == 1), None)
     return Inventory(weapon, tuple(nearby), weapon is None and any(slots.values()))

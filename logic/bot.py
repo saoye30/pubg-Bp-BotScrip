@@ -46,7 +46,8 @@ from core import humanize
 from core.aim import HumanAim
 from core.display import map_view, screen_point
 from core.buildings import facade, indoors
-from core.ground import DoorEntry, DoorPrompt, LocalRoute, ShelterExit, marked_entrance
+from core.ground import (DoorEntry, DoorPrompt, LocalRoute, ShelterExit, door_candidate,
+                         ground_level_doors, marked_entrance)
 from core.landing_map import HouseRoute, LandingMap
 from core.damage import DamageGate, read_settlement
 from core.observer import MODELS, Observer
@@ -58,8 +59,9 @@ from core.prestart import PreStartSetup
 from core.training import TrainingVision
 from core.training_map import TrainingMap, TrainingMapVision, scene_pin_x
 from core.training_radar import training_radar_distance
-from core.lobby import LobbyModeVision, LobbyTabs, MODE_LABELS, ready_status
+from core.lobby import LobbyModeVision, LobbyTabs, MODE_LABELS, read_map_name, ready_status
 from core.activity import ActivityPopup
+from core.party import PartyVision
 from core.strategy import StrategySettings
 from logic.solo import ROOM_STAY_SECONDS, RoomInventory, SoloPlay, cursor_visible, pickup_nearby
 from core.mixins import WindowMixin, VisionMixin, MathMixin, ActionMixin
@@ -1113,6 +1115,10 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         return LobbyModeVision(self._load_img)
 
     @cached_property
+    def party_vision(self):
+        return PartyVision(self._load_img)
+
+    @cached_property
     def activity_popup(self):
         return ActivityPopup(self._load_img)
 
@@ -1194,7 +1200,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         # 落键前仍应是原模式，且目标标签不能移位；切换结果由主循环用下一帧确认。
         def resolve(frame, current):
             fresh = self.mode_vision.detect(frame, current)
-            if fresh and fresh.selected == tabs.selected and ready_status(frame)[0] != 'waiting':
+            if (fresh and fresh.selected == tabs.selected and ready_status(frame)[0] != 'waiting'
+                    and self.party_vision.lobby_status(frame, current) == 'solo'):
                 return fresh.switch_to(target)
             return None
 
@@ -1474,6 +1481,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
         doors = DoorPrompt(f_tmpl, self._load_img('door.png'), self._load_img('door2.png'))
         confirming_push = False
+        door_generation = getattr(self, '_pause_generation', 0)
         recently_opened = 0.
         door_retry_at = 0.
         push_attempts = 0
@@ -1534,7 +1542,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         has_aligned_door = False
 
         last_space_time = 0.0
-        verify_count = 0
 
         room = None
         next_facade = 0.
@@ -1615,7 +1622,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if not self._ground_input_allowed():
                     continue
                 if bot_state == 'VERIFY_DOOR':
-                    time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.06, 0.18))
+                    # 反应时间放在复核前，不拿延迟前的推门提示按 F。
+                    if confirming_push:
+                        self._human_react()
+                    else:
+                        time.sleep(humanize.lognormal_delay(0.1, 0.3, 0.06, 0.18))
                 captured_at = time.monotonic()
                 if combat_frame is not None:
                     houses.exclude_combat_time(captured_at - combat_frame)
@@ -1640,6 +1651,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     stop_all()
                     break
 
+                generation = getattr(self, '_pause_generation', 0)
+                if generation != door_generation:
+                    door_generation = generation
+                    leaving = None
+                    recently_opened = 0.
+                    if entry or bot_state == 'VERIFY_DOOR':
+                        entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
+                        stop_all()
+                        continue
                 if captured_at < recheck_entry_at:
                     stop_all()
                     time.sleep(.1)
@@ -1649,13 +1669,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         stop_all()
                         leaving = None
                         continue
-                    action = leaving.update(doors.read(game_img), captured_at)
+                    action = leaving.update(doors.read(game_img), captured_at, game_img)
                     if action == 'walk':
                         set_key('w', True)
                     else:
                         stop_all()
                     if action == 'open':
-                        self._ground_interact()
+                        if (cursor_visible() or door_generation != getattr(self, '_pause_generation', 0)
+                                or not self._ground_interact()):
+                            leaving = None
                     elif action == 'turn':
                         self.rotate_mouse_raw(650, 0, duration=.2, sway=False)
                     elif action == 'retry':
@@ -1819,9 +1841,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if self._landing_pending and bot_state == 'ITEM_PICKUP':
                     self._landing_pending = False
                 if cursor_visible():
-                    if entry or bot_state == 'VERIFY_DOOR':
-                        entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
                     stop_all()
+                    if entry is not None and not entry.interrupt(captured_at):
+                        entry = None
+                    if bot_state == 'VERIFY_DOOR':
+                        bot_state, confirming_push = 'COMPASS_RUSH', False
                     solo = None
                     if captured_at >= next_status:
                         print('地面：检测到鼠标光标，请关闭背包、地图或菜单。')
@@ -1861,7 +1885,15 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         clear_door_until = time.monotonic() + .45
                     elif action == 'turn':
                         self.rotate_mouse_raw(260, 0, duration=.15, sway=False)
+                    elif action == 'close':
+                        if (cursor_visible() or door_generation != getattr(self, '_pause_generation', 0)
+                                or not self._ground_interact()):
+                            entry, bot_state = None, 'COMPASS_RUSH'
+                            continue
+                        print('穿门后连续确认室内和关闭门提示，已按一次交互键，等待反馈。')
                     elif action == 'inside':
+                        push_attempts = 0
+                        recently_opened = 0.
                         print(f'已确认进入室内，停止导航并开始守房（最长 {ROOM_STAY_SECONDS:.0f} 秒）。')
                         entry, solo = None, None
                         # 保留房区路线；安全区有要求时由 CircleRunner 的新标点接管。
@@ -1872,6 +1904,20 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             circle_runner.outside = 0
                             circle_runner.next_check = captured_at + 8
                     time.sleep(.04)
+                    continue
+                if bot_state == 'VERIFY_DOOR' and confirming_push:
+                    # 门的复核不依赖人物观察器或背包状态，也不在两帧之间开图。
+                    confirming_push, bot_state = False, 'COMPASS_RUSH'
+                    stop_all()
+                    if (prompt != 'push' or cursor_visible()
+                            or door_generation != getattr(self, '_pause_generation', 0)):
+                        continue
+                    if self._ground_interact():
+                        print('连续确认推门提示，已按交互键开门。')
+                        push_attempts += 1
+                        door_retry_at = time.monotonic() + 1.5
+                        recently_opened = time.monotonic() + 4.
+                        entry = DoorEntry(time.monotonic(), pushed=True)
                     continue
                 if prompt == 'close' and bot_state != 'VERIFY_DOOR':
                     stop_all()
@@ -1891,7 +1937,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     stop_all()
                     entry = DoorEntry(captured_at, inspecting=True)
                     continue
-                if prompt != 'push' and bot_state != 'ITEM_PICKUP':
+                if captured_at >= recently_opened and prompt != 'push' and bot_state != 'ITEM_PICKUP':
                     push_attempts = 0
                 if prompt == 'push' and bot_state != 'VERIFY_DOOR':
                     stop_all()
@@ -1908,7 +1954,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         continue
                     confirming_push = True
                     bot_state = 'VERIFY_DOOR'
-                    verify_count = 1
                     continue
                 overlay_enabled = getattr(self, 'yolo_overlay_enabled', False)
                 people = []
@@ -2007,7 +2052,6 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         stop_all()
                         bot_state = "VERIFY_DOOR"
                         confirming_push = False
-                        verify_count = 1
                         continue
                 # ==========================================
                 # YOLO 视觉逻辑
@@ -2038,8 +2082,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             if th > h * 0.04 or tw > w * 0.04:
                                 toilet_boxes.append({'x': tx, 'y': ty, 'h': th, 'w': tw})
                         elif cls_id == getattr(self, 'door_class_id', 1) and conf_val > 0.55:
-                            if th > h * 0.1:
-                                # 🚀 新增拦截：绕桩状态下，无视偏差大于 300 的边缘大门
+                            if door_candidate(x1, y1, x2, y2, h):
                                 if bot_state == "CIRCLING" and abs(tx - center_x) > 600:
                                     continue
                                 door_boxes.append({'x': tx, 'y': ty, 'h': th, 'w': tw})
@@ -2050,7 +2093,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             toilet_boxes, door_boxes, w, approaching=bot_state != 'CIRCLING')
                     else:
                         toilet_box = max(toilet_boxes, key=lambda b: b['w'] * b['h'], default=None)
-                        valid_door_box = max(door_boxes, key=lambda b: b['w'] * b['h'], default=None)
+                        valid_door_box = max(ground_level_doors(door_boxes), key=lambda b: b['w'] * b['h'], default=None)
 
                     if bot_state == "COMPASS_RUSH" and toilet_box and not valid_door_box:
                         if abs(toilet_box['x'] - center_x) > 800:
@@ -2367,8 +2410,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                             
                             t_cx = None
                             found_door_in_pause = False
-                            for x1, _, x2, _, conf_val, cls_id in self._detections(c_img):
-                                if cls_id == getattr(self, 'door_class_id', 1) and conf_val > 0.4:
+                            for x1, y1, x2, y2, conf_val, cls_id in self._detections(c_img):
+                                if (cls_id == getattr(self, 'door_class_id', 1) and conf_val > .55
+                                        and door_candidate(x1, y1, x2, y2, c_img.shape[0])):
                                     door_cx = (x1 + x2) / 2
                                     if abs(door_cx - center_x) > 300:
                                         continue
@@ -2571,37 +2615,20 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                             smooth_glide_mouse(diff_door)
                 elif bot_state == "VERIFY_DOOR":
-                    found_door = prompt == 'push'
-                    if confirming_push != found_door or prompt == 'close':
-                        # 提示消失或从推门变成关闭门，不能再按一次 F 或误进拾取状态。
-                        confirming_push = False
+                    # 普通物品 F 的第二帧；若已变成门提示，取消本次拾取。
+                    if prompt is not None:
                         stop_all()
                         bot_state = 'COMPASS_RUSH'
                         continue
-                    score_f = self._interaction_score(game_img, f_tmpl, verify=True) if not found_door else 0.
-                    found_f = found_door or score_f > .72
-                    if found_f:
-                        verify_count += 1
-                        if verify_count >= 2:
-                            # 看到可交互提示后先停顿一段像人一样的反应时间，再按 F
-                            self._human_react()
-                            if found_door:
-                                print('连续确认推门提示，按交互键开门。')
-                                confirming_push = False
-                                door_retry_at = time.monotonic() + 1.5
-                                if not self._ground_interact():
-                                    continue
-                                push_attempts += 1
-                                time.sleep(humanize.lognormal_delay(0.4, 0.25, 0.25, 0.7))
-                                recently_opened = time.monotonic() + 4.0
-                                entry = DoorEntry(time.monotonic(), pushed=True)
-                                bot_state = 'COMPASS_RUSH'
-                            elif solo:
-                                if time.monotonic() >= solo.next_loot:
-                                    solo.loot()
-                                bot_state = "COMPASS_RUSH"
-                            else:
-                                bot_state = 'ITEM_PICKUP'
+                    score_f = self._interaction_score(game_img, f_tmpl, verify=True)
+                    if score_f > .72:
+                        self._human_react()
+                        if solo:
+                            if time.monotonic() >= solo.next_loot:
+                                solo.loot()
+                            bot_state = "COMPASS_RUSH"
+                        else:
+                            bot_state = 'ITEM_PICKUP'
                     else:
                         print(f"   ⚠️ F 提示闪断或误报 (F置信度:{score_f:.2f})，退回罗盘奔袭...")
                         self._ground_press_twice('s')
@@ -2618,12 +2645,12 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         solo.loot()
                     else:
                         self._ground_press('tab')
-                        try:
-                            pickup_nearby(self, lambda: self._ground_input_allowed() and not self.check_interrupt(),
-                                          self._wait_while_running)
-                        finally:
-                            if self._ground_input_allowed() and cursor_visible():
-                                self._ground_press('tab')
+                        inventory = pickup_nearby(self, lambda: self._ground_input_allowed() and not self.check_interrupt(),
+                                                  self._wait_while_running)
+                        # 未确认背包时，光标也可能来自地图或其他菜单。
+                        if (inventory is not None and generation == getattr(self, '_pause_generation', 0)
+                                and self._ground_input_allowed() and cursor_visible()):
+                            self._ground_press('tab')
                     next_item_check = time.monotonic() + 6
                     recheck_entry_at = time.monotonic() + 1.5
                     last_valid_tx_time = time.time() - 1
@@ -2644,6 +2671,55 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 else:
                     self._ground_keys = None
                     print('地面任务结束，移动键已释放。')
+
+    def _leave_party(self, info):
+        """只在社交页点击一次退队。返回主循环后仍须用新大厅帧确认单人。"""
+        vision = self.party_vision
+
+        def social(frame, current):
+            tabs = self.mode_vision.detect(frame, current)
+            if (tabs and tabs.selected and vision.lobby_status(frame, current) == 'grouped'
+                    and ready_status(frame)[0] != 'waiting' and not getattr(self, 'stop_after_match', False)):
+                return vision.SOCIAL
+
+        def leave(frame, current):
+            if vision.panel_status(frame, current) == 'grouped' and not getattr(self, 'stop_after_match', False):
+                return vision.LEAVE
+
+        if not self._click_verified_action(vision.SOCIAL, info, social):
+            return True  # 大厅或队列状态已变，丢弃原帧。
+        print('大厅组队：检测到队友，正在检查社交页。')
+        clicked = closing = solo_seen = False
+        for _ in range(32):
+            if not self._wait_while_running(.25) or getattr(self, 'stop_after_match', False):
+                return False
+            if not self._ground_input_allowed():
+                continue
+            generation = getattr(self, '_pause_generation', 0)
+            frame, current = self.capture_game_screen()
+            # 页面也可能已被手动关闭。只有回到单人大厅才结束流程，不能重复按 Esc。
+            if vision.lobby_status(frame, current) == 'solo':
+                tabs = self.mode_vision.detect(frame, current)
+                if tabs and tabs.selected:
+                    print('大厅组队：已确认只剩自己，重新检查开局设置。')
+                    return True
+            if closing:
+                continue
+            status = vision.panel_status(frame, current)
+            if status == 'solo' and solo_seen:
+                with self._input_lock:
+                    if not self._ground_input_allowed() or generation != getattr(self, '_pause_generation', 0):
+                        continue
+                    self.human_key_tap('esc')
+                closing = True
+                continue
+            solo_seen = status == 'solo'
+            if status == 'grouped' and not clicked:
+                clicked = self._click_verified_action(vision.LEAVE, current, leave)
+                if clicked:
+                    print('大厅组队：已点击「离开队伍」，等待队友位清空。')
+        print('大厅组队：未能确认已回到单人大厅，请检查社交页，已停止匹配。')
+        return False
 
     def _lobby_side_tasks(self, game_img, window_info, now):
         """大厅里的附带流程：每日补给（到点且当天没领）→ 开局设置（模式/人称/队伍/地图）。
@@ -2702,6 +2778,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
         tabs = self.mode_vision.detect(frame, info)
         if not tabs or tabs.selected != self.strategy.mode_key:
             return False
+        if self.party_vision.lobby_status(frame, info) != 'solo':
+            self._prestart_done = False
+            return False
+        if self.strategy.normal_mode and read_map_name(frame) != self.strategy.map_name:
+            print('大厅地图：开始前未能复核目标地图，取消本次匹配并重新检查。')
+            self._prestart_done = False
+            return False
         if not self._ground_input_allowed() or getattr(self, 'stop_after_match', False):
             return False
         return self._human_click(*screen_point(info, *pos)) is not False
@@ -2743,7 +2826,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             match_attempts = 0
             matched_from_lobby = False
             target = (getattr(self, 'strategy', None) or StrategySettings()).mode_key
-            mode_attempts = mode_waits = 0
+            mode_attempts = mode_waits = party_waits = 0
             lobby_state = None
             watchdog_timer = time.monotonic()
             generation = getattr(self, '_pause_generation', 0)
@@ -2836,6 +2919,25 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     if f_start or (tabs and tabs.selected):
                         if not self._allow_match():
                             break
+                    # 已在队列时上面直接等待；其余大厅先处理真实队伍，再切模式和做开局设置。
+                    if tabs and tabs.selected:
+                        party = self.party_vision.lobby_status(game_img, window_info)
+                        if party != 'solo':
+                            self._prestart_done = False
+                            party_waits += 1
+                            if party_waits > 20:
+                                print('大厅组队：无法确认单人状态，请检查右下角队友栏，已停止匹配。')
+                                break
+                            if party == 'grouped':
+                                if not self._leave_party(window_info):
+                                    break
+                                matched_from_lobby = self._match_requested = False
+                            elif party_waits == 1:
+                                print('大厅组队：未看清队友栏，暂不匹配。')
+                            if not self._wait_while_running(.5):
+                                break
+                            continue
+                        party_waits = 0
                     if not tabs or tabs.selected != target:
                         self._prestart_done = False
                         if tabs and tabs.switch_to(target):

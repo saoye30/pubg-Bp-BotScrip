@@ -2,24 +2,42 @@
 import cv2
 
 
-def _numbered_player(component):
-    """上方空心队号贴住下方实心玩家圆点。只返回圆点中心，不取整块质心。"""
-    h, w = component.shape
-    if not (12 <= w <= 32 and 1.22 * w <= h <= 2.18 * w):
-        return None
-    # 实心圆直径接近图标宽度。队号环左右都有黄边，中心为暗底白字。
-    band = component[round(.15 * w):round(.45 * w)]
+def _ring_and_disk(band, disk):
+    """上方队号环应两侧有黄边、中间留空，下方圆点应中心实心、上下收窄。"""
+    w = band.shape[1]
     left, right = round(.34 * w), round(.66 * w)
     if (band[:, :left].mean() < .14 or band[:, right:].mean() < .14
             or band[:, left:right].mean() > .28):
+        return False
+    d = disk.shape[1]
+    left, right = round(.34 * d), round(.66 * d)
+    return (.60 <= disk.mean() <= .90 and disk[left:right, left:right].mean() >= .65
+            and disk[:d//5].mean() <= .80 and disk[-(d//5):].mean() <= .79)
+
+
+def _numbered_player(mask, x, y, w, h):
+    """只返回实心玩家圆点中心，不取含队号的整块质心。"""
+    if not 1.22 * w <= h <= 2.18 * w:
         return None
-    disk = component[-w:]
-    if not .60 <= disk.mean() <= .90 or disk[left:right, left:right].mean() < .65:
+    component = mask[y:y+h, x:x+w]
+    band = component[round(.15 * w):round(.45 * w)]
+    if _ring_and_disk(band != 0, component[-w:] != 0):
+        return x + (w - 1) / 2, y + h - (w + 1) / 2
+
+    # 队号环可能斜贴在圆点左上或右上，整块宽度不再是圆点直径。
+    # 下半部不含队号，先用它定位圆盘，再在上方独立量取两侧弧线。
+    dx, _, d, _ = cv2.boundingRect(component[-round(.65 * w):])
+    if not max(10, .72 * w) <= d <= w or not 1.4 * d <= h <= 2.18 * d:
         return None
-    # 排除黄标水滴、上下两个空心环和底部方块。
-    if disk[:w//5].mean() > .80 or disk[-(w//5):].mean() > .79:
+    cx = x + dx + (d - 1) / 2
+    # 白色数字可能切断一侧黄边，需在原掩码中包含脱离连通域的短弧。
+    left = max(0, x - d // 3)
+    band = mask[y+round(.18*d):y+round(.5*d), left:x+w+d//3]
+    rx, _, rw, _ = cv2.boundingRect(band)
+    if not .60 * d <= rw <= 1.1 * d or abs(left + rx + (rw - 1) / 2 - cx) > .45 * d:
         return None
-    return (w - 1) / 2, h - (w + 1) / 2
+    if _ring_and_disk(band[:, rx:rx+rw] != 0, component[-d:, dx:dx+d] != 0):
+        return cx, y + h - (d + 1) / 2
 
 
 def player_candidates(image):
@@ -31,10 +49,9 @@ def player_candidates(image):
         if 10 <= w <= 32 and 10 <= h <= 32 and .78 <= w / h <= 1.25 and .58 <= area / (w * h) <= .93:
             players.append(tuple(center))
         elif 12 <= w <= 32 and h > w:
-            # 队号环右半边常被白色数字切断；用原始框校验两侧弧线及下方圆盘。
-            point = _numbered_player(mask[y:y+h, x:x+w] != 0)
+            point = _numbered_player(mask, int(x), int(y), int(w), int(h))
             if point is not None:
-                players.append((float(x + point[0]), float(y + point[1])))
+                players.append(point)
     return players
 
 

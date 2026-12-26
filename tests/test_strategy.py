@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from core.strategy import (CIRCLE_ENTRY_MODE_TO_REVERSE_PHASES, CIRCLE_ENTRY_MODE_OPTIONS,
                            CIRCLE_TARGET_MODE_OPTIONS, PRE_START_CLICK_POINTS, StrategySettings,
@@ -79,11 +79,10 @@ class TeamRuleTests(unittest.TestCase):
 
 
 class PreStartClickTests(unittest.TestCase):
-    def test_normal_mode_clicks_use_original_coordinates(self):
+    def test_normal_fixed_clicks_only_select_perspective_and_team(self):
         clicks = pre_start_clicks(StrategySettings())
-        self.assertEqual(clicks, [
-            ('第三人称', (153, 628)),
-            ('单四模式', (364, 679)), ('地图切换', (387, 732))])
+        self.assertEqual(clicks, [('第三人称', (153, 628)), ('单四模式', (364, 679))])
+        self.assertEqual(PRE_START_CLICK_POINTS['normal_map_switch'], (387, 732))
 
     def test_normal_can_pick_team(self):
         clicks = pre_start_clicks(StrategySettings(team_play_mode='单双模式'))
@@ -202,24 +201,106 @@ class DailySupplyTests(unittest.TestCase):
 
 
 class PreStartSetupTests(unittest.TestCase):
-    def test_run_clicks_each_label_and_stops_on_interrupt(self):
-        bot = Mock()
-        bot.strategy = StrategySettings(normal_mode=True)
-        bot.check_interrupt.return_value = False
-        bot.mode_vision.detect.return_value.selected = 'normal'
-        setup = PreStartSetup(bot)
-        info = {'screen_pos': (100, 50), 'border': (4, 30), 'real_client_size': (1920, 1080)}
+    def setUp(self):
+        self.info = {'screen_pos': (0, 0), 'border': (0, 0), 'real_client_size': (1920, 1080)}
+        self.bot = Mock(strategy=StrategySettings(), stop_after_match=False)
+        self.bot.check_interrupt.return_value = False
+        self.bot._ground_input_allowed.return_value = True
+        self.bot._wait_while_running.return_value = True
+        self.bot._lobby_button.return_value = ('start', .98, (232, 966))
+        self.bot._click_verified_action.return_value = True
+        self.bot.mode_vision.detect.return_value.selected = 'normal'
+        self.bot.capture_game_screen.side_effect = lambda: (object(), self.info)
+        self.setup = PreStartSetup(self.bot)
+        self.fixed = [call(153, 628), call(364, 679)]
+        self.read_map = self.enterContext(patch('core.prestart.read_map_name'))
+
+    def show_maps(self, *pages):
+        # 只有实际切换才翻页；同一页的 OCR 序列耗尽后重复最后状态。
+        reads = [iter(page) for page in pages]
+        frames = [set() for _ in pages]
+
+        def read(frame):
+            self.assertEqual(self.bot._human_click.call_args_list, self.fixed)
+            index = self.bot._click_verified_action.call_count
+            self.assertLess(index, len(pages), '未确认新地图就多点了切换')
+            self.assertLess(self.read_map.call_count, 100, '地图识别未有界停止')
+            self.assertNotIn(frame, frames[index], '不能用同一帧重复确认')
+            frames[index].add(frame)
+            return next(reads[index], pages[index][-1])
+
+        self.read_map.side_effect = read
+        return frames
+
+    def assert_map_switches(self, *names):
+        self.assertEqual(self.bot._human_click.call_args_list, self.fixed)
+        switches = self.bot._click_verified_action.call_args_list
+        point = PRE_START_CLICK_POINTS['normal_map_switch']
+        self.assertEqual(switches, [call((name, point), self.info, ANY) for name in names])
+        for switch in switches:
+            self.assertTrue(callable(switch.args[2]))
+
+    def test_already_on_target_does_not_switch(self):
+        self.bot.strategy = StrategySettings(map_name='泰戈')
+        frames = self.show_maps(('泰戈',))
+        self.assertTrue(self.setup.run(self.info, frame=object()))
+        self.assertGreaterEqual(len(frames[0]), 2)
+        self.assert_map_switches()
+
+    def test_switch_requires_matching_frames_and_rechecks_changed_name(self):
+        self.bot.strategy = StrategySettings(map_name='米拉玛')
+        frames = self.show_maps(('泰戈', '艾伦格'), ('艾伦格', '米拉玛'))
+        self.assertTrue(self.setup.run(self.info, frame=object()))
+        self.assertGreaterEqual(len(frames[0]), 3)
+        self.assertGreaterEqual(len(frames[1]), 3)
+        self.assert_map_switches('艾伦格')
+
+    def test_unreadable_map_stops_without_blind_clicks(self):
+        self.show_maps((None,))
+        with self.assertRaises(RuntimeError):
+            self.setup.run(self.info, frame=object())
+        self.assertGreaterEqual(self.read_map.call_count, 2)
+        self.assert_map_switches()
+
+    def test_unchanged_map_after_switch_stops_without_clicking_again(self):
+        frames = self.show_maps(('米拉玛',), ('米拉玛',))
+        with self.assertRaises(RuntimeError):
+            self.setup.run(self.info, frame=object())
+        self.assertGreaterEqual(len(frames[1]), 2)
+        self.assert_map_switches('米拉玛')
+
+    def test_return_to_first_map_stops_without_another_switch(self):
+        frames = self.show_maps(('米拉玛',), ('泰戈',), ('米拉玛',))
+        with self.assertRaises(RuntimeError):
+            self.setup.run(self.info, frame=object())
+        for page in frames:
+            self.assertGreaterEqual(len(page), 2)
+        self.assert_map_switches('米拉玛', '泰戈')
+
+    def test_interrupt_before_setup_skips_all_clicks(self):
+        self.bot.check_interrupt.return_value = True
+        self.assertFalse(self.setup.run(self.info, frame=object()))
+        self.bot._human_click.assert_not_called()
+        self.bot._click_verified_action.assert_not_called()
+        self.read_map.assert_not_called()
+
+    def test_interrupt_during_map_confirmation_prevents_switch(self):
+        self.read_map.return_value = '米拉玛'
+        self.bot.check_interrupt.side_effect = lambda: self.read_map.called
+        self.assertFalse(self.setup.run(self.info, frame=object()))
+        self.read_map.assert_called()
+        self.assert_map_switches()
+
+    def test_competitive_uses_latest_window_size_without_map_ocr(self):
+        self.bot.strategy = StrategySettings(normal_mode=False, competitive_mode=True)
+        self.bot.mode_vision.detect.return_value.selected = 'competitive'
         resized = {'screen_pos': (10, 20), 'border': (0, 0), 'real_client_size': (2560, 1440)}
-        bot.capture_game_screen.return_value = (Mock(), resized)
-        with patch('core.prestart.time.sleep'):
-            self.assertTrue(setup.run(info))
-        _, (x, y) = pre_start_clicks(bot.strategy)[-1]
-        bot._human_click.assert_called_with(10 + int(x * 4 / 3), 20 + int(y * 4 / 3))
-        self.assertEqual(bot._human_click.call_count, len(pre_start_clicks(bot.strategy)))
-        bot._human_click.reset_mock()
-        bot.check_interrupt.return_value = True
-        self.assertFalse(setup.run(info))
-        bot._human_click.assert_not_called()
+        self.bot.capture_game_screen.side_effect = lambda: (object(), resized)
+        self.assertTrue(self.setup.run(self.info, frame=object()))
+        self.assertEqual(self.bot._human_click.call_args_list,
+                         [call(154, 680), call(10 + int(368 * 4 / 3), 20 + int(735 * 4 / 3))])
+        self.read_map.assert_not_called()
+        self.bot._click_verified_action.assert_not_called()
 
     def test_run_without_strategy_is_noop(self):
         bot = Mock(strategy=None)
@@ -257,6 +338,17 @@ class LobbySideTaskTests(unittest.TestCase):
         bot._daily_done_this_match = True
         bot._prestart.run.return_value = None
         self.assertFalse(bot._lobby_side_tasks(Mock(), Mock(), '12:00:00'))
+        self.assertFalse(bot._prestart_done)
+
+    def test_map_selection_error_stops_matchmaking(self):
+        bot = self.make_bot()
+        bot._daily_done_this_match = True
+        bot._prestart.run.side_effect = RuntimeError('未能确认目标地图')
+        bot.request_stop = Mock()
+        frame, info = object(), object()
+        self.assertFalse(bot._lobby_side_tasks(frame, info, '12:00:00'))
+        bot._prestart.run.assert_called_once_with(info, frame=frame)
+        bot.request_stop.assert_called_once_with()
         self.assertFalse(bot._prestart_done)
 
     def test_skipped_daily_and_broken_daily_do_not_block_matchmaking(self):

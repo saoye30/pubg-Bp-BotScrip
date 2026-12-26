@@ -6,9 +6,28 @@ import numpy as np
 
 from core.display import match_hud_template
 from core.strategy import GAME_MODE_LABELS
+from core.task_plan import MAP_CODES
 
 
 MODE_LABELS = {**GAME_MODE_LABELS, 'training': '训练', 'labs': '蓝圈实验室', 'custom': '自定义'}
+
+# 轮换栏还可能出现没有本地点位的地图；只接受完整名称，不猜测残缺文字。
+LOBBY_MAPS = set(MAP_CODES) | {'随机地图', '帝斯顿', '卡拉金', '帕拉莫', '褐湾'}
+
+
+def read_map_name(frame):
+    """只读取普通模式左右切换按钮之间的单行标题，避开下方轮换指示线。"""
+    if not isinstance(frame, np.ndarray) or frame.shape[:2] != (1080, 1920):
+        return None
+    from core.screen_ocr import chunks_for, read_words
+    title = frame[713:746, 125:340]
+    if not title.any():
+        return None
+    words = read_words(cv2.resize(title, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
+    if not words:
+        return None
+    labels = [chunk[-1] for chunk in chunks_for(words[0])]
+    return labels[0] if len(labels) == 1 and labels[0] in LOBBY_MAPS else None
 
 
 @dataclass(frozen=True)

@@ -12,12 +12,12 @@ GROUPS = {
     "ui": ("dashboard_settings", "keybinds", "strategy", "task_plan", "ground_navigation"),
     "session": ("auto_session", "match_log", "pubg_settings", "manual_backup", "dashboard_settings", "run_safety"),
     "safety": ("run_safety", "ground_safety", "display", "humanize"),
-    "lobby": ("lobby", "activity", "strategy", "run_safety"),
+    "lobby": ("lobby", "party", "activity", "strategy", "run_safety"),
     "pin": ("secondary_password", "lobby", "activity", "run_safety"),
     "training": ("training", "training_map", "training_radar", "run_safety"),
-    "navigation": ("flight", "landing_map", "ground_navigation", "ground_safety",
+    "navigation": ("flight", "landing_map", "ground_navigation", "ground_safety", "buildings",
                    "circle", "circle_runner", "resource_walker", "solo"),
-    "vision": ("camera_vision", "display", "aim", "yolo_overlay"),
+    "vision": ("camera_vision", "display", "aim", "yolo_overlay", "buildings"),
     "stats": ("damage", "damage_mode", "activity", "observer", "solo"),
 }
 

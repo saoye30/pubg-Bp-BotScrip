@@ -5,6 +5,84 @@ import cv2
 import numpy as np
 
 
+def damage_flash(frame):
+    """血条剩余段右侧的瞬时红色扣血段，开大地图时也可见。"""
+    if frame.shape != (1080, 1920, 3) or frame.dtype != np.uint8:
+        return False
+    bar = frame[1024:1054, 754:1166]
+    b, g, r = bar[9:20].mean(axis=0).T
+    red = (r > 165) & (b < 75) & (g < 65)
+    if red.sum() < 8:
+        return False
+    # 短暂压缩噪点或孤立红色图标不能接管移动；两种武器布局相差三行。
+    edges = np.flatnonzero(np.diff(red, prepend=False, append=False))
+    for left, right in edges.reshape(-1, 2):
+        if left < 12 or right-left < 8:
+            continue
+        if not (g[left-12:left-2].mean() > 120 and r[left-12:left-2].mean() > 165):
+            continue
+        segment = bar[:, left+1:right-1, 2]
+        for top in (6, 3):
+            if (segment[top:top+20].mean() > 165 and segment[top-2:top].mean() < 145
+                    and segment[top+20:top+22].mean() < 145):
+                return True
+    return False
+
+
+class DamageDodge:
+    """只对一次扣血的上升沿避让；开图中断信号须等到关图后的新地面帧。"""
+    def __init__(self):
+        self.until = self.map_safe_at = self.pending_until = 0.
+        self.side = 'a'
+        self.visible = False
+
+    def map_hit(self, now):
+        self.pending_until = now + .65
+        self.map_safe_at = now + 3
+
+    def update(self, frame, now, *, menu, fresh):
+        if menu or not fresh:
+            was_moving = bool(self.until)
+            self.until = 0.
+            self.visible = False
+            return 'stop' if was_moving else None
+        hit = damage_flash(frame)
+        start = (hit and not self.visible) or now < self.pending_until
+        self.visible = hit
+        self.pending_until = 0.
+        if now < self.until:
+            return 'move'
+        if start:
+            self.side = 'd' if self.side == 'a' else 'a'
+            self.until = now + .95
+            self.map_safe_at = now + 3
+            return 'start'
+        if self.until:
+            self.until = 0.
+            return 'stop'
+
+
+class OpenEntrance:
+    """跟标时即使没有门提示，也可用室外到室内的地面变化发起停步复核。"""
+    def __init__(self):
+        self.bright_at = self.inside_at = None
+
+    def update(self, frame, now, hand):
+        from core.buildings import indoors
+        previous, self.inside_at = self.inside_at, None
+        if frame.shape != (1080, 1920, 3):
+            return False
+        floor = cv2.cvtColor(frame[740:962:4, 360:1290:4], cv2.COLOR_BGR2GRAY)
+        if floor.mean() >= 100 and (floor > 125).mean() > .2:
+            self.bright_at = now
+            return False
+        if (self.bright_at is None or now-self.bright_at > 5 or not hand
+                or not 4 < floor.std() < 24 or (floor > 95).mean() > .05 or not indoors(frame)):
+            return False
+        self.inside_at = now
+        return previous is not None and 0 < now-previous <= .45
+
+
 def nearest_group(boxes, height):
     """同类框越高通常越近；高度差在 10% 内视为同一距离，减少检测抖动引起的切换。"""
     if len(boxes) < 2:

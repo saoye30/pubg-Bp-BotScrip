@@ -41,7 +41,18 @@ def _numbered_player(mask, x, y, w, h):
         return cx, y + h - (d + 1) / 2
 
 
-def _split_player(mask, x, y, w, h):
+def _dark_yellow(seam):
+    return cv2.inRange(seam, (21, 135, 85), (36, 255, 134)) != 0
+
+
+def _disk_mask(d, radius=None):
+    offset = (d - 1) / 2
+    yy, xx = np.ogrid[:d, :d]
+    radius = d / 2 if radius is None else radius
+    return (xx - offset)**2 + (yy - offset)**2 <= radius**2
+
+
+def _split_player(mask, hsv, x, y, w, h):
     """黄标压住圆盘上部时，仅在实心下半块正上方尝试接回一两行断口。"""
     top = y + h - w
     if top < 0:
@@ -50,6 +61,15 @@ def _split_player(mask, x, y, w, h):
     # 必须有独立的上弧，不能把孤立的扁色块当成圆盘。
     if cv2.countNonZero(disk[:w-h-1]) < .5 * w:
         return None
+    if w / h > 1.6:
+        # 断口靠近圆心时，下半块可能仅有 18×10。闭合前核实两行暗黄，
+        # 上下两块还须分别吻合圆形，避免跨地图底色拼接相邻色块。
+        dark = _dark_yellow(hsv[y-2:y, x:x+w])
+        if dark.mean(axis=1).min() < .80:
+            return None
+        match = (disk != 0) == _disk_mask(w)
+        if match[:w-h-2].mean() < .90 or match[-h:].mean() < .90:
+            return None
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))
     joined = cv2.morphologyEx(disk, cv2.MORPH_CLOSE, kernel) != 0
     edge = w // 5
@@ -84,7 +104,7 @@ def _side_split_player(mask, hsv, x, y, w, h):
         return None
     disk = mask[top:y+h, left:left+d][:, ::step] != 0
     seam = hsv[top:y+h, left:left+d][:, ::step][:, arc:d-w]
-    dark = cv2.inRange(seam, (21, 135, 85), (36, 255, 134)) != 0
+    dark = _dark_yellow(seam)
     if dark[d//3:d-d//3].mean() < .8:
         return None
     disk[:, arc:d-w] |= dark
@@ -98,25 +118,129 @@ def _side_split_player(mask, hsv, x, y, w, h):
     if rw < .65 * d or not _ring_and_disk(band[:, rx:rx+rw] != 0, disk):
         return None
     offset = (d - 1) / 2
-    yy, xx = np.ogrid[:d, :d]
-    circle = (xx - offset)**2 + (yy - offset)**2 <= (d / 2)**2
-    if (circle == disk).mean() >= .90:
+    if (_disk_mask(d) == disk).mean() >= .90:
         return left + offset, top + offset
 
 
+def _fits_disk(raw, bright, joined, colors, pieces):
+    """四个象限都要有亮黄色实体，不能只靠补缝造出圆心或缺失的一角。"""
+    d = len(raw)
+    sides = (slice(0, d//2), slice(d-d//2, d))
+    if any(bright[y, x].mean() < .22 for y in sides for x in sides):
+        return False
+    middle = np.s_[d//3:d-d//3, d//3:d-d//3]
+    seam = raw & ~bright
+    expected = _disk_mask(d, d//2)
+    if seam[middle].any():
+        # 允许圆心的小白点，不能把整行地图底色或图钉内孔当作压暗的黄线。
+        _, _, w, h = cv2.boundingRect((~raw[middle]).astype(np.uint8))
+        # 压缩暗边只佐证盘内缺口，不能向外扩张圆盘。叠在上方的图钉可遮住一小段上弧。
+        missing = expected & ~raw
+        mismatch = missing | (bright & ~expected)
+        return (w*h <= 8 and max(w, h) <= 4 and missing.sum() <= max(4, .08*expected.sum())
+                and mismatch.mean() <= .12 and mismatch[d//2:].mean() <= .12
+                and all(mismatch[y, x].mean() < .19 for y in sides for x in sides))
+    if seam.any() or not joined[middle].all():
+        return False
+    if pieces >= 4:
+        # 不透明十字线可能恰好切掉奇数直径的四个轴端像素。
+        return (joined == _disk_mask(d, (d+1)//2)).mean() >= .94
+    # 没有暗黄色支撑的单条切线：要求高反差黑/白细线贯穿中心，且两半互补。
+    gap = joined & ~bright
+    _, _, w, h = cv2.boundingRect(gap.astype(np.uint8))
+    if min(w, h) not in (1, 2) or max(w, h) < .75*d or not gap[middle].any():
+        return False
+    ink = colors[gap]
+    return ((ink[:, 2].max() <= 55 or (ink[:, 1].max() <= 45 and ink[:, 2].min() >= 190))
+            and (joined == expected).mean() >= .97)
+
+
+def _disk_bounds(shape, yellow):
+    mask = shape.astype(np.uint8)
+    x, y, w, h = cv2.boundingRect(mask)
+    if min(w, h) < 12:
+        return None
+    # 切线可能盖掉奇数直径的两个轴端像素。
+    if abs(w-h) == 2 and max(w, h) % 2 and max(w, h) <= 32:
+        d = max(w, h)
+        x -= (d-w)//2
+        y -= (d-h)//2
+        if x >= 0 and y >= 0 and x+d <= mask.shape[1] and y+d <= mask.shape[0]:
+            return x, y, d
+        return None
+    # 顶端可能贴着图钉或队号环，只用下方圆盘决定直径和圆心。
+    dx, _, d, _ = cv2.boundingRect(mask[y+h-round(.60*w):y+h, x:x+w])
+    if not 12 <= d <= 32 or h > 2.2*d:
+        return None
+    # 最上沿可能整行被压暗；必须在原图中找到对应的暗黄弧，裁出画面的不补。
+    if d > h and (d != h+1 or y == 0 or cv2.countNonZero(yellow[y-1:y, x+dx:x+dx+d]) < d//5):
+        return None
+    return x+dx, y+h-d, d
+
+
+def _fragmented_disks(hsv, labels, stats):
+    """先在碎片附近还原轮廓，再按整个圆盘定位；不按碎片数量或质心投票。"""
+    # 只从有面积的亮黄块出发。按原连通域编号去重，不把相邻图标一起膨胀。
+    seen = set()
+    for index, (x, y, w, h, area) in enumerate(stats[1:].tolist(), 1):
+        if (index in seen or min(w, h) < 4 or max(w, h) > 32 or area < 12
+                or area < .35*w*h):
+            continue
+        left, top = max(0, x-32), max(0, y-32)
+        roi = np.s_[top:y+h+32, left:x+w+32]
+        ids = labels[roi]
+        if not np.any((ids != 0) & (ids != index)):
+            continue
+        # 允许压暗的黄线穿过圆心。细十字会同时切掉横纵直径，要先接回两轴。
+        yellow = cv2.inRange(hsv[roi], (21, 135, 85), (36, 255, 255))
+        joined = cv2.morphologyEx(yellow, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        sx = x-left + int(np.argmax(ids[y-top, x-left:x-left+w] == index))
+        _, _, width, height = cv2.floodFill(joined, None, (sx, y-top), 1, flags=8)[3]
+        if not (12 <= width <= 48 and 12 <= height <= 74):
+            continue
+        group = joined == 1
+        # 先用亮黄主体量直径，忽略脱落的小点；轴端也被切断时再核对带暗线的轮廓。
+        body = group & (ids != 0) & (stats[ids, cv2.CC_STAT_AREA] >= 12)
+        for shape in (body, group):
+            bounds = _disk_bounds(shape, yellow)
+            if bounds is None:
+                continue
+            x0, y0, d = bounds
+            region = np.s_[y0:y0+d, x0:x0+d]
+            disk = group[region]
+            parts, sizes = np.unique(ids[region][disk], return_counts=True)
+            pieces = set(parts[(parts != 0) & (sizes >= .04*d*d)])
+            if len(pieces) < 2 or index not in pieces or not seen.isdisjoint(pieces):
+                continue
+            bright = (ids[region] != 0) & disk
+            if _fits_disk(yellow[region] != 0, bright, disk, hsv[roi][region], len(pieces)):
+                seen.update(pieces)
+                r = (d-1)/2
+                yield (left+x0+r, top+y0+r), pieces
+                break
+
+
 def player_candidates(image):
+    """返回自身图标的可能圆心，数量不是玩家人数；先合并碎片，后检查独立轮廓。"""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (21, 135, 135), (36, 255, 255))
-    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
     players = []
-    for (x, y, w, h, area), center in zip(stats[1:], centers[1:]):
+    merged = set()
+    if count > 2:
+        for center, pieces in _fragmented_disks(hsv, labels, stats):
+            players.append(center)
+            merged.update(pieces)
+    for index, ((x, y, w, h, area), center) in enumerate(zip(stats[1:], centers[1:]), 1):
+        if index in merged:
+            continue
         if 10 <= w <= 32 and 10 <= h <= 32 and .78 <= w / h <= 1.25 and .58 <= area / (w * h) <= .93:
             # 粗边空心图钉的整体填充率也可能达标，仍要核实中心是实心的。
             core = mask[y+h//3:y+h-h//3, x+w//3:x+w-w//3]
             if (core != 0).mean() >= .60:
                 players.append(tuple(center))
-        elif 12 <= w <= 32 and 1.25 < w / h <= 1.6 and .60 <= area / (w * h) <= .93:
-            point = _split_player(mask, int(x), int(y), int(w), int(h))
+        elif 12 <= w <= 32 and 1.25 < w / h <= 1.85 and .60 <= area / (w * h) <= .93:
+            point = _split_player(mask, hsv, int(x), int(y), int(w), int(h))
             if point is not None:
                 players.append(point)
         elif 12 <= w <= 32 and h > w:

@@ -84,8 +84,9 @@ def parse_inventory(zh, en):
                 if text == '库存' and 385 <= x <= 420:
                     stock_y = y
             elif 40 <= x < 365 and 120 <= y < 980:
-                # 仅在附近弹药的完整口径匹配中容许「子」误读为「孑」。
-                name = text if text in CALIBER else _ammo(text.replace('孑弹', '子弹')) or _supply(text)
+                # 仅对附近弹药纠正形近字，仍须匹配完整口径。
+                ammo = text.replace('孑弹', '子弹').replace('亳米', '毫米')
+                name = text if text in CALIBER else _ammo(ammo) or _supply(text)
                 if name and not any(i.name == name and abs(i.y-y) < 12 for i in nearby):
                     nearby.append(Item(name, x, y))
             elif 1160 <= x < 1800 and 50 <= y < 520:

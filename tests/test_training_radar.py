@@ -35,6 +35,14 @@ class TrainingRadarTests(unittest.TestCase):
                 draw_pin(self.frame, *pin)
                 self.assertAlmostEqual(self.distance(), math.dist(player, pin), delta=1)
 
+    def test_cross_split_player_still_measures_to_separate_pin(self):
+        cv2.circle(self.frame, (1760, 920), 9, YELLOW, -1)
+        disk = self.frame[911:930, 1751:1770]
+        y, x = np.ogrid[:19, :19]
+        disk[((x == 9) | (y == 9) | (x == 8) | (y == 8)) & (disk[:, :, 2] > 0)] = (0, 96, 103)
+        draw_pin(self.frame, 1700, 840)
+        self.assertEqual(self.distance(), 100)
+
     def test_roof_bearing_uses_tip_not_center_and_requires_unique_marker(self):
         cv2.circle(self.frame, (1760, 920), 9, YELLOW, -1)
         draw_pin(self.frame, 1742, 910)

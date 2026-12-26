@@ -9,15 +9,23 @@ _CROSS[:, 9:13] = 1
 _CROSS[8:12, 3:20] = 1
 
 
-def _ground_hud(frame):
+def _health_bar(frame, top):
     # 生命条左端必须有实际填色，不能只剩灰底、扣血斜纹或黑屏。
-    red = frame[1029:1051, 756:784, 2]
+    red = frame[top:top+22, 756:784, 2]
     fill = red[2:-2].mean()
-    if fill < 145 or fill - max(red[0].mean(), red[-1].mean()) < 32:
+    return fill >= 145 and fill - max(red[0].mean(), red[-1].mean()) >= 32
+
+
+def _ground_hud(frame):
+    if not _health_bar(frame, 1029):
         return False
     cross = cv2.cvtColor(frame[996:1016, 1096:1118], cv2.COLOR_BGR2GRAY)
     if np.ptp(cross) < 14 or cv2.matchTemplate(cross, _CROSS, cv2.TM_CCOEFF_NORMED)[0, 0] < .60:
         return False
+    return _stance(frame)
+
+
+def _stance(frame):
     # 只检查姿态栏是否点亮，不推断人称。过亮背景连到边界时放弃。
     stance = cv2.inRange(frame[975:1026, 707:750], (177, 177, 177), (255, 255, 255))
     stats = cv2.connectedComponentsWithStats(stance)[2]
@@ -133,11 +141,166 @@ def _held(white, red):
     return 'reload' if spare else 'empty'
 
 
+def _block_digits():
+    # 方体字的上、中、下横笔和两侧竖笔。大号白字与小号灰字共用字形。
+    rows = (
+        ('111', '101', '101', '101', '111'), ('110', '010', '010', '010', '010'),
+        ('111', '001', '111', '100', '111'), ('111', '001', '111', '001', '111'),
+        ('101', '101', '111', '001', '001'), ('111', '100', '111', '001', '111'),
+        ('111', '100', '111', '101', '111'), ('111', '001', '001', '001', '001'),
+        ('111', '101', '111', '101', '111'), ('111', '101', '111', '001', '111'),
+    )
+    strokes = np.array([[list(row) for row in digit] for digit in rows], np.float32)
+    digits = strokes.repeat((2, 6, 2, 6, 2), axis=1).repeat(3, axis=2)
+    # 另一种 3 的上下两端带短钩，中间收窄。
+    hooked = digits[0].copy()
+    hooked[5:12, :3] = 0
+    hooked[7:10, 4:7] = 1
+    hooked[7:10, 8] = 0
+    return np.concatenate((digits, hooked[None]))
+
+
+_BLOCK_DIGITS = _block_digits()
+
+
+def _block_digit(gray, visible):
+    # 在同一批可见像素上算归一化相关度；被蓝线盖住的部分不能当成黑色背景。
+    sample = gray[visible].astype(np.float32)
+    shapes = _BLOCK_DIGITS[:, visible]
+    centered = shapes - shapes.mean(axis=1, keepdims=True)
+    signal = sample - sample.mean()
+    scale = np.linalg.norm(centered, axis=1) * np.linalg.norm(signal)
+    scores = (centered @ signal) / np.maximum(scale, 1)
+    best = scores.argmax()
+    if scores[best] < .86 or (best and scores[best] - scores[0] < .04):
+        return None
+    ink = sample[shapes[best] == 1]
+    space = sample[shapes[best] == 0]
+    if min(ink.size, space.size) < 18 or ink.mean() - space.mean() < 40:
+        return None
+    if best == 0 and space.max() >= ink.mean() * .8 + space.mean() * .2:
+        return None
+    return int(best) if best < 10 else 3
+
+
+def _auto_reserve(frame):
+    # 9 像素字宽、2 像素字距。检查完整的三位区域以及尾部，不能跳过坏字。
+    patch = frame[999:1017, 991:1033]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    visible = np.ptp(patch, axis=2) < 55
+    value = 0
+    for x in (0, 11, 22, 33):
+        cell = gray[:, x:x+9]
+        valid = visible[:, x:x+9]
+        if valid.mean() < .5:
+            return None
+        if x == 33 or cell[valid].max() < 120:
+            tail = visible[:, x:]
+            if tail.mean() < .7 or gray[:, x:][tail].max() >= 120:
+                return None
+            return value or None
+        digit = _block_digit(cell, valid)
+        if digit is None:
+            return None
+        if x == 0 and digit == 0:
+            # 切枪必须看到单独的闭环。残字、遮挡、暗淡的后缀都不能作为零备弹。
+            outside = np.pad((cell < 100).astype(np.uint8), 1, constant_values=1)
+            if (not visible.all() or gray[:, 9:].max() >= 120 or np.ptp(gray[:, 11:]) > 25
+                    or cv2.connectedComponents(outside, connectivity=4)[0] != 3):
+                return None
+            return 0
+        value = value*10 + digit
+        gap = visible[:, x+9:x+11]
+        if gap.mean() < .5 or gray[:, x+9:x+11][gap].max() >= 120:
+            return None
+
+
+def _magazine_zero(mask):
+    # 唯一的长内孔必须在字框中部，不能是 6、8、9 或断开的 0。
+    outside = np.pad(255-mask, 1, constant_values=255)
+    holes = cv2.connectedComponentsWithStats(outside, connectivity=4)[2][2:]
+    if len(holes) != 1:
+        return False
+    x, y, w, h, area = holes[0]
+    return (3 <= x <= 6 and 3 <= y <= 6 and 4 <= w <= 7 and 19 <= h <= 23
+            and area >= .8*w*h and abs(2*x+w-mask.shape[1]-2) <= 3)
+
+
+def _white_digit(mask):
+    if mask.shape[1] < 10:
+        # 窄 1 须有左上短钩，单独的竖线不算数字。
+        if (mask[:3, :2].mean() > 180 and mask[7:, :2].mean() < 20
+                and mask[:, -3:].mean() > 230):
+            return 1
+        return None
+    if _magazine_zero(mask):
+        return 0
+    sample = cv2.resize(mask, (9, 18), interpolation=cv2.INTER_LINEAR)
+    return _block_digit(sample, np.ones_like(sample, bool)) or None
+
+
+def _auto_magazine(frame):
+    mag = frame[985:1024, 926:989]
+    red = cv2.inRange(mag, (0, 0, 165), (130, 130, 255))
+    white = cv2.inRange(mag, (173, 173, 173), (255, 255, 255))
+    if red.any():
+        # 红色方体 0：位置、轮廓以及唯一贯通中部的内孔必须同时成立。
+        x, y, w, h = cv2.boundingRect(red)
+        if white.any() or not (26 <= x <= 28 and 4 <= y <= 6 and 12 <= w <= 14 and 26 <= h <= 29):
+            return None
+        return 0 if _magazine_zero(red[y:y+h, x:x+w]) else None
+
+    boxes = sorted(cv2.connectedComponentsWithStats(white)[2][1:].tolist())
+    if not 1 <= len(boxes) <= 3:
+        return None
+    value = 0
+    last = None
+    for x, y, w, h, _ in boxes:
+        if not (4 <= y <= 6 and 25 <= h <= 29 and 6 <= w <= 16):
+            return None
+        if last is not None and not 1 <= x-last <= 10:
+            return None
+        digit = _white_digit(white[y:y+h, x:x+w])
+        if digit is None or (not value and not digit):
+            return None
+        value = value*10 + digit
+        last = x+w
+    center = (boxes[0][0] + last) / 2
+    return value if 25 <= center <= 40 else None
+
+
+def _auto_ammo(frame):
+    # 此布局血条、十字上移 3 像素，左侧还有五排全自动标志，不能放宽通用 HUD 门槛。
+    if not _health_bar(frame, 1026) or not _stance(frame):
+        return None
+    rows = frame[998:1016, 910:925].reshape(9, 2, 15, 3).mean(axis=(1, 2, 3))
+    if rows[::2].min() < 205 or rows[1::2].max() > 150:
+        return None
+    cross = frame[993:1013, 1096:1118]
+    visible = np.ptp(cross, axis=2) < 55
+    gray = cv2.cvtColor(cross, cv2.COLOR_BGR2GRAY)[visible]
+    pattern = _CROSS[visible]
+    if (visible.mean() < .6 or pattern.sum() < 35 or np.ptp(gray) < 20
+            or cv2.matchTemplate(gray, pattern, cv2.TM_CCOEFF_NORMED)[0, 0] < .50):
+        return None
+    loaded = _auto_magazine(frame)
+    if loaded is None:
+        return None
+    spare = _auto_reserve(frame)
+    if spare is None:
+        return None
+    if loaded:
+        return 'gun'
+    return 'reload' if spare else 'empty'
+
+
 def combat_state(frame) -> str | None:
     """返回 hands / empty / reload / gun / throwable；HUD 不完整或有歧义返回 None。"""
     if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8
-            or frame.shape != (1080, 1920, 3) or not _ground_hud(frame)):
+            or frame.shape != (1080, 1920, 3)):
         return None
+    if not _ground_hud(frame):
+        return _auto_ammo(frame)
     panel = frame[985:1028, 875:1045]
     white = cv2.inRange(panel, (173, 173, 173), (255, 255, 255))
     red = cv2.inRange(panel, (0, 0, 165), (130, 130, 255))

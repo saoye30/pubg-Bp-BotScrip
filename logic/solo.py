@@ -224,6 +224,7 @@ class SoloPlay:
         self.waiting_hands = False
         self.hand = 'inventory'
         self.hand_at = 0.
+        self.reload_sample = None
         self.shots = 0
 
     def active(self):
@@ -252,6 +253,7 @@ class SoloPlay:
     def loot(self, *, check_only=False, room_search=False, keep_hands=False):
         """F10 只在确认进屋后传入 room_search；F8 不自动切空手。"""
         generation = getattr(self.bot, '_pause_generation', 0)
+        self.reload_sample = None
         self.previous = self.weapon = None
         self.waiting_hands = False
         self.hand = 'inventory'
@@ -300,6 +302,8 @@ class SoloPlay:
     def update_hand(self, state, at=None):
         # 尚未读到过 HUD 时沿用原有背包核验；读到后不再凭旧背包记录猜手持物。
         at = time.monotonic() if at is None else at
+        if state != 'reload':
+            self.reload_sample = None
         if self.hand == 'inventory' and state is None:
             return
         if state is None or state != self.hand:
@@ -309,6 +313,32 @@ class SoloPlay:
                 and self.hand_at >= self.switch_until and 0 < at-self.hand_at <= .45):
             self.waiting_hands = False
         self.hand, self.hand_at = state, at
+
+    def _reload(self, generation):
+        if self._tap('r', generation=generation):
+            self.next_fire = time.monotonic() + 3
+            self.shots = 0
+            print('单排：确认空弹匣且有备弹，已请求换弹。')
+
+    def reload_if_needed(self, at, stop_moving):
+        """不依赖背包记录或人物框；首帧留给下一张 HUD 复核，冷却期间不阻塞导航。"""
+        previous, self.reload_sample = self.reload_sample, None
+        if (self.hand != 'reload' or self.hand_at != at or at < max(self.next_fire, self.switch_until)
+                or self.waiting_hands or not 0 <= time.monotonic()-at <= .32
+                or not self.active() or cursor_visible()):
+            return False
+        generation = getattr(self.bot, '_pause_generation', 0)
+        self.previous = None
+        stop_moving()
+        with self.bot._input_lock:
+            if (not self.active() or cursor_visible() or time.monotonic()-at > .32
+                    or generation != getattr(self.bot, '_pause_generation', 0)):
+                return True
+            if previous and previous[1] == generation and 0 < at-previous[0] <= .45:
+                self._reload(generation)
+            else:
+                self.reload_sample = (at, generation)
+        return True
 
     def can_shoot(self):
         return bool(self.weapon and self.hand in ('inventory', 'gun') and not self.waiting_hands)
@@ -338,9 +368,7 @@ class SoloPlay:
             if state != 'hands':
                 self.previous = None
                 if state == 'reload':
-                    if self._tap('r', generation=generation):
-                        self.next_fire = time.monotonic() + 3
-                        self.shots = 0
+                    self._reload(generation)
                 elif self._tap('x', generation=generation):
                     self.waiting_hands = True
                     self.switch_until = time.monotonic() + .35

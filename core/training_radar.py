@@ -55,8 +55,13 @@ def training_radar_offset(frame, templates, *, roof=False):
     mask = _yellow(roi)
     px, py = map(round, player)
     # 圆点中心允许少量遮挡，但不能把粗空心环当成玩家。
-    if (mask[py-3:py+4, px-3:px+4] != 0).mean() < .60:
-        return None
+    core = mask[py-3:py+4, px-3:px+4]
+    if (core != 0).mean() < .60:
+        # 已核验的十字切分圆盘，中心亮黄面积可能不足六成；只允许闭合细缝，仍拒绝空心环。
+        patch = mask[py-5:py+6, px-5:px+6]
+        closed = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        if not closed[2:-2, 2:-2].all():
+            return None
 
     target = None
     for center, tip in _pins(mask, templates):

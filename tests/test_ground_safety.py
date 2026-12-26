@@ -753,6 +753,125 @@ class GroundSafetyTests(unittest.TestCase):
             self.run_frames(times, training=False)
         return loot
 
+    def solo_route(self):
+        bot = self.bot
+        bot.initial_target_coords = (440, 510)
+        bot.solo_enabled, bot.observe_enabled = True, False
+        bot.observer = Mock()
+        bot.observer.stop.is_set.return_value = False
+        bot.observer.detect.return_value = []
+        bot.human_key_tap = Mock(return_value=(True, True))
+        self.enterContext(patch('logic.solo.cursor_visible', return_value=False))
+
+    def test_damage_breaks_standstill_without_target_and_releases_strafe(self):
+        self.solo_route()
+        hit = np.zeros((1080, 1920, 3), np.uint8)
+        hit[1030:1050, 754:952] = (170, 228, 249)
+        hit[1030:1050, 952:990] = (4, 0, 233)
+        with patch('logic.bot.LandingMap.remark') as mark:
+            self.run_frames([0, .1, .25, .5, .8, 1., 1.2, 1.4], training=False, images=iter([hit]*8))
+        self.down.assert_any_call('w')
+        self.assertEqual(sum(c.args[0] in ('a', 'd') for c in self.down.call_args_list), 1)
+        self.up.assert_any_call('w', _pause=False)
+        mark.assert_not_called()
+
+    def test_damage_during_map_uses_next_ground_frame_not_old_pin_or_retry(self):
+        self.solo_route()
+        routes = []
+        def interrupt(flow, route):
+            routes.append(route)
+            flow.interrupted = True
+        with patch('logic.bot.LandingMap.remark', autospec=True, side_effect=interrupt):
+            self.run_frames([0, .3, .65, .75, .85, .95, 1.1, 1.3], training=False,
+                            compass=[960]*8, distances=[25]*8)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0].remaining, 3)
+        self.down.assert_any_call('d')
+        self.up.assert_any_call('d', _pause=False)
+
+    def test_solo_landing_failed_overview_rechecks_once_without_following_old_pin(self):
+        self.solo_route()
+        def fail(route):
+            route.overview_failed = True
+        with patch('logic.bot.LandingMap.remark', side_effect=fail) as mark:
+            times = [0, .3, .65, .75, .85, 4, 4.1, 7.2, 7.3, 10.4, 10.5, 14, 14.1]
+            self.run_frames(times, training=False, compass=[960]*len(times), distances=[25]*len(times))
+        self.assertEqual(mark.call_count, 4)
+        self.down.assert_not_called()
+
+    def test_no_warehouse_search_without_outdoor_transition(self):
+        self.solo_route()
+        dim = np.full((1080, 1920, 3), 62, np.uint8)
+        dim[740:962, 360:730] = 48
+        with patch('logic.bot.combat_state', return_value='hands'), \
+                patch('core.buildings.indoors', return_value=True), \
+                patch('logic.bot.SoloPlay.loot') as loot:
+            self.run_frames([0, .1, .2, .3, .4, .5], training=False, images=iter([dim]*6))
+        loot.assert_not_called()
+
+    def test_evade_drops_held_key_and_pending_hit_on_pause(self):
+        self.solo_route()
+        hit = np.zeros((1080, 1920, 3), np.uint8)
+        hit[1030:1050, 754:1024] = 240
+        hit[1030:1050, 1024:1090] = (4, 0, 233)
+        def images():
+            yield hit
+            self.bot._pause_generation += 1
+            yield hit
+            yield np.zeros_like(hit)
+        self.bot._pause_generation = 0
+        self.run_frames([0, .1, .2], training=False, images=images())
+        self.assertEqual(self.down.call_args_list.count(call('d')), 1)
+        self.assertNotIn(call('a'), self.down.call_args_list)
+        self.up.assert_any_call('d', _pause=False)
+
+    def test_damage_freshness_and_menu_interrupt_bounded_move(self):
+        from core.ground import DamageDodge
+        dodge = DamageDodge()
+        blank = np.zeros((1080, 1920, 3), np.uint8)
+        dodge.map_hit(100.)
+        self.assertIsNone(dodge.update(blank, 100.1, menu=True, fresh=True))
+        self.assertIsNone(dodge.update(blank, 100.2, menu=False, fresh=False))
+        self.assertIsNone(dodge.update(blank, 100.8, menu=False, fresh=True))
+        dodge.map_hit(101.)
+        self.assertEqual(dodge.update(blank, 101.1, menu=False, fresh=True), 'start')
+        self.assertEqual(dodge.update(blank, 101.2, menu=True, fresh=True), 'stop')
+        self.assertIsNone(dodge.update(blank, 101.3, menu=False, fresh=True))
+
+    def test_damage_rejects_solid_red_and_user_menu(self):
+        from core.ground import damage_flash
+        self.solo_route()
+        hit = np.zeros((1080, 1920, 3), np.uint8)
+        hit[:, :] = (4, 0, 233)
+        self.assertFalse(damage_flash(hit))
+        hit[1030:1050, 754:952] = 240
+        self.assertFalse(damage_flash(hit))
+        hit[:1030] = hit[1050:] = 0
+        self.assertTrue(damage_flash(hit))
+        self.run_frames([0, .1], training=False, cursor=True, images=iter([hit]*2))
+        self.down.assert_not_called()
+        self.bot.human_key_tap.assert_not_called()
+
+    def test_manual_gun_reload_without_target_before_route_and_observer(self):
+        self.solo_route()
+        with patch('logic.bot.combat_state', return_value='reload'):
+            self.run_frames([0, .1, .2, .3], training=False)
+        self.bot.human_key_tap.assert_called_once_with('r')
+
+    def test_open_warehouse_requires_floor_transition_and_repeated_indoor_hud(self):
+        self.solo_route()
+        bright = np.full((1080, 1920, 3), 150, np.uint8)
+        dim = bright.copy()
+        dim[740:962, 360:1290] = 62
+        dim[740:962, 360:730] = 48
+        frames = [bright, bright, dim, bright, dim, dim, dim, dim, dim, dim, dim]
+        with patch('logic.bot.combat_state', return_value='hands'), \
+                patch('core.buildings.indoors', return_value=True), \
+                patch('logic.bot.SoloPlay.loot') as loot:
+            self.run_frames([i*.15 for i in range(len(frames))], training=False, images=iter(frames))
+        loot.assert_called_once_with(room_search=True)
+        self.bot.human_key_tap.assert_not_called()
+
     def test_formal_outdoors_never_checks_inventory_even_after_training_deadlines(self):
         with patch('logic.bot.indoors', return_value=False):
             loot = self.run_door([None]*7, [0, .5, 2.2, 4, 18, 34, 50])

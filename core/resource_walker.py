@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import time
 
-from core.ground import run_with_obstacles
+from core.ground import damage_flash, run_with_obstacles
 
 from core import humanize
 from core.circle import MAP_ROI, find_player_centroid
@@ -72,6 +72,7 @@ class ResourceWalker:
 
     def reset(self):
         self.screen_changed = False
+        self.hit_on_map = False
         self._empty_confirmed = False
         self.executed = set()
         self.last_target = None
@@ -90,6 +91,7 @@ class ResourceWalker:
     def tick(self, now=None):
         """由地面主循环定期调用；返回 True 表示本轮执行了去下一个资源点的动作。"""
         self.screen_changed = False
+        self.hit_on_map = False
         strategy = getattr(self.bot, 'strategy', None)
         if strategy is None or not getattr(strategy, 'resource_walk', False):
             return False
@@ -121,6 +123,9 @@ class ResourceWalker:
             print('补点：未能打开大地图，等待下一轮。')
             return False
         try:
+            if getattr(self.bot, 'solo_enabled', False) and damage_flash(img):
+                self.hit_on_map = True
+                return False
             player = self.last_player = find_player_centroid(map_view(img, info), MAP_ROI)
             if player is None or self._stopped():
                 return False

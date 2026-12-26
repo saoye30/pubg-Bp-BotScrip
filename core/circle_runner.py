@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import time
 
-from core.ground import run_with_obstacles
+from core.ground import damage_flash, run_with_obstacles
 
 from core import humanize
 from core.display import map_to_virtual, map_view
@@ -34,6 +34,7 @@ class CircleRunner:
         self.interval = interval
         self.run_seconds = run_seconds
         self.screen_changed = False
+        self.hit_on_map = False
         self.next_check = 0.0
         self.outside = 0
         self.last_phase = None
@@ -89,6 +90,7 @@ class CircleRunner:
         """由地面主循环定期调用；返回 True 表示本轮执行了进圈动作。"""
         now = time.monotonic() if now is None else now
         self.screen_changed = False
+        self.hit_on_map = False
         if now < self.next_check:
             return False
         strategy = getattr(self.bot, 'strategy', None)
@@ -113,6 +115,10 @@ class CircleRunner:
             print('跑圈：未能打开大地图，等待下一轮。')
             return False
         try:
+            if getattr(self.bot, 'solo_enabled', False) and damage_flash(img):
+                self.hit_on_map = True
+                self.outside = 0
+                return False
             marked = self._scan_and_mark(img, info, strategy, shelter)
         except Exception:
             self.outside = 0

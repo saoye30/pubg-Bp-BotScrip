@@ -31,6 +31,20 @@ class CircleRunnerTests(unittest.TestCase):
         bot.virtual_to_real_screen.return_value = (1400, 900)
         return bot
 
+    def test_solo_hit_on_map_closes_and_defers_movement_to_ground(self):
+        bot = self.make_bot(map_frame())
+        runner = CircleRunner(bot, interval=0, run_seconds=0)
+        runner.outside = 1
+        bot.solo_enabled = True
+        frame, _ = bot.capture_game_screen.return_value
+        frame[1030:1050, 754:1024] = 240
+        frame[1030:1050, 1024:1090] = (4, 0, 233)
+        self.assertFalse(runner.tick(100.))
+        self.assertTrue(runner.hit_on_map)
+        self.assertEqual(bot._human_key_hold.call_count, 2)
+        bot._map_right_click.assert_not_called()
+        bot.compass_align.assert_not_called()
+
     def test_player_outside_runs_and_marks_target(self):
         frame = map_frame()
         bot = self.make_bot(frame)

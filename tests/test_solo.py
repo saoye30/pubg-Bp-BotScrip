@@ -33,6 +33,11 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(inv.nearby, (Item('能量饮料', 198, 146),))
         self.assertEqual(inv.next_item(), inv.nearby[0])
 
+    def test_warehouse_ammo_typo_still_requires_full_caliber(self):
+        rows = [('附近', 106, 60, 56, 24), ('9亳米子弹', 171, 139, 78, 14),
+                ('亳米子弹', 171, 189, 68, 14), ('19亳米子弹', 171, 239, 88, 14)]
+        self.assertEqual(parse_inventory(rows, []).nearby, (Item('9', 210, 146),))
+
     def test_ammo_ocr_typo_and_reflow_keep_exact_caliber_and_row(self):
         header = [('附近', 106, 60, 56, 24)]
         first = parse_inventory(header + [('45口径孑弹', 171, 139, 79, 14),
@@ -180,6 +185,31 @@ class SoloTests(unittest.TestCase):
                 self.mouse.assert_not_called()
                 self.close_tick(11.1)
                 self.assertEqual(self.mouse.call_count, 2)
+
+    def test_hud_reload_requires_fresh_frames_same_generation_and_no_menu(self):
+        self.play.weapon = None
+        stop = Mock()
+        def tick(at, state='reload', lag=0):
+            self.clock.return_value = at + lag
+            self.play.update_hand(state, at)
+            self.play.reload_if_needed(at, stop)
+        tick(10.)
+        tick(10.)
+        self.bot._pause_generation = 1
+        tick(10.1)
+        tick(10.2, lag=.4)
+        tick(10.7, 'empty')
+        tick(10.8)
+        self.cursor.return_value = True
+        tick(10.9)
+        self.cursor.return_value = False
+        tick(11.)
+        self.bot.human_key_tap.assert_not_called()
+        tick(11.1)
+        tick(11.2)
+        self.bot.human_key_tap.assert_called_once_with('r')
+        self.assertFalse(self.play.can_shoot())
+        self.mouse.assert_not_called()
 
     def test_reload_with_reserve_not_x(self):
         for at in (10., 10.1, 10.2, 10.3):

@@ -270,6 +270,24 @@ class MapReplayTests(unittest.TestCase):
         self.bot.capture_game_screen.side_effect = [(frame, self.info) for frame in frames]
         return self.flow.remark(HouseRoute((540, 540)))
 
+    def test_damage_on_own_map_closes_before_delete_or_click(self):
+        hit = self.base.copy()
+        hit[1030:1050, 754:1024] = 240
+        hit[1030:1050, 1024:1090] = (4, 0, 233)
+        self.flow.watch_damage = True
+        self.assertIsNone(self.replay(self.ground, self.base, hit, hit))
+        self.assertTrue(self.flow.interrupted)
+        self.assertEqual(self.bot._ground_press.call_args_list, [call('m'), call('m')])
+        self.bot._click_verified_action.assert_not_called()
+
+    def test_damage_on_manual_map_never_toggles_or_clicks(self):
+        self.flow.watch_damage = True
+        self.base[1030:1050, 754:1024] = 240
+        self.base[1030:1050, 1024:1090] = (4, 0, 233)
+        self.assertIsNone(self.replay(self.base))
+        self.bot._ground_press.assert_not_called()
+        self.bot._click_verified_action.assert_not_called()
+
     def test_jump_pin_on_overview_requires_new_yellow_without_wheel_or_delete(self):
         marked = self.base.copy()
         cv2.circle(marked, (1040, 533), 6, (0, 230, 255), 3)

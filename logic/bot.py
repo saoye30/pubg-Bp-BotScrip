@@ -47,8 +47,9 @@ from core.aim import HumanAim
 from core.combat_hud import combat_state
 from core.display import map_view, match_hud_template, screen_point
 from core.buildings import FacadeWorker, facade, indoors
-from core.ground import (DoorEntry, DoorPrompt, DoorTrack, LocalRoute, RoomProbe, ShelterExit, door_candidate,
-                         ground_level_doors, marked_entrance, room_view, stair_center)
+from core.ground import (DamageDodge, DoorEntry, DoorPrompt, DoorTrack, LocalRoute, OpenEntrance,
+                         RoomProbe, ShelterExit, door_candidate, ground_level_doors, marked_entrance,
+                         room_view, stair_center)
 from core.landing_map import HouseRoute, LandingMap, dim_compass_pin, near_roof_pin
 from core.map_vision import player_position
 from core.damage import DamageGate, read_settlement
@@ -1650,7 +1651,11 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
         # F8 使用训练岛首标；正式局沿用已验证的跳伞标，不在落地瞬间删除。
         jump = getattr(self, 'initial_target_coords', None)
-        houses = getattr(self, '_training_route', None) if training else (HouseRoute.from_jump(jump, time.monotonic()) if jump is not None else None)
+        single = getattr(self, 'solo_enabled', False)
+        formal_solo = single and not training
+        houses = getattr(self, '_training_route', None) if training else None
+        if not training and jump is not None:
+            houses = HouseRoute.from_jump(jump, time.monotonic(), solo=single)
         # 靶场没有自动跳伞标点。无标点只短探一次，不无限旋转或盲走。
         search_start = None
         search_step = 0
@@ -1696,8 +1701,9 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
             if not self._wait_for_game_input():
                 return
             solo = None
-            single = getattr(self, 'solo_enabled', False)
-            fpp = self._load_img('damage_first_person.png') if single and not training else None
+            entrance = OpenEntrance()
+            dodge = DamageDodge()
+            fpp = self._load_img('damage_first_person.png') if formal_solo else None
             if fpp is not None:
                 fpp = cv2.cvtColor(fpp, cv2.COLOR_BGR2GRAY)
             circle_runner = None if training else getattr(self, '_circle_runner', None)
@@ -1755,11 +1761,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 if not self._ground_input_allowed():
                     continue
                 if game_img is None:
+                    entrance = OpenEntrance()
+                    dodge = DamageDodge()
                     leaving = probe = None
                     if entry or bot_state == 'VERIFY_DOOR':
                         entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
                     if solo:
-                        solo.previous = None
+                        solo.previous = solo.reload_sample = None
                     stop_all()
                     time.sleep(0.05)
                     continue
@@ -1773,13 +1781,72 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 generation = getattr(self, '_pause_generation', 0)
                 if generation != door_generation:
                     door_generation = generation
+                    entrance = OpenEntrance()
+                    dodge = DamageDodge()
                     leaving = probe = None
                     entry_view = None
                     recently_opened = 0.
                     if entry or bot_state == 'VERIFY_DOOR':
                         entry, bot_state, confirming_push = None, 'COMPASS_RUSH', False
+                    if formal_solo:
+                        solo = None
+                    stop_all()
+                    continue  # 截图期间暂停又恢复时，不用跨代画面启动避让或换弹。
+                hand = None
+                if formal_solo:
+                    # 先看扣血和弹药，再决定是否开图、搜包或等待人物模型。
+                    menu = cursor_visible()
+                    fresh = 0 <= time.monotonic()-captured_at <= .32
+                    dodge_action = dodge.update(game_img, captured_at, menu=menu, fresh=fresh)
+                    if menu or not fresh:
+                        entrance = OpenEntrance()
+                        if solo:
+                            solo.reload_sample = None
+                    if dodge_action == 'stop':
                         stop_all()
                         continue
+                    if dodge_action == 'start':
+                        stop_all()
+                        entry = leaving = probe = entry_view = None
+                        entrance = OpenEntrance()
+                        confirming_push = False
+                        recently_opened = 0.
+                        bot_state = 'AFK' if room is not None else 'COMPASS_RUSH'
+                        if solo:
+                            solo.previous = solo.reload_sample = None
+                        print('单排：检测到扣血，暂停标点，短暂侧移避让。')
+                    if dodge_action in ('start', 'move'):
+                        if room is None:
+                            move_ground('w', 'shift', dodge.side)
+                        else:
+                            move_ground(dodge.side)
+                        if houses is not None and room is None:
+                            combat_frame = captured_at
+                        time.sleep(.035)
+                        continue
+                    if not menu:
+                        hand = combat_state(game_img)
+                        if solo:
+                            solo.update_hand(hand, captured_at)
+                    if (not menu and fresh and entry is None and leaving is None and probe is None
+                            and bot_state not in ('VERIFY_DOOR', 'ITEM_PICKUP') and captured_at >= recheck_entry_at):
+                        if hand == 'reload':
+                            if solo is None or solo.observer is not self.observer:
+                                solo = None
+                                self._observe_frame(game_img)
+                                if self.observer and not self.observer.stop.is_set():
+                                    solo = SoloPlay(self, self.observer)
+                                    solo.update_hand(hand, captured_at)
+                            if solo and solo.reload_if_needed(captured_at, stop_all):
+                                time.sleep(.035)
+                                continue
+                        if (houses is not None and room is None and captured_at >= clear_door_until
+                                and entrance.update(game_img, captured_at, hand) and not doors.read(game_img)):
+                            stop_all()
+                            entrance = OpenEntrance()
+                            entry = DoorEntry(captured_at, inspecting=True)
+                            print('单排：地面由亮转暗且连续看到室内，停步复核敞口入口。')
+                            continue
                 if captured_at < recheck_entry_at:
                     stop_all()
                     time.sleep(.1)
@@ -1874,7 +1941,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     push_attempts = 0
                     print('导航：本栋未确认进屋，停止找门。' + ('准备另选屋顶。' if houses.remaining else '已无重试次数。'))
 
-                if entry is None and houses is not None and bot_state == 'COMPASS_RUSH' and houses.due(captured_at):
+                if (entry is None and houses is not None and bot_state == 'COMPASS_RUSH'
+                        and captured_at >= dodge.map_safe_at and houses.due(captured_at)):
                     stop_all()
                     if training:
                         if cursor_visible() and self.training_map_vision.locate(game_img, current_window_info) is None:
@@ -1887,15 +1955,19 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         search_start = None
                         marker_logged = False
                         continue
-                    if cursor_visible() and not self.find_image(game_img, 'naozhong')[0]:
+                    if cursor_visible() and (formal_solo or not self.find_image(game_img, 'naozhong')[0]):
                         time.sleep(.1)
                         continue
+                    landing_map = LandingMap(self, watch_damage=formal_solo)
                     try:
-                        target = LandingMap(self).remark(houses)
+                        target = landing_map.remark(houses)
                     except (cv2.error, win32api.error, OSError) as exc:
                         print(f'落地：地图识别或输入失败，不追旧点：{exc}')
                         target = None
                     now = time.monotonic()
+                    if landing_map.interrupted:
+                        dodge.map_hit(now)
+                        continue  # 中断不消耗标点次数；下一张无光标的新帧才移动。
                     houses.marked(target, now, map_retry=True)
                     if not houses.coarse:
                         self.initial_target_coords = self.best_jump_point_coords = None
@@ -1910,13 +1982,13 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                     last_valid_tx_time = time.time() - 1
                     continue  # 地图帧和开图前的地面帧均已失效
 
-                # 自动路线只有到达精标楼前才允许识别入口。丢标、重试间隔和次数用尽都不是到达。
+                # 常规找门仍须到达精标楼前；敞口入室已在上方单独复核。
                 waiting_for_house = houses is not None and not houses.at_house
                 # 跑圈：只在非靶场、没有打开背包/菜单/鼠标时，按间隔检查一次安全区。
                 navigating_ground = entry is None and bot_state in ('COMPASS_RUSH', 'RUNNING')
                 approaching_area = (houses is not None and houses.coarse and (houses.active or houses.remaining > 0)
                                     and bot_state == 'COMPASS_RUSH')
-                if (not approaching_area and circle_runner is not None
+                if (captured_at >= dodge.map_safe_at and not approaching_area and circle_runner is not None
                         and (navigating_ground or bot_state == 'AFK') and not cursor_visible()):
                     try:
                         if circle_runner.tick(captured_at, shelter=bot_state == 'AFK'):
@@ -1936,6 +2008,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         stop_all()
                         continue
                     if circle_runner.screen_changed:
+                        if formal_solo and circle_runner.hit_on_map is True:
+                            dodge.map_hit(time.monotonic())
                         # 即使没有标点，开关地图后本轮地面帧也已失效。
                         stop_all()
                         if solo:
@@ -1946,7 +2020,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                 following_house = houses is not None and (houses.active or houses.at_house or houses.remaining > 0)
                 # 第一次圈外读数到复查期间，补点不能覆盖进圈方向。
                 outside = circle_runner is not None and circle_runner.outside > 0
-                if (not following_house and not outside and navigating_ground
+                if (captured_at >= dodge.map_safe_at and not following_house and not outside and navigating_ground
                         and resource_walker is not None and not cursor_visible()):
                     try:
                         if resource_walker.tick(captured_at):
@@ -1962,6 +2036,8 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
                         stop_all()
                         continue
                     if resource_walker.screen_changed:
+                        if formal_solo and resource_walker.hit_on_map is True:
+                            dodge.map_hit(time.monotonic())
                         stop_all()
                         if solo:
                             solo.previous = None
@@ -1969,10 +2045,7 @@ class PUBGSmartMarkerV9(WindowMixin, VisionMixin, MathMixin, ActionMixin):
 
                 # 打伤害：开启后在安全空档按间隔扫描目标并点射。
                 # 单排先确认武器并等换弹结束；两种战斗流程不能交替点射。
-                hand = combat_state(game_img) if single and not training else None
                 close = hand in ('hands', 'empty', 'throwable', 'reload')
-                if solo and not training:
-                    solo.update_hand(hand, captured_at)
                 armed = not single or (solo and solo.can_shoot() and captured_at >= solo.next_fire)
                 if navigating_ground and use_damage_mode and armed and not cursor_visible():
                     try:

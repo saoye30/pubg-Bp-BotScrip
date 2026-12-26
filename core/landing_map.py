@@ -9,6 +9,7 @@ import win32con
 import win32gui
 
 from core.display import map_to_virtual, map_view
+from core.ground import damage_flash
 from core.map_vision import player_candidates, player_position
 
 
@@ -170,9 +171,15 @@ def yellow_count(image, pixel):
     return cv2.countNonZero(cv2.inRange(hsv, (18, 145, 145), (37, 255, 255)))
 
 
+class _DamageOnMap(Exception):
+    """结束本轮同步缩放、点击复核或还原；由 remark 统一核验关图。"""
+
+
 class LandingMap:
-    def __init__(self, bot):
+    def __init__(self, bot, *, watch_damage=False):
         self.bot = bot
+        self.watch_damage = watch_damage
+        self.interrupted = False
 
     def _ready(self):
         return self.bot._ground_input_allowed() and not self.bot.check_interrupt()
@@ -191,6 +198,9 @@ class LandingMap:
     def _image(self, frame, info):
         if not self.bot.find_image(frame, 'naozhong')[0]:
             return None
+        if self.watch_damage and damage_flash(frame):
+            self.interrupted = True
+            raise _DamageOnMap
         x, y = self._offset(info)
         size = self.bot.MAP_SIZE
         return map_view(frame, info)[y:y+size, x:x+size]
@@ -304,12 +314,31 @@ class LandingMap:
             self.bot._wait_while_running(.35)
 
     def remark(self, route):
+        self.interrupted = False
+        self._opened = False
+        try:
+            return self._remark(route)
+        except _DamageOnMap:
+            if self._opened:
+                # 只关自己打开且仍看得见的地图，不为恢复倍率继续滚轮。
+                self.watch_damage = False
+                try:
+                    self._restore(None, False)
+                finally:
+                    self.watch_damage = True
+            return None
+
+    def _remark(self, route):
         bot = self.bot
         image, info = self._sample()
         if info is None or not self._ready():
             return None
+        if self.watch_damage and image is not None:
+            return None  # 用户手动打开的地图不接管。
         if image is None:
-            bot._ground_press('m')
+            if bot._ground_press('m') is False:
+                return None
+            self._opened = True
             for _ in range(6):
                 image, info = self._sample(.25)
                 if image is not None:
@@ -328,7 +357,8 @@ class LandingMap:
             players = player_candidates(base)
             route.overview_failed = len(players) != 1
             if route.overview_failed:
-                print(f'落地：全图玩家候选 {len(players)} 个，保留原标，不放大、不点击。')
+                reason = '未找到自身图标' if not players else '有多个相似图案，未确认自身圆心'
+                print(f'落地：全图{reason}，保留原标，不放大、不点击。')
                 return None
             origin = players[0]
             # 图钉可能正压在玩家上。只有唯一定位后才能清标，不能把原标坐标当作玩家。
@@ -381,7 +411,8 @@ class LandingMap:
             print(f'落地：房区已重标 {tuple(map(round, target.world))}，识别倍率 {scale:.1f}×。')
             return target
         finally:
-            self._restore(center, zoomed)
+            if not self.interrupted:
+                self._restore(center, zoomed)
 
 
 def dim_compass_pin(frame):
@@ -562,6 +593,7 @@ class HouseRoute:
         self.coarse_radius = 65
         self.detail_steps = 6
         self.retry_jump = False
+        self.jump_recheck_delay = 15
         self.overview_failed = False
         self.area = None
         self.waypoint = jump
@@ -571,11 +603,13 @@ class HouseRoute:
         self.has_detail = False
 
     @classmethod
-    def from_jump(cls, jump, now):
+    def from_jump(cls, jump, now, *, solo=False):
         # 飞行期间已经完成首标。落地才开始地面导航计时。
         route = cls.from_waypoint(jump, now)
         route.coarse_radius = None  # 首次有效测距后确定，训练岛、跑圈和补点不变。
         route.retry_jump = True
+        if solo:
+            route.jump_recheck_delay = 3
         return route
 
     @classmethod
@@ -630,10 +664,10 @@ class HouseRoute:
             self.retry_jump = False
             self.coarse = True
             self.remaining = 1
-            self.retry_at = now + 15
+            self.retry_at = now + self.jump_recheck_delay
             if not self.overview_failed:
                 self.detail_steps = 5
-            print('导航：落地精标失败，停步等待 15 秒后重新核对玩家与原区域标距离。')
+            print(f'导航：落地精标失败，停步等待 {self.jump_recheck_delay} 秒后重新核对玩家与原区域标距离。')
             return True
         # 训练岛仅为已确认且尚未完成精标的同一栋房屋安排额外复核。
         if self.waypoint is None or self.waypoint in self.excluded:

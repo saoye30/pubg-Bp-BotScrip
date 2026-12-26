@@ -32,6 +32,55 @@ def ammo(loaded, reserve):
     return frame
 
 
+def block_digit(digit):
+    # 用矩形笔画合成窄体字，不依赖识别器里的模板。
+    mask = np.zeros((18, 9), np.uint8)
+    if digit == '1':
+        mask[:, 3:6] = 1
+        mask[:3, 1:4] = 1
+    elif digit == '3':
+        mask[:, :] = 1
+        mask[2:16, 3:6] = 0
+        mask[5:12, :3] = 0
+        mask[6:11, 5:7] = 1
+        mask[7:10, 3:5] = 1
+        mask[7:10, 8] = 0
+    elif digit == '?':
+        cv2.putText(mask, '?', (0, 14), cv2.FONT_HERSHEY_SIMPLEX, .5, 1, 1)
+    else:
+        mask[:2] = digit in '0256789'
+        mask[8:10] = digit in '245689'
+        mask[-2:] = digit in '025689'
+        mask[:9, :3] |= digit in '045689'
+        mask[:9, -3:] |= digit in '024789'
+        mask[9:, :3] |= digit in '0268'
+        mask[9:, -3:] |= digit in '0456789'
+    return mask
+
+
+def ump_hud(reserve='30', loaded='0'):
+    frame = hud()
+    frame[984:1051, 753:1167] = 72
+    frame[1027:1047, 754:1166] = WHITE
+    frame[993:1013, 1105:1109] = 110
+    frame[1001:1005, 1099:1116] = 110
+    for y in range(998, 1016, 4):
+        frame[y:y+2, 910:925] = WHITE
+        frame[y:y+2, 915:917] = 125
+    if loaded == '0':
+        frame[990:1018, 953:966] = RED
+        frame[994:1014, 956:962] = 72
+    else:
+        for i, digit in enumerate(loaded):
+            x = 953 - 8*(len(loaded)-1) + 16*i
+            mask = cv2.resize(block_digit(digit), (14, 28), interpolation=cv2.INTER_NEAREST)
+            frame[990:1018, x:x+14][mask > 0] = WHITE
+    for i, digit in enumerate(reserve):
+        x = 991 + 11*i
+        frame[999:1017, x:x+9][block_digit(digit) > 0] = 145
+    return frame
+
+
 def grenade(frame, x=931, y=992):
     cv2.circle(frame, (x+7, y+16), 7, WHITE, -1)
     frame[y:y+12, x+4:x+10] = WHITE
@@ -70,6 +119,98 @@ class CombatHudTests(unittest.TestCase):
                                      ('0', '8', 'reload'), ('30', '0', 'gun'), ('1', '60', 'gun')]:
             with self.subTest(mag=mag, spare=spare):
                 self.assertEqual(combat_state(ammo(mag, spare)), expected)
+
+    def test_ump_red_zero_with_gray_reserve(self):
+        for line in (None, 'horizontal', 'vertical'):
+            with self.subTest(line=line):
+                frame = ump_hud()
+                if line == 'horizontal':
+                    frame[1004:1007, 980:1120] = (235, 200, 90)
+                elif line == 'vertical':
+                    frame[990:1020, 995:998] = (235, 200, 90)
+                frame.flags.writeable = False
+                self.assertEqual(combat_state(frame), 'reload')
+        self.assertEqual(combat_state(ump_hud('0')), 'empty')
+
+    def test_ump_gray_positive_reserves(self):
+        for reserve in ('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '15', '20',
+                        '60', '80', '90', '120', '300'):
+            with self.subTest(reserve=reserve):
+                self.assertEqual(combat_state(ump_hud(reserve)), 'reload')
+
+    def test_ump_loaded_magazine_after_reload(self):
+        for loaded, reserve in (('30', '0'), ('1', '10'), ('15', '60'), ('20', '1'),
+                                ('25', '90'), ('40', '120'), ('8', '0')):
+            with self.subTest(loaded=loaded, reserve=reserve):
+                self.assertEqual(combat_state(ump_hud(reserve, loaded)), 'gun')
+        for loaded, reserve in (('', '30'), ('?', '30'), ('00', '30'), ('01', '30'),
+                                ('30', ''), ('30', '?'), ('30', '00')):
+            with self.subTest(loaded=loaded, reserve=reserve):
+                self.assertIsNone(combat_state(ump_hud(reserve, loaded)))
+
+    def test_ump_loaded_narrow_one_and_wide_zero(self):
+        frame = ump_hud('0', '')
+        frame[990:1018, 958:962] = WHITE
+        self.assertIsNone(combat_state(frame))
+        frame[990:994, 955:958] = WHITE
+        self.assertEqual(combat_state(frame), 'gun')
+        frame = ump_hud('0', '30')
+        frame[990:1018, 961:975] = WHITE
+        frame[994:1014, 964:970] = 72
+        self.assertEqual(combat_state(frame), 'gun')
+        frame[990:1018, 945:959] = 72
+        self.assertIsNone(combat_state(frame))
+
+    def test_ump_zero_with_unreadable_suffix_is_unknown(self):
+        for color in (104, (235, 200, 90)):
+            with self.subTest(color=color):
+                frame = ump_hud('0')
+                frame[999:1017, 1005:1008] = color
+                self.assertIsNone(combat_state(frame))
+
+    def test_ump_incomplete_zero_is_not_empty(self):
+        for color in (72, (235, 200, 90)):
+            with self.subTest(color=color):
+                frame = ump_hud('0')
+                frame[1006:1009, 991:1000] = color
+                self.assertIsNone(combat_state(frame))
+
+    def test_ump_requires_complete_unambiguous_digits(self):
+        for reserve in ('', '?', '0?', '00', '01', '3?', '1?0', '1000'):
+            with self.subTest(reserve=reserve):
+                self.assertIsNone(combat_state(ump_hud(reserve)))
+        for top, bottom, left, right, color in (
+                (990, 1018, 953, 966, WHITE), (1002, 1005, 953, 966, RED),
+                (990, 994, 953, 966, 72), (999, 1017, 991, 1000, 145),
+                (999, 1017, 1000, 1002, 145), (999, 1017, 1002, 1011, (235, 200, 90))):
+            with self.subTest(top=top, left=left):
+                frame = ump_hud()
+                frame[top:bottom, left:right] = color
+                self.assertIsNone(combat_state(frame))
+
+    def test_ump_colored_or_faint_marks_are_not_gray_digits(self):
+        for color in ((60, 140, 230), 96):
+            with self.subTest(color=color):
+                frame = ump_hud()
+                digits = frame[999:1017, 991:1011]
+                digits[digits[:, :, 0] == 145] = color
+                self.assertIsNone(combat_state(frame))
+
+    def test_ump_digits_alone_do_not_identify_ground_hud(self):
+        # 地图、背包或切换中即使残留弹药字样，也不能缺少任一 HUD 锚点。
+        for top, bottom, left, right in ((975, 1026, 707, 750), (993, 1013, 1096, 1118),
+                                         (1027, 1047, 753, 1167), (998, 1016, 910, 925)):
+            with self.subTest(top=top):
+                frame = ump_hud()
+                frame[top:bottom, left:right] = 72
+                self.assertIsNone(combat_state(frame))
+
+    def test_ump_hidden_cross_is_not_a_ground_anchor(self):
+        frame = ump_hud()
+        frame[993:1013, 1096:1100] = 40
+        frame[993:1013, 1105:1109] = (235, 200, 90)
+        frame[1001:1005, 1099:1116] = (235, 200, 90)
+        self.assertIsNone(combat_state(frame))
 
     def test_ambiguous_digits_do_not_fall_back_to_empty_or_hands(self):
         for frame in (ammo('0', ''), ammo('', '30'), ammo('0', '?'), ammo('0', '00')):
